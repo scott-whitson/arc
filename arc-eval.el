@@ -596,7 +596,11 @@ described in this section's commentary), :sources (id -> source plist),
 :embed-seconds, :semantic-seconds and :keyword-seconds, and
 :live-seconds -- the wall time of the shipped fused chunk retrieval,
 run once more for the latency report and as the reference the offline
-`rrf' at the shipped settings is checked against (:live-ids)."
+`rrf' at the shipped settings is checked against (:live-ids).
+
+That last reference is taken with the same `arc-knn-candidates' binding
+`arc-search-documents' uses, because the arms are: see the comment on
+`live' below for what an unbound reference measured."
   (let ((set (or set (arc-eval-read-set arc-eval-set-file)))
         (kmax (apply #'max arc-eval-k)))
     (mapcar
@@ -612,7 +616,18 @@ run once more for the latency report and as the reference the offline
               (t2 (float-time))
               (kw (sqlite-select (arc-db) (arc-eval--arm-sql-keyword scope text pool)))
               (t3 (float-time))
-              (live (let ((arc-limit kmax))
+              ;; The live reference is taken at the SAME depth as the arms,
+              ;; and that means binding the pool here.  The arms above are
+              ;; fetched with `arc-knn-candidates' bound to `pool', which is
+              ;; what `arc-search-documents' does; an unbound reference runs
+              ;; at `arc-knn-candidates' (40) against arms cut to `pool'
+              ;; (200), so the offline fusion modelled a retriever five times
+              ;; deeper than the one it was checked against.  Measured on the
+              ;; 2026-11-28 corpus: that mismatch reproduced the live top-k
+              ;; for 40 of 64 questions, all of them the ones where the extra
+              ;; depth did not change the top ten.
+              (live (let ((arc-limit kmax)
+                          (arc-knn-candidates pool))
                       (arc--retrieve-ids (arc--find-similar text scope) text)))
               (t4 (float-time)))
          (list :q q :split (arc-eval-question-split q)
@@ -699,16 +714,26 @@ fully determined."
 
 (defun arc-eval--entry-ranks (entry config level)
   "Return ENTRY's group ranks under fusion CONFIG at LEVEL.
-LEVEL `chunk' scores the top max(`arc-eval-k') chunks of a fusion cut
-to `arc-knn-candidates' per arm; `document' rolls the whole fused pool
-up with `arc-rollup' and scores the top max(`arc-eval-k') documents."
+LEVEL `chunk' scores the top max(`arc-eval-k') chunks of the fusion
+over both arms as fetched -- which are the arm sets the shipped query
+fuses, at the depth `arc-search-documents' binds; `document' rolls the
+whole fused pool up with `arc-rollup' and scores the top
+max(`arc-eval-k') documents.
+
+Both levels fuse the whole arm.  An earlier version cut the chunk level
+to `arc-knn-candidates' per arm while the arms themselves were fetched
+at the scope's effective pool -- two hundred on the 2026-11-28 corpus --
+so the chunk level scored a retriever shallower than either the shipped
+one or the one its own reference came from."
   (let* ((kmax (apply #'max arc-eval-k))
          (src (plist-get entry :sources))
          (groups (arc-eval--groups (plist-get entry :q))))
     (pcase level
       ('chunk
        (let ((sources (mapcar (lambda (id) (gethash id src))
-                              (take kmax (mapcar #'car (arc-eval-fuse entry config arc-knn-candidates))))))
+                              (take kmax (mapcar #'car
+                                                 (arc-eval-fuse entry config
+                                                                most-positive-fixnum))))))
          (mapcar (lambda (g) (arc-eval--group-rank g sources)) groups)))
       ('document
        (let* ((ids (mapcar #'car (arc-eval-fuse entry config most-positive-fixnum)))
@@ -906,7 +931,9 @@ latency."
          (agree (cl-loop for e in cache
                          unless (plist-get (plist-get e :q) :negative)
                          count (equal (plist-get e :live-ids)
-                                      (take kmax (mapcar #'car (arc-eval-fuse e shipped arc-knn-candidates))))))
+                                      (take kmax (mapcar #'car
+                                                         (arc-eval-fuse e shipped
+                                                                        most-positive-fixnum))))))
          (positives (cl-count-if-not (lambda (e) (plist-get (plist-get e :q) :negative)) cache)))
     (with-temp-buffer
       (insert (format "arc eval -- %s\n" (format-time-string "%F %R")))

@@ -388,6 +388,14 @@ and the same magnitude as a one-sided fused score."
                  "")
                (arc-get-limit)))
       (_
+       ;; The tie-break is explicit rather than left to the planner.  RRF
+       ;; produces exact ties whenever both arms agree on a rank, and an
+       ;; `ORDER BY score DESC' alone let SQLite choose between them.  That
+       ;; was invisible until the offline fusion in arc-eval, which uses a
+       ;; fully determined comparator, disagreed with the live ranking on
+       ;; exactly the tied questions.  See test-arc-rank-order.el, which
+       ;; exists because this package has already been bitten once by output
+       ;; that was correct only because of a query-planner choice.
        (format "WITH
 %s,
 %s,
@@ -396,10 +404,12 @@ hybrid_search AS (
   SELECT
     COALESCE(semantic_search.id, keyword_search.id) AS id,
     COALESCE(%f / (%d + semantic_search.rank), 0.0) +
-    COALESCE(1.0 / (%d + keyword_search.rank), 0.0) AS score
+    COALESCE(1.0 / (%d + keyword_search.rank), 0.0) AS score,
+    COALESCE(semantic_search.rank, 2147483647) AS srank,
+    COALESCE(keyword_search.rank, 2147483647) AS krank
   FROM semantic_search
   FULL OUTER JOIN keyword_search ON semantic_search.id = keyword_search.id
-  ORDER BY score DESC
+  ORDER BY score DESC, srank ASC, krank ASC, id ASC
   LIMIT %d
 )
 SELECT hybrid_search.id%s FROM hybrid_search;"
