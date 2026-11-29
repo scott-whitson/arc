@@ -125,7 +125,10 @@ Return (STATUS . STDOUT)."
                    "--eval" "(progn (require 'package) (package-initialize))"
                    "--eval" (format "(setq arc-db-directory %S arc-sqlite-vec-path %S)"
                                     db vec0)
-                   "--eval" "(require 'arc-tool)"
+                   ;; The shipped serving init, not a hand-rolled `require':
+                   ;; this is what the systemd unit runs, so the round trip
+                   ;; below covers it too.
+                   "-l" "arc-serve"
                    "--eval" "(defvar atd-daemon-ready t)")))
           (set-process-query-on-exit-flag process nil)
           ;; A failure, not a skip: run.sh counts only suite-level vec0
