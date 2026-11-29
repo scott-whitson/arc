@@ -84,14 +84,16 @@ setting nobody has, and a gated-out candidate is a wasted generation."
    "and nothing else -- no prose, no explanation outside it -- in one of three "
    "shapes:\n\n"
    "  {\"kind\": \"setting\", \"target\": \"SYMBOL\", \"value\": VALUE, \"why\": \"...\"}\n"
-   "  {\"kind\": \"code\", \"target\": \"FILE.el\", \"diff\": \"unified diff\", \"why\": \"...\"}\n"
+   "  {\"kind\": \"code\", \"target\": \"FILE.el\", \"replacement\": \"the region, rewritten\", \"why\": \"...\"}\n"
    "  {\"kind\": \"none\", \"why\": \"...\"}\n\n"
    "A setting's target must be one of the symbols listed as available. A code "
-   "proposal's diff must be a unified diff against that one file, with "
-   "`--- a/FILE' and `+++ b/FILE' headers and real context lines. Do not invent "
-   "paths, and do not claim a change you have not written out. If the task does "
-   "not admit a change you can express this way, reply none rather than "
-   "something approximate.")
+   "proposal's replacement is the whole of the region you were shown, as it "
+   "should read after your change -- every line of it, with the lines you did "
+   "not touch copied character for character -- and that region is replaced by "
+   "exactly what you send. Do not send a diff, a patch, line numbers, or only "
+   "the lines you changed. Do not invent paths, and do not claim a change you "
+   "have not written out. If the task does not admit a change you can express "
+   "this way, reply none rather than something approximate.")
   "What the proposing model is told it is doing.")
 
 (defun arc-agent--request-body (prompt &optional system)
@@ -202,22 +204,110 @@ proposal that is refused unread."
                                        cut)))))))))))
     (cdr best)))
 
-(defun arc-agent--code-context (task)
-  "The source a code proposal for TASK may patch, or why there is none.
-The model was once given only paths, and asked for a unified diff with real
-context lines against a file it had never seen.  With no named definition
-there is nothing honest to show, so it is told a setting is all it can
-propose this time, rather than sent whole files that do not fit."
-  (pcase (arc-agent--code-region task)
+(defun arc-agent--code-context (region)
+  "What REGION, as `arc-agent--code-region' returns, asks a proposal to be.
+REGION is (FILE START END TEXT TRUNCATED), or nil for no named definition.
+
+The model is asked for the region's REPLACEMENT, not for a patch.  The
+difference is measured rather than stylistic: asked for a unified diff, the
+model quoted the right lines twice in a row and was refused both times with
+`diff did not apply', because a patch wants line numbers and context
+reproduced exactly and one miscounted paren loses the whole candidate.
+Writing the region back out is a thing a model can do, and
+`arc-agent--region-diff' does the arithmetic on this side, where the file is.
+
+With no named definition there is nothing honest to show, so it is told a
+setting is all it can propose this time, rather than sent whole files that do
+not fit."
+  (pcase region
     (`(,file ,start ,end ,text ,cut)
-     (format "\n\nSource of %s, lines %d-%d%s, verbatim.  A code proposal patches \
-this file only, and its context lines are copied from here:\n```elisp\n%s\n```\n"
-             file start end
-             (if cut " (cut at the size limit; patch nothing past the last line shown)" "")
-             text))
+     (format "\n\nSource of %s, lines %d-%d%s, verbatim.  A code proposal replaces \
+exactly these lines in this one file, so reply with the whole region as it should \
+read after your change: every line, including the ones you did not touch, copied \
+character for character.  Do not send a diff, a fragment or line numbers:\n```elisp\n%s\n```\n"
+             file start end (if cut " (cut at the size limit)" "") text))
     (_ "\n\nNo function or variable named in this task was found in arc's source, \
-so no code is shown, and a diff written now would be against lines you have not \
-seen.  Only a setting (or none) can be proposed this time.\n")))
+so no code is shown, and a replacement written now would overwrite lines you have \
+not seen.  Only a setting (or none) can be proposed this time.\n")))
+
+(defconst arc-agent--diff-context 3
+  "Lines of context on each side of a replaced region.
+Three is what `diff -u' emits, and what `patch' is happiest with when a hunk's
+line numbers have drifted.")
+
+(defun arc-agent--file-lines (file)
+  "Return FILE's lines as a list, or nil when it cannot be read.
+FILE is relative to the repository root.  A trailing newline does not produce a
+final empty element, so line N is the Nth element of the result."
+  (let ((path (expand-file-name file (arc-loop--repo-root))))
+    (when (file-exists-p path)
+      (with-temp-buffer
+        (insert-file-contents path)
+        (let ((text (buffer-string)))
+          (split-string (if (string-suffix-p "\n" text)
+                            (substring text 0 -1)
+                          text)
+                        "\n"))))))
+
+(defun arc-agent--unified-diff (file lines start end old new)
+  "Return a unified diff replacing LINES's START-END with NEW.
+OLD is those lines already split and NEW is the replacement's lines.  The
+`@@' header and the context lines are computed from LINES rather than taken
+from the model, which is the point of asking for a replacement: the arithmetic
+happens where the file is."
+  (let* ((ctx arc-agent--diff-context)
+         (before (seq-subseq lines (max 0 (- start 1 ctx)) (1- start)))
+         (after (seq-take (seq-drop lines end) ctx))
+         (from (- start (length before))))
+    (concat
+     (format "--- a/%s\n+++ b/%s\n" file file)
+     (format "@@ -%d,%d +%d,%d @@\n"
+             from (+ (length before) (length old) (length after))
+             from (+ (length before) (length new) (length after)))
+     (mapconcat (lambda (line) (concat " " line "\n")) before "")
+     (mapconcat (lambda (line) (concat "-" line "\n")) old "")
+     (mapconcat (lambda (line) (concat "+" line "\n")) new "")
+     (mapconcat (lambda (line) (concat " " line "\n")) after ""))))
+
+(defun arc-agent--region-diff (region replacement)
+  "Return a unified diff replacing REGION with REPLACEMENT, or nil.
+REGION is (FILE START END TEXT TRUNCATED).  Nil means there is nothing worth
+gating: the replacement is the region unchanged, or the file no longer has
+those lines.  Trailing whitespace is not a change, since `patch' would emit an
+empty diff for it."
+  (pcase-let ((`(,file ,start ,end ,_text ,_cut) region))
+    (let* ((lines (arc-agent--file-lines file))
+           (old (and lines (ignore-errors (seq-subseq lines (1- start) end))))
+           (new (split-string (string-trim-right replacement) "\n")))
+      (cond
+       ((null old)
+        (message "arc-agent: cannot read %s lines %d-%d to replace them" file start end)
+        nil)
+       ((equal old new)
+        (message "arc-agent: refusing a replacement identical to the region")
+        nil)
+       (t (arc-agent--unified-diff file lines start end old new))))))
+
+(defun arc-agent--candidate-class (target)
+  "The class `arc-loop' is given for TARGET.
+Asked rather than assumed: left to its default of A, every file but
+arc-eval.el is gated out."
+  (if (member target arc-loop-class-a-targets) "a" "b"))
+
+(defun arc-agent--candidate-from-replacement (target replacement region)
+  "An `arc-loop' code candidate replacing REGION with REPLACEMENT, or nil.
+The model is asked to rewrite the region rather than to count lines, so the
+diff is built here from the file by `arc-agent--region-diff'."
+  (cond
+   ((null region)
+    (message "arc-agent: a replacement needs the region the prompt showed, and none was")
+    nil)
+   ((not (equal target (car region)))
+    (message "arc-agent: a replacement for %S, but the region shown was %S"
+             target (car region))
+    nil)
+   (t (when-let* ((built (arc-agent--region-diff region replacement)))
+        (arc-loop-code (car region) built (arc-agent--candidate-class (car region)))))))
 
 (defvar arc-agent--last-code nil
   "The last code proposal the gate accepted, for `arc-agent-apply-last'.
@@ -314,11 +404,15 @@ into what arc already holds, and does not decide types of its own."
     (string-to-number value))
    (t :invalid)))
 
-(defun arc-agent--candidate (proposal)
+(defun arc-agent--candidate (proposal &optional region)
   "An `arc-loop' candidate for PROPOSAL, or nil.
 The proposal's own rules -- which targets are forbidden, which settings are
 measurable -- are NOT re-checked here. `arc-loop-run' owns them, and a second
-copy would be a second answer to the same question."
+copy would be a second answer to the same question.
+
+REGION is the (FILE START END TEXT TRUNCATED) the prompt showed, and is what
+turns a replacement into a patch: the model rewrites the region and the diff
+is built here, from the file."
   (pcase (alist-get 'kind proposal)
     ("setting"
      (let* ((named (alist-get 'target proposal))
@@ -343,12 +437,18 @@ copy would be a second answer to the same question."
           (if (memq symbol arc-loop-class-a-settings) "a" "b"))))))
     ("code"
      (let ((target (alist-get 'target proposal))
-           (diff (alist-get 'diff proposal)))
-       (when (and target diff (not (string-empty-p diff)))
-         ;; The loop's rule decides the class, as for a setting: left to its
-         ;; default of A, every file but arc-eval.el would be gated out.
-         (arc-loop-code target diff
-                        (if (member target arc-loop-class-a-targets) "a" "b")))))
+           (diff (alist-get 'diff proposal))
+           (replacement (alist-get 'replacement proposal)))
+       (cond
+        ((and (stringp diff) (not (string-empty-p diff)))
+         ;; A person writing a patch by hand is the path that already works, and
+         ;; the gate takes a patch from either.
+         (arc-loop-code target diff (arc-agent--candidate-class target)))
+        ((and (stringp replacement) (not (string-empty-p replacement)))
+         (arc-agent--candidate-from-replacement target replacement region))
+        (t nil))))
+    ;; An unknown kind is not a candidate, and saying so quietly beats
+    ;; signalling from here: `arc-agent-step' names the kinds it knows.
     (_ nil)))
 
 (defun arc-agent--append (text &optional patch-for-apply)
@@ -454,9 +554,10 @@ a verdict, and the patch is shown rather than applied."
   (interactive "sTask: ")
   (arc-loop--preconditions)
   (message "arc-agent: retrieving context...")
-  (let ((prompt (concat "Task: " task
+  (let* ((region (arc-agent--code-region task))
+         (prompt (concat "Task: " task
                         (arc-agent--context task)
-                        (arc-agent--code-context task)
+                        (arc-agent--code-context region)
                         (arc-agent--journal-context)
                         (format "\n\nAvailable settings: %S\n"
                                 arc-agent-settings))))
@@ -478,7 +579,7 @@ a verdict, and the patch is shown rather than applied."
         (message "arc-agent: the model declined: %s" (alist-get 'why proposal))
         nil)
        (t
-        (let ((candidate (arc-agent--candidate proposal)))
+        (let ((candidate (arc-agent--candidate proposal region)))
           (if (null candidate)
               (progn (message "arc-agent: a %S proposal with nothing usable in it"
                               (alist-get 'kind proposal))

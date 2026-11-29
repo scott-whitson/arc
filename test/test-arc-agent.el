@@ -301,13 +301,27 @@ a clean one is applied, and the undo restores exactly the committed file."
     (should (string-prefix-p "(defun arc-eval-fuse " text))
     (should (<= (length text) arc-agent-code-limit))
     (should (= (1+ (- end start)) (length (split-string text "\n"))))
-    (should (string-match-p "arc-eval.el, lines" (arc-agent--code-context
-                                                  "make arc-eval-fuse break ties by source id")))))
+    (should (string-match-p "arc-eval.el, lines"
+                            (arc-agent--code-context
+                             (arc-agent--code-region
+                              "make arc-eval-fuse break ties by source id"))))))
+
+(ert-deftest aag-the-contract-asks-for-the-region-not-for-a-diff ()
+  "A patch wants line numbers and context reproduced exactly, and a model
+cannot count either: two proposals in a row quoted the right lines and were
+refused with `diff did not apply'.  Both halves of the contract say so now,
+because a model that reads only one of them will still send a patch."
+  (should (string-match-p "replacement" arc-agent--system))
+  (should-not (string-match-p "\"diff\"" arc-agent--system))
+  (let ((shown (arc-agent--code-context
+                (arc-agent--code-region "change arc-eval-fuse"))))
+    (should (string-match-p "replaces" shown))
+    (should (string-match-p "character for character" shown))))
 
 (ert-deftest aag-a-task-naming-nothing-is-told-settings-only ()
   "No whole files: gonk's context is 8192 tokens."
   (should-not (arc-agent--code-region "make retrieval better somehow"))
-  (should (string-match-p "Only a setting" (arc-agent--code-context "make retrieval better somehow"))))
+  (should (string-match-p "Only a setting" (arc-agent--code-context nil))))
 
 (ert-deftest aag-a-forbidden-file-is-never-shown ()
   (should-not (arc-agent--code-region "speed up arc-loop--tail")))
@@ -348,6 +362,107 @@ A region whose text or line numbers were off would fail here."
   (should (equal "b" (plist-get (arc-agent--candidate
                                  '((kind . "code") (target . "arc-search.el") (diff . "x")))
                                 :class))))
+
+;;; The replacement contract, which is what a model can actually do
+
+(defun aag--lines-of (path)
+  "Return PATH's lines, with no trailing empty element."
+  (with-temp-buffer
+    (insert-file-contents path)
+    (let ((s (buffer-string)))
+      (split-string (if (string-suffix-p "\n" s) (substring s 0 -1) s) "\n"))))
+
+(defun aag--replacement-for (symbol edit)
+  "Return (REGION . REPLACEMENT) for SYMBOL, whose lines EDIT rewrites.
+EDIT is a function of the region's lines returning the new lines, so a test
+says what changed rather than reproducing a function."
+  (let* ((region (arc-agent--code-region (format "change %s" symbol)))
+         (lines (split-string (nth 3 region) "\n")))
+    (cons region (mapconcat #'identity (funcall edit lines) "\n"))))
+
+(ert-deftest aag-a-replacement-becomes-a-diff-that-applies ()
+  "The point of the change: the model rewrites the region and this side
+computes the `@@' header and the context from the file.  If that arithmetic
+were wrong the patch would not apply, and if the numbers came from the model
+this test would be testing the model."
+  (pcase-let* ((`(,region . ,replacement)
+                (aag--replacement-for
+                 "arc-eval--stats"
+                 (lambda (lines)
+                   (cons "  ;; A mean of an empty list is zero, not a division." lines))))
+               (proposal (arc-agent-parse
+                          (json-encode `((kind . "code") (target . "arc-eval.el")
+                                         (replacement . ,replacement)
+                                         (why . "empty input")))))
+               (candidate (arc-agent--candidate proposal region))
+               (arc-loop-scratch-directory (make-temp-file "aag-replace" t))
+               (before (aag--lines-of (expand-file-name "arc-eval.el"
+                                                        (arc-loop--repo-root)))))
+    (unwind-protect
+        (let* ((scratch (arc-loop--scratch-copy))
+               (new (split-string replacement "\n"))
+               (old-n (1+ (- (nth 2 region) (nth 1 region))))
+               (at (1- (nth 1 region))))
+          (should candidate)
+          (should (equal "a" (plist-get candidate :class)))
+          (should (arc-loop--apply-diff scratch "arc-eval.el" (plist-get candidate :diff)))
+          (let ((after (aag--lines-of (expand-file-name "arc-eval.el" scratch))))
+            ;; The region reads exactly as the model wrote it...
+            (should (equal (seq-subseq after at (+ at (length new))) new))
+            ;; ...everything before it is untouched...
+            (should (equal (seq-subseq after 0 at) (seq-subseq before 0 at)))
+            ;; ...and the file grew by the delta alone.
+            (should (= (length after) (+ (length before) (- (length new) old-n))))))
+      (delete-directory arc-loop-scratch-directory t))))
+
+(ert-deftest aag-the-built-diff-carries-file-context ()
+  "Context is what lets `patch' find the hunk when the file has moved, and it
+is read from the file rather than taken from the replacement, so the header's
+counts and the lines it emits cannot disagree."
+  (pcase-let* ((`(,region . ,replacement)
+                (aag--replacement-for "arc-eval--stats"
+                                      (lambda (lines) (cons "  ;; new" lines))))
+               (diff (arc-agent--region-diff region replacement))
+               (lines (arc-agent--file-lines "arc-eval.el"))
+               (start (nth 1 region))
+               (before-n (min arc-agent--diff-context (1- start)))
+               (hdr (and (string-match
+                          "@@ -\\([0-9]+\\),\\([0-9]+\\) \\+\\([0-9]+\\),\\([0-9]+\\) @@"
+                          diff)
+                         (mapcar (lambda (n) (string-to-number (match-string n diff)))
+                                 '(1 2 3 4))))
+               (hunks (seq-drop (split-string diff "\n") 3))
+               (minus (seq-count (lambda (l) (string-prefix-p "-" l)) hunks))
+               (plus (seq-count (lambda (l) (string-prefix-p "+" l)) hunks))
+               (space (seq-count (lambda (l) (string-prefix-p " " l)) hunks)))
+    (should (string-prefix-p "--- a/arc-eval.el\n+++ b/arc-eval.el\n" diff))
+    (should (= (nth 0 hdr) (- start before-n)))
+    (should (= (nth 2 hdr) (- start before-n)))
+    (should (= (nth 1 hdr) (+ minus space)))
+    (should (= (nth 3 hdr) (+ plus space)))
+    (should (member (concat " " (nth (- start 2) lines)) hunks))))
+
+(ert-deftest aag-an-identical-replacement-is-refused ()
+  "A no-op is not a candidate; the gate would measure nothing and journal a
+refusal that reads like a failed change."
+  (pcase-let* ((`(,region . ,replacement)
+                (aag--replacement-for "arc-eval--stats" #'identity)))
+    (should-not (arc-agent--region-diff region replacement))))
+
+(ert-deftest aag-a-replacement-for-another-file-is-refused ()
+  "The region is what the diff is built from, so a replacement naming any
+other file has nowhere to go."
+  (let ((region (arc-agent--code-region "change arc-eval--stats")))
+    (should-not (arc-agent--candidate
+                 '((kind . "code") (target . "arc-search.el") (replacement . "x"))
+                 region))))
+
+(ert-deftest aag-a-diff-is-still-accepted-without-a-region ()
+  "The hand-written path is the one that already works, and the gate takes a
+patch from a person as readily as from a model."
+  (should (arc-agent--candidate
+           '((kind . "code") (target . "arc-eval.el")
+             (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n")))))
 
 (provide 'test-arc-agent)
 ;;; test-arc-agent.el ends here
