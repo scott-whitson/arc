@@ -47,8 +47,9 @@ this to a different model's dimension is not a matter of reindexing:
 `data_embeddings' is a vec0 table created at a fixed width, and
 `CREATE VIRTUAL TABLE IF NOT EXISTS' never re-creates it, so the old
 table rejects the new vectors.  Set this to the model's dimension and
-run `arc-recalculate-embeddings', which drops and re-creates the table
-at this width and re-embeds every chunk."
+run `arc-recalculate-embeddings', which re-embeds every chunk and swaps
+in a table at this width.  Until it has, queries are refused: see
+`arc-check-embedder'."
   :type 'integer :group 'arc)
 
 (defcustom arc-sqlite-vec-path (getenv "ARC_VEC0_PATH")
@@ -59,6 +60,12 @@ Defaults to the ARC_VEC0_PATH environment variable (set by Nix)."
 
 (defvar arc--db nil
   "Live sqlite connection, or nil before first use.")
+
+(defvar arc-db-read-only nil
+  "Non-nil to open the database read-only and skip schema initialisation.
+For a process that must not be able to write the index at all -- the
+loop's score gate, which loads a candidate's code.  The schema is then
+whatever the writer left; nothing is created or migrated.")
 
 (defun arc-data-embeddings-create-table-sql ()
   "Generate sql for creating the vec0 embeddings table."
@@ -101,8 +108,13 @@ Defaults to the ARC_VEC0_PATH environment variable (set by Nix)."
   (format "INSERT INTO kinds (name) VALUES %s ON CONFLICT DO NOTHING;"
           (mapconcat (lambda (k) (format "('%s')" k)) arc-kind-list ", ")))
 
-(defconst arc-db-schema-version 4
+(defconst arc-db-schema-version 5
   "Current schema version.  Bump when adding a migration.
+5 added `embedder': the model name and width the stored vectors were
+made with.  Without it nothing could tell a query embedded by one model
+from vectors stored by another, and KNN between the two returns
+confident nonsense rather than an error.  See `arc-check-embedder'.
+
 4 added `mutations': the self-improvement loop's journal.  It is not
 retrieval data, and it is deliberately in this database anyway -- WAL,
 `arc--init-db' and the migration list already exist here, and one file is
@@ -229,7 +241,57 @@ Idempotent: safe to run on a fresh database, on a current one, and on
 one interrupted midway through an earlier migration."
   (arc--ensure-column db "sources" "tags" "TEXT")
   (arc--ensure-column db "collections" "provenance" "TEXT")
+  ;; A database from before version 5 has vectors and no record of who made
+  ;; them.  The configured model is the only candidate, and the width is read
+  ;; from the table itself, so a stored width can never claim more than the
+  ;; vectors have.  Refusing every query until a full re-embed would be safer
+  ;; in principle and an outage in practice.
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS embedder (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  model TEXT NOT NULL,
+  dimension INTEGER NOT NULL
+);")
+  (unless (sqlite-select db "SELECT 1 FROM embedder;")
+    (arc--record-embedder db (or (arc--embeddings-table-width db) arc-embedding-size)))
   (sqlite-execute db (format "PRAGMA user_version = %d;" arc-db-schema-version)))
+
+(defun arc-embedder-model (&optional provider)
+  "The embedding model name of PROVIDER, default `arc-embeddings-provider'.
+Read from the provider's `embedding-model' slot, which every `llm' provider
+that embeds has; anything else is named by its type, which still changes
+when the provider does."
+  (let ((p (or provider arc-embeddings-provider)))
+    (format "%s" (or (ignore-errors (cl-struct-slot-value (type-of p) 'embedding-model p))
+                     (type-of p)))))
+
+(defun arc--embeddings-table-width (db)
+  "The width `data_embeddings' in DB was created with, or nil."
+  (let ((sql (caar (sqlite-select
+                    db "SELECT sql FROM sqlite_master WHERE name = 'data_embeddings';"))))
+    (and sql (string-match "float\\[\\([0-9]+\\)\\]" sql)
+         (string-to-number (match-string 1 sql)))))
+
+(defun arc--record-embedder (db dimension)
+  "Record the configured embedder, at DIMENSION, as DB's stored one."
+  (sqlite-execute db (format "INSERT OR REPLACE INTO embedder (id, model, dimension)
+                              VALUES (1, %s, %d);"
+                             (arc--sql-quote (arc-embedder-model)) dimension)))
+
+(defun arc-stored-embedder ()
+  "The embedder the stored vectors were made with, as (MODEL DIMENSION)."
+  (car (sqlite-select (arc-db) "SELECT model, dimension FROM embedder;")))
+
+(defun arc-check-embedder ()
+  "Signal unless the configured embedder is the one the vectors were made with.
+Called before a query is embedded.  A query vector from one model compared
+against stored vectors from another is not an error to sqlite-vec when the
+widths agree, and when they do not the error names a width, not the cause."
+  (pcase-let ((`(,model ,dimension) (arc-stored-embedder)))
+    (unless (and (equal model (arc-embedder-model))
+                 (eql dimension arc-embedding-size))
+      (user-error "arc: the index was embedded with %s (%s dims) but the configured \
+embedder is %s (%d dims); run `arc-recalculate-embeddings'"
+                  model dimension (arc-embedder-model) arc-embedding-size))))
 
 (defun arc-source-upsert (plist)
   "Insert or update the source described by PLIST.  Return its id.
@@ -329,8 +391,12 @@ Signal here instead, naming both the variable and the path it tried."
   (unless (and arc-sqlite-vec-path (file-exists-p arc-sqlite-vec-path))
     (error "arc: `arc-sqlite-vec-path' (or ARC_VEC0_PATH) does not point to an existing \
 sqlite-vec vec0 extension: %S" arc-sqlite-vec-path))
-  (sqlite-pragma db "journal_mode=WAL")
+  (unless arc-db-read-only (sqlite-pragma db "journal_mode=WAL"))
   (sqlite-pragma db "foreign_keys=ON")
+  ;; Without it a second process -- the async reindex child, a gate's batch
+  ;; Emacs, a test run -- gets `database is locked' the instant a writer holds
+  ;; the lock, rather than waiting the few milliseconds a commit takes.
+  (sqlite-pragma db "busy_timeout=5000")
   (unless (sqlite-load-extension db arc-sqlite-vec-path)
     ;; `sqlite-load-extension's return value is the *only* place this
     ;; failure surfaces.  It never signals for a file that exists, is on
@@ -349,16 +415,17 @@ not actually provide a working vec0 module (wrong basename for its real \
 entry point, or not a sqlite-vec build at all); keep the file named \
 exactly `vec0.so' (or your platform's loadable-module suffix)"
            arc-sqlite-vec-path))
-  (sqlite-execute db (arc-collections-create-table-sql))
-  (sqlite-execute db (arc-kinds-create-table-sql))
-  (sqlite-execute db (arc-fill-kinds-sql))
-  (sqlite-execute db (arc-sources-create-table-sql))
-  (sqlite-execute db (arc-sources-create-index-sql))
-  (sqlite-execute db (arc-data-create-table-sql))
-  (sqlite-execute db (arc-mutations-create-table-sql))
-  (sqlite-execute db (arc-data-embeddings-create-table-sql))
-  (sqlite-execute db (arc-data-fts-create-table-sql))
-  (arc--migrate-db db))
+  (unless arc-db-read-only
+    (sqlite-execute db (arc-collections-create-table-sql))
+    (sqlite-execute db (arc-kinds-create-table-sql))
+    (sqlite-execute db (arc-fill-kinds-sql))
+    (sqlite-execute db (arc-sources-create-table-sql))
+    (sqlite-execute db (arc-sources-create-index-sql))
+    (sqlite-execute db (arc-data-create-table-sql))
+    (sqlite-execute db (arc-mutations-create-table-sql))
+    (sqlite-execute db (arc-data-embeddings-create-table-sql))
+    (sqlite-execute db (arc-data-fts-create-table-sql))
+    (arc--migrate-db db)))
 
 (defun arc-db ()
   "Return the arc database connection, opening and initializing it if needed.
@@ -368,8 +435,16 @@ holding a broken connection -- a caller who fixes the misconfiguration
 and calls `arc-db' again must get a fresh, fully-initialized database,
 not a table-less one silently reused from a failed first attempt."
   (unless (and arc--db (sqlitep arc--db))
-    (make-directory arc-db-directory t)
-    (let ((db (sqlite-open (file-name-concat arc-db-directory "arc.sqlite"))))
+    (let* ((file (file-name-concat arc-db-directory "arc.sqlite"))
+           ;; `sqlite-open' takes READONLY from Emacs 31.  Emacs 30 has no
+           ;; way to ask (a `file:...?mode=ro' URI is mangled by its
+           ;; `expand-file-name'), so there the handle is read-only only when
+           ;; the file system makes it so -- as the loop's sandbox does.
+           (db (if arc-db-read-only
+                   (apply #'sqlite-open file
+                          (and (>= (cdr (func-arity 'sqlite-open)) 2) '(t)))
+                 (make-directory arc-db-directory t)
+                 (sqlite-open file))))
       (condition-case err
           (progn (arc--init-db db)
                  (setq arc--db db))

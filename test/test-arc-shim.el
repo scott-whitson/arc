@@ -494,5 +494,91 @@ survived every one of them."
                     (error nil))))
       (delete-directory dir t))))
 
+;;; --- A busy daemon, and a query that looks like an option ---------------
+
+(defun ash-shim-with-stub-script (script env args)
+  "Run the shim with ARGS against an `emacsclient' whose body is SCRIPT.
+ENV is a list of extra VAR=VALUE strings.  SCRIPT sees the form as $2 and
+may write to $ASH_DIR.  Return (STATUS OUTPUT DIR-FILES-ALIST)."
+  (let* ((dir (make-temp-file "ash-stub" t))
+         (stub (expand-file-name "emacsclient" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file stub (insert "#!/usr/bin/env bash\n" script "\n"))
+          (set-file-modes stub #o755)
+          (let ((process-environment
+                 (append (list (format "PATH=%s:%s" dir (getenv "PATH"))
+                               (format "ASH_DIR=%s" dir))
+                         env process-environment)))
+            (with-temp-buffer
+              (let ((status (apply #'call-process "timeout" nil '(t t) nil
+                                   "20" ash-shim args)))
+                (list status (buffer-string)
+                      (let ((f (expand-file-name "form" dir)))
+                        (and (file-exists-p f)
+                             (with-temp-buffer (insert-file-contents f)
+                                               (buffer-string)))))))))
+      (delete-directory dir t))))
+
+(ert-deftest ash-shim-reports-a-busy-daemon-as-exit-3 ()
+  "A daemon that never answers is running, not dead: exit 3, within the
+limit, saying so -- not a hang, and not exit 2, which would send a caller
+off to start a second daemon."
+  (let* ((t0 (float-time))
+         (result (ash-shim-with-stub-script "sleep 15" '("ARC_TIMEOUT=1") '("stats"))))
+    (should (= (nth 0 result) 3))
+    (should (string-match-p "busy" (nth 1 result)))
+    (should-not (string-match-p "not running" (nth 1 result)))
+    (should (< (- (float-time) t0) 10))))
+
+(ert-deftest ash-shim-rejects-a-bad-ARC_TIMEOUT ()
+  (let ((result (ash-shim-with-stub-script "exit 0" '("ARC_TIMEOUT=soon") '("stats"))))
+    (should (= (nth 0 result) 1))
+    (should (string-match-p "ARC_TIMEOUT" (nth 1 result)))))
+
+(ert-deftest ash-shim-searches-a-query-that-starts-with-a-dash-after--- ()
+  "Before `--' existed, `-Wall' could not be searched at all: every word
+starting with `-' was an unknown option."
+  (let ((script "printf '%s' \"$2\" > \"$ASH_DIR/form\"; printf '%s\\n' '\"{}\"'"))
+    (let ((result (ash-shim-with-stub-script script nil '("search" "--json" "--" "-Wall" "--limit"))))
+      (should (= (nth 0 result) 0))
+      (should (string-match-p (regexp-quote "\"-Wall --limit\"") (nth 2 result))))
+    (let ((result (ash-shim-with-stub-script script nil '("search" "-Wall"))))
+      (should (= (nth 0 result) 1))
+      (should (string-match-p "unknown option" (nth 1 result))))))
+
+(ert-deftest ash-shim-mcp-survives-a-busy-daemon ()
+  "One slow request must fail that request, not the persistent server: the
+first call times out and gets a -32603 error carrying its id, and the next
+request is still answered."
+  (let* ((script (concat "n=$(cat \"$ASH_DIR/n\" 2>/dev/null || echo 0); "
+                         "echo $((n+1)) > \"$ASH_DIR/n\"; "
+                         "[ \"$n\" = 0 ] && sleep 15; "
+                         "printf '%s\\n' '\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{}}\"'"))
+         (dir (make-temp-file "ash-stub" t))
+         (stub (expand-file-name "emacsclient" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file stub (insert "#!/usr/bin/env bash\n" script "\n"))
+          (set-file-modes stub #o755)
+          (let ((process-environment
+                 (append (list (format "PATH=%s:%s" dir (getenv "PATH"))
+                               (format "ASH_DIR=%s" dir) "ARC_TIMEOUT=1")
+                         process-environment)))
+            (with-temp-buffer
+              (insert "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+                      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+              (let* ((status (call-process-region (point-min) (point-max) "timeout"
+                                                  t '(t nil) nil "20" ash-shim "mcp"))
+                     (lines (split-string (buffer-substring (point-min) (point-max)) "\n" t)))
+                (should (= status 0))
+                (should (= 2 (length lines)))
+                (let ((first (json-parse-string (nth 0 lines) :object-type 'alist)))
+                  (should (equal 1 (alist-get 'id first)))
+                  (should (equal -32603 (alist-get 'code (alist-get 'error first)))))
+                (should (equal 2 (alist-get 'id (json-parse-string (nth 1 lines)
+                                                                   :object-type 'alist))))))))
+      (delete-directory dir t))))
+
 (provide 'test-arc-shim)
 ;;; test-arc-shim.el ends here

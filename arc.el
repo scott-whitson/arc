@@ -360,6 +360,7 @@ and the same magnitude as a one-sided fused score."
   ;; before this task.  The `scoped' CTE joined explicitly into both arms
   ;; is what makes scoping true regardless of what the planner chooses.
   (let ((vec (unless (memq arm '(keyword exact))
+               (arc-check-embedder)
                (arc-vector-to-sqlite
                 (llm-embedding arc-embeddings-provider text)))))
     (pcase (or arm 'fused)
@@ -921,42 +922,64 @@ that test instead of shipping silently uninjected."
       (arc-sqlite-escape collection)))))
 
 (defun arc-recalculate-embeddings ()
-  "Drop and rebuild every embedding for the current provider.
+  "Rebuild every embedding for the current provider.
 
 Changing `arc-embeddings-provider' to a model of a different
 dimension cannot be done by reindexing alone: `data_embeddings' is a
 vec0 table created at a fixed width (`arc-embedding-size'), and
 `CREATE VIRTUAL TABLE IF NOT EXISTS' never re-creates it, so the old
-table rejects the new vectors and every insert fails.  This drops the
-table, re-creates it at the current width, and re-embeds every stored
-chunk from its text.  No file is re-read and no chunk is rewritten --
-the embedding is the only thing that changes.
+table rejects the new vectors and every insert fails.  This re-embeds
+every stored chunk from its text into a staging table, then replaces
+`data_embeddings' with a table at the current width in one
+transaction, and records the new embedder (see `arc-check-embedder').
+No file is re-read and no chunk is rewritten -- the embedding is the
+only thing that changes.  Until the swap, the old vectors keep
+answering, and an embedder that fails midway leaves them in place.
+The swap relies on `with-sqlite-transaction' rolling back on error,
+which it does from Emacs 30, this package's floor.
 
 Set `arc-embedding-size' to the new model's dimension first, or the
-inserts fail against the re-created table exactly as they would have
-against the old one.
+swap fails on the first vector and rolls back.
 
-Embedding runs a batch at a time and each batch is committed on its
-own, so a corpus of hundreds of thousands of chunks need not hold
-every vector in memory at once.  `arc-async-recalculate-embeddings'
-runs this in a child process so Emacs is not blocked for the
-duration."
+Embedding runs a batch at a time and each batch is committed to the
+staging table on its own, so a corpus of hundreds of thousands of
+chunks need not hold every vector in memory at once.
+`arc-async-recalculate-embeddings' runs this in a child process so
+Emacs is not blocked for the duration."
   (interactive)
-  (sqlite-execute (arc-db) "DELETE FROM data WHERE chunk IS NULL OR chunk = '';")
-  (sqlite-execute (arc-db) (arc-data-embeddings-drop-table-sql))
-  (sqlite-execute (arc-db) (arc-data-embeddings-create-table-sql))
-  (dolist (batch (seq-partition
-                  (sqlite-select (arc-db) "SELECT id, chunk FROM data;")
-                  arc-batch-size))
-    (let ((vecs (arc-embeddings (mapcar #'cadr batch)))
-          (i 0))
-      (with-sqlite-transaction (arc-db)
-        (while (< i (length batch))
-          (sqlite-execute
-           (arc-db)
-           (format "INSERT INTO data_embeddings(rowid, embedding) VALUES (%s, %s);"
-                   (car (nth i batch)) (arc-vector-to-sqlite (nth i vecs))))
-          (setq i (1+ i)))))))
+  (let ((db (arc-db)))
+    (unwind-protect
+        (progn
+          (sqlite-execute db "DROP TABLE IF EXISTS data_embeddings_staging;")
+          (sqlite-execute db "CREATE TABLE data_embeddings_staging
+                                (id INTEGER PRIMARY KEY, embedding BLOB);")
+          (dolist (batch (seq-partition
+                          (sqlite-select db "SELECT id, chunk FROM data
+                                             WHERE chunk IS NOT NULL AND chunk <> '';")
+                          arc-batch-size))
+            (let ((vecs (arc-embeddings (mapcar #'cadr batch)))
+                  (i 0))
+              (with-sqlite-transaction db
+                (while (< i (length batch))
+                  (sqlite-execute
+                   db
+                   (format "INSERT INTO data_embeddings_staging(id, embedding) VALUES (%s, %s);"
+                           (car (nth i batch)) (arc-vector-to-sqlite (nth i vecs))))
+                  (setq i (1+ i))))))
+          ;; The swap.  vec0 in sqlite-vec 0.1.6 cannot be renamed -- ALTER
+          ;; TABLE moves the virtual table but not its shadow tables, and the
+          ;; renamed table answers KNN with nothing -- so the new vectors wait
+          ;; in a plain table and are copied in here.  One transaction: a
+          ;; failure anywhere above, or a vector of the wrong width here,
+          ;; leaves the old table answering.
+          (with-sqlite-transaction db
+            (sqlite-execute db "DELETE FROM data WHERE chunk IS NULL OR chunk = '';")
+            (sqlite-execute db (arc-data-embeddings-drop-table-sql))
+            (sqlite-execute db (arc-data-embeddings-create-table-sql))
+            (sqlite-execute db "INSERT INTO data_embeddings(rowid, embedding)
+                                SELECT id, embedding FROM data_embeddings_staging;")
+            (arc--record-embedder db arc-embedding-size)))
+      (sqlite-execute db "DROP TABLE IF EXISTS data_embeddings_staging;"))))
 ;;;###autoload
 (defun arc-async-recalculate-embeddings ()
   "Recalculate embeddings asynchronously."

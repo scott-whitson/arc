@@ -99,10 +99,13 @@ too, keeping each id's best-ranked position."
 ;;; Per-arm SQL --------------------------------------------------------------
 
 (ert-deftest aro-semantic-arm-omits-the-keyword-cte ()
-  (cl-letf (((symbol-function 'llm-embedding) (lambda (_p _t) [1.0 0.0 0.0])))
-    (let ((sql (arc--find-similar "q" nil 'semantic)))
-      (should (string-match-p "semantic_search" sql))
-      (should-not (string-match-p "keyword_search" sql)))))
+  ;; A temp database because an arm that embeds first checks the stored
+  ;; embedder (`arc-check-embedder').
+  (arc-test-with-temp-db
+   (cl-letf (((symbol-function 'llm-embedding) (lambda (_p _t) [1.0 0.0 0.0])))
+     (let ((sql (arc--find-similar "q" nil 'semantic)))
+       (should (string-match-p "semantic_search" sql))
+       (should-not (string-match-p "keyword_search" sql))))))
 
 (ert-deftest aro-keyword-arm-omits-the-semantic-cte-and-never-embeds ()
   "Embedding for a keyword-only run is wasted work, and on a large scope the
@@ -116,16 +119,17 @@ brute-force distance pass is not cheap."
         (should-not embedded)))))
 
 (ert-deftest aro-fused-arm-has-both-and-carries-the-weight ()
-  (cl-letf (((symbol-function 'llm-embedding) (lambda (_p _t) [1.0 0.0 0.0])))
-    (let* ((arc-rrf-semantic-weight 3)
-           (sql (arc--find-similar "q" nil)))
-      (should (string-match-p "semantic_search" sql))
-      (should (string-match-p "keyword_search" sql))
-      ;; regexp-quote, not a hand-written pattern: `+' is a postfix operator
-      ;; in an Emacs regexp, so " + " matches one-or-more spaces and never the
-      ;; literal plus this SQL contains.
-      (should (string-match-p
-               (regexp-quote "3.000000 / (60 + semantic_search.rank)") sql)))))
+  (arc-test-with-temp-db
+   (cl-letf (((symbol-function 'llm-embedding) (lambda (_p _t) [1.0 0.0 0.0])))
+     (let* ((arc-rrf-semantic-weight 3)
+            (sql (arc--find-similar "q" nil)))
+       (should (string-match-p "semantic_search" sql))
+       (should (string-match-p "keyword_search" sql))
+       ;; regexp-quote, not a hand-written pattern: `+' is a postfix operator
+       ;; in an Emacs regexp, so " + " matches one-or-more spaces and never the
+       ;; literal plus this SQL contains.
+       (should (string-match-p
+                (regexp-quote "3.000000 / (60 + semantic_search.rank)") sql))))))
 
 (ert-deftest aro-exact-arm-uses-a-literal-like-and-never-embeds ()
   "The exact arm is a `LIKE' over chunk text and skips the embedding call."

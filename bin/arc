@@ -10,12 +10,27 @@ set -uo pipefail
 
 die()  { printf 'Error: %s\n' "$1" >&2; exit 1; }
 dead() { printf 'Error: arc: emacs daemon not running\n' >&2; exit 2; }
+busy() {
+  printf 'Error: arc: emacs daemon busy: no answer within %ss (it is running, not dead; raise ARC_TIMEOUT to wait longer)\n' "$arc_timeout" >&2
+  exit 3
+}
+
+# A daemon that is reindexing, sitting at a minibuffer prompt or in the
+# debugger answers nothing, and without a limit every CLI call and the MCP
+# handshake hang with it. `emacsclient --timeout' does not help: the server
+# acknowledges the connection before it evaluates, so a busy daemon never
+# trips it (measured against Emacs 31). coreutils `timeout' does; where it is
+# missing the call runs without a limit, as it did before.
+arc_timeout="${ARC_TIMEOUT:-30}"
+case "$arc_timeout" in
+  ''|*[!0-9]*|0) die "ARC_TIMEOUT must be a positive integer number of seconds, got: $arc_timeout" ;;
+esac
 
 usage() {
   cat >&2 <<'USAGE'
 usage: arc <command> [options]
 
-  arc search QUERY [--scope NAME] [--collection NAME ...] [--kind KIND ...]
+  arc search [--] QUERY [--scope NAME] [--collection NAME ...] [--kind KIND ...]
              [--tag TAG ...] [--path-prefix ABSOLUTE-PATH] [--limit N]
              [--arm keyword|fused|exact] [--json]
   arc preview SOURCE_ID [--limit N] [--json]
@@ -24,7 +39,12 @@ usage: arc <command> [options]
   arc lifecycle [--limit N] [--json]
   arc mcp                         # newline-delimited JSON-RPC over stdio
 
-Exit: 0 ok, 1 error, 2 emacs daemon not running.
+Options must come before `--'; everything after it is the query, so a
+query may start with `-'.  ARC_TIMEOUT (default 30) is the seconds to
+wait for the daemon.  ARC_SOCKET names the daemon's server socket
+(passed as `emacsclient -s'); unset, emacsclient's default is used.
+
+Exit: 0 ok, 1 error, 2 emacs daemon not running, 3 emacs daemon busy.
 USAGE
   exit 1
 }
@@ -43,7 +63,13 @@ USAGE
 # characters print as themselves.
 evaluate() {
   local out status
-  out=$(emacsclient -e "$1" 2>&1); status=$?
+  if command -v timeout >/dev/null 2>&1; then
+    out=$(timeout "$arc_timeout" "${client[@]}" -e "$1" 2>&1); status=$?
+  else
+    out=$("${client[@]}" -e "$1" 2>&1); status=$?
+  fi
+  # 124 is `timeout' giving up. emacsclient itself never exits 124.
+  [ $status -eq 124 ] && busy
   if [ $status -ne 0 ]; then
     case "$out" in
       # emacsclient exits non-zero for a signalled Lisp error too, with the
@@ -131,6 +157,12 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --json)  json=1; shift ;;
     --help|-h) usage ;;
+    --)
+      shift
+      for word in "$@"; do
+        if [ -z "$query" ]; then query="$word"; else query="$query $word"; fi
+      done
+      break ;;
     -*) die "unknown option: $1" ;;
     *) if [ -z "$query" ]; then query="$1"; else query="$query $1"; fi; shift ;;
   esac
@@ -206,7 +238,23 @@ case "$cmd" in
       # unreadable; ash-shim-mcp-hands-emacsclient-a-readable-elisp-form is the
       # check that keeps the count honest.
       form="(let ((response (progn (require 'arc-tool) (arc-tool-mcp-dispatch $(elisp_string "$line"))))) (if response (decode-coding-string response 'utf-8) \"\"))"
-      out=$(evaluate "$form") || exit $?
+      out=$(evaluate "$form"); status=$?
+      if [ $status -eq 3 ]; then
+        # A busy daemon fails this request, not the server: exiting here would
+        # end a persistent MCP session over one slow call. The id is read with
+        # jq when it is installed; without it the error carries id null rather
+        # than an id cut out of JSON by a shell pattern. A notification (no id)
+        # gets no response, as JSON-RPC requires.
+        id=null
+        if command -v jq >/dev/null 2>&1; then
+          id=$(printf '%s' "$line" | jq -r 'if type == "object" and has("id") then (.id | tojson) else "absent" end' 2>/dev/null) || id=null
+          [ -n "$id" ] || id=null
+        fi
+        [ "$id" = absent ] && continue
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"arc daemon busy; retry"}}\n' "$id"
+        continue
+      fi
+      [ $status -eq 0 ] || exit $status
       [ -n "$out" ] && printf '%s\n' "$out"
     done
     exit 0 ;;

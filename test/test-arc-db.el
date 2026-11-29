@@ -81,6 +81,12 @@ relying on `data's ON DELETE CASCADE alone leaves them behind forever."
   (arc-test-with-temp-db
    (should (string-equal (caar (sqlite-select (arc-db) "PRAGMA journal_mode;")) "wal"))))
 
+(ert-deftest adb-busy-timeout-is-set ()
+  "A second process waits for the writer instead of failing at once with
+`database is locked'."
+  (arc-test-with-temp-db
+   (should (= (caar (sqlite-select (arc-db) "PRAGMA busy_timeout;")) 5000))))
+
 (ert-deftest adb-raw-delete-cascades-to-data ()
   "The ON DELETE CASCADE itself must fire, not just `arc-source-delete's
 explicit DELETE FROM data.  Deleting straight out of `sources' with no

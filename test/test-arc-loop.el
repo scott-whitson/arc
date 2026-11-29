@@ -84,6 +84,29 @@ the old value would score the candidate against arms it never produced."
     (should (= arc-rrf-k 60))
     (should (= arc-rrf-semantic-weight 2))))
 
+(defvar alo--setting-under-test nil
+  "A special variable for the apply-form test to set.")
+
+(ert-deftest alo-a-list-value-reaches-the-gate-as-data ()
+  "`(setq SYM VALUE)' evaluated the value: a JSON object arrives as an alist,
+and an unquoted alist in a gate process is a function call.  Printed and
+read back, as the driver does, it must arrive as the list it was."
+  (let ((arc-loop-baseline-file (make-temp-file "alo-baseline" nil ".eld")))
+    (setq alo--setting-under-test nil)
+    (unwind-protect
+        (let ((alist '((a . 1) (b . 2))))
+          (eval (car (read-from-string
+                      (format "%S" (arc-loop--apply-form
+                                    (arc-loop-setting (cons 'alo--setting-under-test alist))))))
+                t)
+          (should (equal alo--setting-under-test alist))
+          (setq alo--setting-under-test nil)
+          (with-temp-file arc-loop-baseline-file
+            (prin1 `((alo--setting-under-test . ,alist)) (current-buffer)))
+          (eval (car (read-from-string (format "%S" (arc-loop--baseline-apply-form)))) t)
+          (should (equal alo--setting-under-test alist)))
+      (delete-file arc-loop-baseline-file))))
+
 (ert-deftest alo-a-code-candidate-has-no-apply-form ()
   "A code candidate is already in place -- the gate process loaded arc from
 its patched copy -- so there must be nothing extra to apply."
@@ -138,10 +161,11 @@ number hides and a comparison does not."
          (live (mapcar #'car (arc-eval-fuse entry (arc-eval-shipped-config)
                                             arc-knn-candidates))))
     (should (= 5 (length live)))
-    (should (equal (arc-loop--offline-agrees-p (list (plist-put entry :live-ids live)))
+    (should (equal (arc-loop--offline-agrees-p
+                    (list :config nil :entries (list (plist-put entry :live-ids live))))
                    '(1 1)))
     (should (equal (arc-loop--offline-agrees-p
-                    (list (plist-put entry :live-ids (reverse live))))
+                    (list :config nil :entries (list (plist-put entry :live-ids (reverse live)))))
                    '(0 1)))))
 
 (ert-deftest alo-class-a-candidates-share-a-cache-and-class-b-does-not ()

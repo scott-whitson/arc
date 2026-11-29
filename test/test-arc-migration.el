@@ -30,6 +30,24 @@
      (should (= arc-db-schema-version
                 (caar (sqlite-select db "PRAGMA user_version;")))))))
 
+(ert-deftest am-a-v4-database-records-the-width-its-vectors-have ()
+  "A v4 database has vectors and no record of their embedder.  The migration
+takes the configured model and the width the table was created at -- not
+`arc-embedding-size', which may already name the next model."
+  (arc-test-with-temp-db
+   (let ((db (arc-db)))
+     (sqlite-execute db "DROP TABLE embedder;")
+     (sqlite-execute db "DROP TABLE data_embeddings;")
+     (sqlite-execute db "CREATE VIRTUAL TABLE data_embeddings USING vec0(embedding float[4]);")
+     (sqlite-execute db "PRAGMA user_version = 4;")
+     (arc--migrate-db db)
+     (should (equal (list (arc-embedder-model) 4) (arc-stored-embedder)))
+     (should (= arc-db-schema-version
+                (caar (sqlite-select db "PRAGMA user_version;"))))
+     ;; Idempotent: a second open does not overwrite the record.
+     (let ((arc-embedding-size 9)) (arc--migrate-db db))
+     (should (equal 4 (nth 1 (arc-stored-embedder)))))))
+
 (ert-deftest am-migration-is-idempotent ()
   (arc-test-with-temp-db
    (let ((db (arc-db)))

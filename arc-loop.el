@@ -159,19 +159,22 @@ decision rather than the metric."
 
 (defun arc-loop--corpus-generation ()
   "Return a fingerprint of the indexed corpus.
-Sources, their newest `indexed_at', and the chunk count -- three cheap
-facts that together move when anything a trial depends on moves.
+Sources, their newest `indexed_at', the chunk count, and the stored
+embedder -- cheap facts that together move when anything a trial depends
+on moves.
 
-KNOWN GAP, stated rather than discovered later: `arc-recalculate-embeddings'
-replaces every stored vector without touching `sources', so it does not
-move this fingerprint, and a trial that spans one would be scored against
-arms built from the old vectors.  Closing it means a recorded embedding
-generation, which is a change to arc's schema rather than to this file."
+The embedder is there because `arc-recalculate-embeddings' replaces every
+stored vector without touching `sources': without it a trial spanning a
+re-embed would be scored against arms built from the old vectors.  A
+re-embed with the SAME model and width still does not move it, and does
+not need to: the vectors it writes are the ones it replaced."
   (let ((row (car (sqlite-select
                    (arc-db)
                    "SELECT count(*), max(indexed_at),
-                           (SELECT count(*) FROM data) FROM sources;"))))
-    (format "%s-%s-%s" (nth 0 row) (nth 1 row) (nth 2 row))))
+                           (SELECT count(*) FROM data) FROM sources;")))
+        (embedder (arc-stored-embedder)))
+    (format "%s-%s-%s-%s:%s" (nth 0 row) (nth 1 row) (nth 2 row)
+            (nth 0 embedder) (nth 1 embedder))))
 
 (defun arc-loop--preconditions ()
   "Signal unless the loop can produce a comparable measurement.
@@ -355,6 +358,7 @@ against its own arms and call the result a comparison."
   (let ((key (mapconcat #'identity
                         (delq nil (list (arc-loop--eval-set-hash)
                                         (arc-loop--corpus-generation)
+                                        "v2"
                                         (mapconcat #'identity
                                                    (mapcar #'car arc-index-plan) ",")
                                         class
@@ -365,21 +369,92 @@ against its own arms and call the result a comparison."
                         "-")))
     (expand-file-name (concat (secure-hash 'sha1 key) ".eld") arc-loop-scratch-directory)))
 
+(defun arc-loop--cache-entries (cache)
+  "The arm entries in CACHE, which is the stored plist.
+Behind an accessor because the file also carries the fusion config the arms were
+fetched under, and every reader wants only the entries."
+  (plist-get cache :entries))
+
+(defun arc-loop--cache-config (cache)
+  "The fusion config the arms in CACHE were fetched under, or nil."
+  (plist-get cache :config))
+
+(defun arc-loop--folds-won (base cand)
+  "Folds of the dev set where CAND's document nDCG@10 beats BASE's.
+Dev is 45 questions, which is few enough that a change can improve it by
+accident -- `arc-rrf-semantic-weight=0.5' lifts dev from 0.5406 to 0.5783 and
+drops the held-out split from 0.6574 to 0.6292. This is what stops the gate
+being a machine for fitting 45 questions."
+  (let ((b (plist-get base :folds))
+        (c (plist-get cand :folds)))
+    (if (and b c (= (length b) (length c)))
+        (cl-count-if (lambda (pair) (> (nth 1 pair) (nth 0 pair)))
+                     (cl-mapcar #'list b c))
+      0)))
+
 (defun arc-loop--arm-cache (file)
-  "Return the arm cache stored in FILE, building and storing it if absent.
-Building it re-embeds every question and sweeps both arms over the whole
-pool, which measured 155-158 seconds; rescoring a candidate against it
-measured 0.09.  That is the whole reason the cache is a file: one build
-per generation, shared by every candidate in it."
+  "Return the arm cache in FILE as (:config CONFIG :entries ENTRIES).
+Building it re-embeds every question and sweeps both arms over the whole pool,
+which measured 155-158 seconds; rescoring a candidate against it measured 0.09.
+That is why it is a file: one build per generation, shared by every candidate.
+
+The config is stored because the arms carry a `:live-ids' reference produced by
+the live query under the config in force when they were fetched. A candidate
+that changes the fusion changes its own config, so an agreement check that used
+the candidate's config compared two different measurements -- and refused a
+legitimate class A candidate for it."
   (if (file-exists-p file)
       (with-temp-buffer
         (insert-file-contents file)
-        (read (current-buffer)))
-    (let ((cache (arc-eval-cache-arms (arc-eval-read-set arc-eval-set-file))))
+        (let ((stored (read (current-buffer))))
+          (if (eq (car-safe stored) :config)
+              stored
+            ;; pre-v2: a bare list of entries, no config recorded.
+            (list :config nil :entries stored))))
+    (let* ((config (arc-eval-shipped-config))
+           (entries (arc-eval-cache-arms (arc-eval-read-set arc-eval-set-file))))
       (with-temp-file file
         (let ((print-length nil) (print-level nil))
-          (prin1 cache (current-buffer))))
-      cache)))
+          (prin1 (list :config config :entries entries) (current-buffer))))
+      (list :config config :entries entries))))
+
+(defcustom arc-loop-resample-folds 5
+  "Folds the dev set is split into for the acceptance test.
+The gate measures on dev and dev is 45 questions, which is few enough that a
+change can improve it by accident. A candidate is accepted only if its gain also
+wins most folds -- see `arc-loop-resample-min-folds'."
+  :type 'natnum :group 'arc-loop)
+
+(defcustom arc-loop-resample-min-folds 4
+  "Folds a candidate must win, of `arc-loop-resample-folds'.
+Measured, this is the difference between a gate and a machine for fitting 45
+questions: `arc-rrf-semantic-weight=0.5' lifts dev from 0.5406 to 0.5783 and
+drops the held-out split from 0.6574 to 0.6292."
+  :type 'natnum :group 'arc-loop)
+
+(defun arc-loop--fold-metrics (cache config)
+  "Document nDCG@10 per fold for CACHE at CONFIG, one number per fold.
+Folds are cut by a hash of the question text, so the baseline and the candidate
+-- separate processes -- partition the questions identically."
+  (let* ((folds arc-loop-resample-folds)
+         (kmax (apply #'max arc-eval-k))
+         (buckets (make-vector folds nil)))
+    (dolist (entry (arc-loop--cache-entries cache))
+      ;; The same entries `arc-eval-score-config' scores: positive, and in the
+      ;; split being measured.  Folds over held-out questions would let the
+      ;; acceptance test read the split the gate is never allowed to see.
+      (when (and (not (plist-get (plist-get entry :q) :negative))
+                 (eq (plist-get entry :split) arc-loop-eval-split))
+        (let* ((text (or (plist-get (plist-get entry :q) :question) ""))
+               (index (mod (string-to-number (substring (secure-hash 'sha1 text) 0 8) 16)
+                           folds)))
+          (aset buckets index (cons entry (aref buckets index))))))
+    (cl-loop for bucket across buckets
+             collect (let ((m (arc-eval-metrics
+                               (mapcar (lambda (e)
+                                         (arc-eval--entry-ranks e config 'document))
+                                       bucket))))
+                       (or (alist-get kmax (plist-get m :ndcg)) 0.0)))))
 
 (defun arc-loop--offline-agrees-p (cache)
   "Return (AGREE TOTAL) for CACHE's positive questions.
@@ -389,9 +464,12 @@ Class A scores are computed by the offline fusion, so a corpus where the
 two disagree is a corpus where class A is measuring code the live query
 does not run, and accepting anything there would be an accident."
   (let ((kmax (apply #'max arc-eval-k))
-        (shipped (arc-eval-shipped-config))
+        ;; The config the arms were fetched under, NOT this process's: a
+        ;; candidate that changes the fusion would otherwise be checked against
+        ;; a reference taken under a different one.
+        (shipped (or (arc-loop--cache-config cache) (arc-eval-shipped-config)))
         (total 0) (agree 0))
-    (dolist (entry cache)
+    (dolist (entry (arc-loop--cache-entries cache))
       (unless (plist-get (plist-get entry :q) :negative)
         (setq total (1+ total))
         (when (equal (plist-get entry :live-ids)
@@ -420,12 +498,14 @@ driver has already put the candidate's directory on `load-path', so
                ;; that announces itself.
                (when apply-form (eval apply-form t))
                (let* ((cache (arc-loop--arm-cache cache-file))
+                      (entries (arc-loop--cache-entries cache))
+                      (config (arc-eval-shipped-config))
                       (agrees (arc-loop--offline-agrees-p cache))
-                      (score (arc-eval-score-config cache (arc-eval-shipped-config)
-                                                    arc-loop-eval-split))
+                      (score (arc-eval-score-config entries config arc-loop-eval-split))
                       (objective (arc-eval--objective score)))
                  (list :ok t :objective objective :agrees agrees
-                       :shipped (arc-eval-shipped-config)
+                       :shipped config
+                       :folds (arc-loop--fold-metrics cache config)
                        :document (plist-get score :document))))
            (error (list :ok nil :error (format "%S" err))))))
     (with-temp-file result-file
@@ -642,9 +722,16 @@ accepted CODE candidate has no installer yet, and its note says so."
 questions, so every score this loop can compute is of a retriever the caller does \
 not run; a candidate accepted here would be an accident"
                                    (car agrees) (cadr agrees)))
-              (setq status (if (arc-eval--better-p after before) "accepted" "rejected")
+              (setq status (if (and (arc-eval--better-p after before)
+                                    (>= (arc-loop--folds-won base cand)
+                                        arc-loop-resample-min-folds))
+                               "accepted" "rejected")
                     note (format "%s; shipped %S; offline agrees %d/%d"
-                                 (or (arc-loop--install candidate status) "no strict gain")
+                                 (or (arc-loop--install candidate status)
+                                     (format "no accepted gain (%d/%d folds, %d to accept)"
+                                             (arc-loop--folds-won base cand)
+                                             arc-loop-resample-folds
+                                             arc-loop-resample-min-folds))
                                  (plist-get cand :shipped)
                                  (car agrees) (cadr agrees)))))))))
     (let ((row (list :class class :kind kind :target target :diff (or (plist-get candidate :diff) "")
@@ -887,7 +974,7 @@ which became those groups being outside the scope being searched."
          (dev (cl-remove-if-not
                (lambda (e) (and (not (plist-get (plist-get e :q) :negative))
                                 (eq 'dev (plist-get e :split))))
-               cache)))
+               (arc-loop--cache-entries cache))))
     (arc-eval--diagnose-scope)
     (princ (format "%d positive dev questions\n\n" (length dev)))
     (dolist (level '(chunk document))
@@ -916,7 +1003,7 @@ side is what made that visible rather than assumed."
   (let ((cache (arc-loop--arm-cache (arc-loop--cache-file "b" nil :baseline)))
         (tested 0))
     (arc-eval--diagnose-scope)
-    (dolist (e (take 25 cache))
+    (dolist (e (take 25 (arc-loop--cache-entries cache)))
       (let* ((q (plist-get e :q))
              (text (plist-get q :question))
              (scope (arc-scope-normalize (plist-get q :scope))))
@@ -1020,7 +1107,7 @@ both: those are different levers, and only one of them is a query problem."
                    (file-name-nondirectory file)
                    (if existed "reused" "built")
                    "class" "question" "sem" "kw" "fused" "expects"))
-    (dolist (entry cache)
+    (dolist (entry (arc-loop--cache-entries cache))
       (let ((q (plist-get entry :q)))
         (unless (or (plist-get q :negative)
                     (not (eq 'dev (arc-eval-question-split q))))

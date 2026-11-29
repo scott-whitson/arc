@@ -601,6 +601,7 @@ run once more for the latency report and as the reference the offline
 That last reference is taken with the same `arc-knn-candidates' binding
 `arc-search-documents' uses, because the arms are: see the comment on
 `live' below for what an unbound reference measured."
+  (arc-check-embedder)
   (let ((set (or set (arc-eval-read-set arc-eval-set-file)))
         (kmax (apply #'max arc-eval-k)))
     (mapcar

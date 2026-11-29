@@ -61,8 +61,9 @@
 ;; the synchronous path, interrupted with `C-g' mid-source, lost 7 of
 ;; 10 chunks the same way.
 ;;
-;; The asynchronous path also does not prune: see `arc-reindex-all''s
-;; docstring and `arc--reindex-async-next-cell'.
+;; The asynchronous path prunes too, but only a collection whose pass
+;; completed uncancelled: see `arc-reindex-all''s docstring and
+;; `arc--reindex-async-next-cell'.
 ;;
 ;; This is deliberately NOT built on `async-start' (the `arc--async-do'
 ;; pattern `arc-find-similar' and `arc-async-recalculate-embeddings' use).
@@ -1392,9 +1393,15 @@ completely intact; the handful of embeddings already computed for it
 are wasted, not written piecemeal the way an earlier version of this
 used to risk.
 
-This never prunes, cancelled or not -- the asynchronous path does not
-prune at all; see `arc-reindex-all''s docstring.  Sources not yet
-reached are simply left as they were until the next run.
+A cancelled run prunes nothing from here on.  The asynchronous path
+prunes a collection only when that collection's pass ran to the end
+uncancelled with every deferred entry expanded (see
+`arc--reindex-async-next-cell' and `arc-reindex-all''s docstring), so a
+collection that finished before this call keeps the prune it already
+ran, and the collection in progress, cut short, is not pruned: its walk
+is incomplete, and pruning against it would delete sources the walk had
+not reached yet.  Sources not yet reached are left as they were until
+the next run.
 
 Also clears `arc--reindex-async-active' immediately, as an escape
 hatch: ordinarily the run itself clears it once every in-flight
