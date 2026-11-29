@@ -90,5 +90,13 @@ done
 # not otherwise distinguishable from the shell's own exit status alone.
 echo "---"
 for f in "${unisolated[@]}"; do echo "unisolated suite: $f"; done
+# Locally a skip is a choice (no vec0 installed); in CI it means the suites
+# that cover the index, search and tool surfaces did not run while the job
+# went green. ARC_REQUIRE_VEC0=1, which CI sets, turns any skip into a
+# failure.
+if [ "${ARC_REQUIRE_VEC0:-}" = 1 ] && [ "$skipped" -gt 0 ]; then
+  echo "ARC_REQUIRE_VEC0=1 and ${skipped} suite(s) skipped" >&2
+  fail=1
+fi
 echo "arc test summary: ${total_tests} test(s) run across $(( $(ls test/test-*.el | wc -l) - skipped )) suite(s), ${skipped} suite(s) skipped (no vec0 extension found), exit ${fail}"
 exit "$fail"

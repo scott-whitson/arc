@@ -97,6 +97,12 @@ evaluate() {
 
 command -v emacsclient >/dev/null 2>&1 || die "emacsclient not found on PATH"
 
+# ARC_SOCKET selects a daemon other than the default one: a dedicated
+# serving daemon (`emacs --daemon=arc'), or a scratch daemon a test starts
+# so it never touches the operator's own.
+client=(emacsclient)
+[ -n "${ARC_SOCKET:-}" ] && client+=(-s "$ARC_SOCKET")
+
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 

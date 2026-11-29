@@ -7,7 +7,7 @@
 ;; Maintainer: Scott Whitson
 ;; URL: http://github.com/scott-whitson/arc
 ;; Keywords: help local tools
-;; Package-Requires: ((emacs "29.2") (llm "0.18.1") (async "1.9.8") (plz "0.9") (transient "0.13.5"))
+;; Package-Requires: ((emacs "30.1") (llm "0.18.1") (async "1.9.8") (plz "0.9") (transient "0.13.5"))
 ;; Version: 0.1.0
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

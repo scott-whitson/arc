@@ -133,9 +133,10 @@ from its text, re-reading no file.
 
 ** Installation
 
-You need Emacs 29.2 or newer to run arc at all. Loading the ~vec0~
-vector-search extension below may need more: see the note at the end
-of this section.
+You need Emacs 30.1 or newer to run arc at all. Emacs 30 is the floor
+because ~with-sqlite-transaction~ rolls back on error from that release
+on, and the embedding rebuild depends on that to keep the old vectors
+when a rebuild fails.
 
 arc also needs *SQLite 3.39 or newer* (released 2022). The fused
 retrieval arm joins the semantic and keyword result sets with ~FULL OUTER
@@ -242,19 +243,6 @@ rename that happens to sit on Emacs's allow-list will still pass
 ~sqlite-load-extension~ (returning ~nil~, not raising), but arc now
 catches that ~nil~ immediately, at database-open time, instead of
 letting it surface later and more confusingly at first real use.
-
-**** A possibly-higher Emacs floor for this extension specifically
-
-This package's own code needs nothing past Emacs 29.2 (see
-~Package-Requires~). Whether *loading ~vec0~* needs more is a separate
-question this document cannot fully answer. It is commonly said that
-~vec0~ was added to Emacs's sqlite extension allow-list some time
-after Emacs 29.4 shipped, but nothing on this host -- no Emacs 29
-install and no Emacs source tree -- can confirm or date that from the
-outside, so treat it as unverified rather than a citable fact here.
-What is confirmed directly: ~vec0~ loads and works on Emacs 30.2. If
-you are on Emacs 29 and ~vec0~ loads (or doesn't) for you, we'd like
-to know either way.
 
 ** Usage
 
