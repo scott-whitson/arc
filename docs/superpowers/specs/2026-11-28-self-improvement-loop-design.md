@@ -12,6 +12,48 @@ a held-out measurement, and records what happened in arc's own database. It is
 not a general agent. It is a harness around a fitness function that already
 exists.
 
+## The fusion lever, and the held-out split that closed it
+
+After the scope fix, `arc-loop-absent-groups` put all 8 remaining misses in one
+class: their sources' chunks are **in the pool**, at fused positions 11 to 127.
+Two of the eight rank 1 and 2 in the keyword arm while sitting at fused rank 71
+and 127, which looks like a fusion that buries keyword winners under the semantic
+arm's mass -- and the sweep agreed, on `dev`:
+
+| config, `dev` | doc nDCG@10 | recall@10 |
+|---|---|---|
+| shipped `rrf :k 60 :w 2` | 0.5406 | 0.8261 |
+| `rrf :k 10 :w 0.5` | 0.5886 | 0.8043 |
+| `cc-zscore :w 0.5` | **0.6176** | **0.8696** |
+
+The held-out split refuses all of it:
+
+| config | `dev` nDCG@10 | **`test` nDCG@10** |
+|---|---|---|
+| shipped `rrf :k 60 :w 2` | 0.5406 | **0.6574** |
+| `cc-zscore :w 0.5` | 0.6176 | 0.6526 |
+| `rrf :k 60 :w 0.5` | 0.5783 | 0.6292 |
+| `rrf :k 10 :w 0.75` | 0.6019 | 0.6181 |
+| `rrf :k 10 :w 0.5` | 0.5886 | 0.5919 |
+| `cc-minmax :w 0.3` | 0.6028 | 0.5809 |
+
+Every configuration that beats the shipped one on `dev` is worse on `test`. That
+is what selecting among ~100 configurations on 45 questions looks like, and it is
+the whole reason `test` exists and is read once. **Do not re-try the fusion grid
+on this corpus and this eval set**: the answer is that the shipped setting
+generalises best.
+
+Two consequences worth keeping:
+
+- **A near-miss rank is not a diagnosis.** "Fused rank 11-127 with a rank-2
+  keyword hit" reads as a fusion bug and is not one; only the held-out split can
+  tell those apart.
+- **The offline sweep explores configs the live query cannot express.**
+  `cc-zscore` is a real family in `arc-eval-fuse`, and the live SQL implements RRF
+  only -- so the widest part of the sweep's space is not shippable without new SQL
+  in `arc--find-similar`. Worth knowing before treating a sweep winner as a
+  change.
+
 ## Read this first: the gate measured the wrong corpus
 
 Every measurement in this document taken before 2026-11-28 20:40 was taken with

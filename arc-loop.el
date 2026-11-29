@@ -877,7 +877,12 @@ costs no embedding.  This is the diagnostic that turned one number into
 the next: recall@10 0.48 became 39% of groups outside the candidate set,
 which became those groups being outside the scope being searched."
   (interactive)
-  (let* ((cache (arc-loop--arm-cache (arc-loop--cache-file "b" nil :baseline)))
+  ;; The buckets below reach 200, so the measurement must reach 200.  Without
+  ;; this the run reports "0% at rank 11-200" having only ever looked at the
+  ;; top ten -- an empty bucket that reads as a finding, which is how a
+  ;; diagnostic becomes a source of wrong numbers rather than of evidence.
+  (let* ((arc-eval-k (sort (delete-dups (append arc-eval-k '(200))) #'<))
+         (cache (arc-loop--arm-cache (arc-loop--cache-file "b" nil :baseline)))
          (shipped (arc-eval-shipped-config))
          (dev (cl-remove-if-not
                (lambda (e) (and (not (plist-get (plist-get e :q) :negative))
@@ -931,6 +936,143 @@ side is what made that visible rather than assumed."
                            (let ((arc-knn-candidates pool)) (arc-scope-vector-plan scope))
                            (length shallow) (length deep)))))))
     (princ (format "\n%d question(s)\n" tested))))
+
+;;; Which expectation groups are missed, and why --------------------------------
+
+(defun arc-loop--absent-expected-ids (group)
+  "Source ids GROUP's clauses expect.
+GROUP is a LIST OF CLAUSES: `arc-eval--groups' normalizes every group,
+including (:any ...), to that shape before any caller sees it."
+  (let (ids)
+    (dolist (clause group)
+      (setq ids
+            (append ids
+                    (mapcar #'car
+                            (sqlite-select
+                             (arc-db)
+                             (format "SELECT id FROM sources WHERE %s;"
+                                     (arc-eval--expect-sql clause)))))))
+    (delete-dups ids)))
+
+(defun arc-loop--absent-label (group)
+  "A short name for what GROUP's first clause asks for."
+  (let ((clause (car group)))
+    (or (plist-get clause :option-name)
+        (plist-get clause :path-suffix)
+        (plist-get clause :info-node)
+        (plist-get clause :path)
+        "(by kind only)")))
+
+(defun arc-loop--pool-source-ids (source-table)
+  "Source ids present in the arms, read from the cache's own table.
+Membership in that table IS membership in the arms, so there is no second
+id space to confuse -- which is how two earlier attempts at this went wrong."
+  (let (ids)
+    (maphash (lambda (_data-id source) (push (plist-get source :source-id) ids))
+             source-table)
+    (delete-dups (delq nil ids))))
+
+(defun arc-loop--best-arm-rank (rows source-table expected)
+  "Lowest arm rank in ROWS belonging to one of EXPECTED, or nil.
+An arm row is (ID RANK SCORE), so the rank is already in the cache and
+nothing has to be re-derived to ask this."
+  (let (best)
+    (dolist (row rows)
+      (let ((sid (plist-get (gethash (car row) source-table) :source-id)))
+        (when (and sid (memq sid expected))
+          (let ((rank (nth 1 row)))
+            (when (or (null best) (< rank best)) (setq best rank))))))
+    best))
+
+(defun arc-loop--fused-position (entry expected)
+  "Return (POSITION TOTAL) for the first fused row belonging to EXPECTED."
+  (let* ((source-table (plist-get entry :sources))
+         (rows (arc-eval-fuse entry (arc-eval-shipped-config) most-positive-fixnum))
+         (position 0)
+         (found nil))
+    (dolist (row rows)
+      (setq position (1+ position))
+      (let ((sid (plist-get (gethash (car row) source-table) :source-id)))
+        (when (and (not found) sid (memq sid expected)) (setq found position))))
+    (list found position)))
+
+;;;###autoload
+(defun arc-loop-absent-groups ()
+  "Classify every missed `dev' group, and say which arm is failing.
+Five classes, mutually exclusive, each pointing at a different fix: a source
+the corpus lacks (a grader defect), a source with no content, an answer
+outside its own question's scope, a source the arms never surface, and a
+source in the pool but ranked below the cutoff.
+
+The last class carries the arm ranks, because ranked-low is not a fix until
+you know whether the rank is low in the semantic arm, the keyword arm, or
+both: those are different levers, and only one of them is a query problem."
+  (interactive)
+  (arc-eval--diagnose-scope)
+  (let* ((file (arc-loop--cache-file "b" nil :baseline))
+         (existed (file-exists-p file))
+         (cache (arc-loop--arm-cache file))
+         (shipped (arc-eval-shipped-config))
+         (tally (make-hash-table :test #'eq))
+         (absent 0)
+         (rows nil))
+    (princ (format "cache %s (%s)\n%-13s %-30s %-8s %-8s %-9s %s\n\n"
+                   (file-name-nondirectory file)
+                   (if existed "reused" "built")
+                   "class" "question" "sem" "kw" "fused" "expects"))
+    (dolist (entry cache)
+      (let ((q (plist-get entry :q)))
+        (unless (or (plist-get q :negative)
+                    (not (eq 'dev (arc-eval-question-split q))))
+          (let* ((src (plist-get entry :sources))
+                 (pred (arc-scope-predicate (arc-scope-normalize (plist-get q :scope))))
+                 (groups (arc-eval--groups q))
+                 (ranks (arc-eval--entry-ranks entry shipped 'chunk)))
+            (dotimes (i (length groups))
+              (when (null (nth i ranks))
+                (setq absent (1+ absent))
+                (let* ((g (nth i groups))
+                       (ids (arc-loop--absent-expected-ids g))
+                       (list-sql (and ids (arc-sqlite-format-int-list ids)))
+                       (chunks (if list-sql
+                                   (caar (sqlite-select
+                                          (arc-db)
+                                          (format "SELECT count(*) FROM data WHERE source_id IN %s;"
+                                                  list-sql)))
+                                 0))
+                       (in-scope (if (zerop chunks)
+                                     0
+                                   (caar (sqlite-select
+                                          (arc-db)
+                                          (format "SELECT count(*) FROM data d
+                                                   JOIN sources s ON s.id = d.source_id
+                                                   WHERE s.id IN %s AND (%s);"
+                                                  list-sql pred)))))
+                       (pool (arc-loop--pool-source-ids src))
+                       (in-pool (cl-some (lambda (sid) (memq sid pool)) ids))
+                       (sem (arc-loop--best-arm-rank (plist-get entry :semantic) src ids))
+                       (kw (arc-loop--best-arm-rank (plist-get entry :keyword) src ids))
+                       (fused (arc-loop--fused-position entry ids))
+                       (class (cond ((null ids) 'no-source)
+                                    ((zerop chunks) 'no-chunks)
+                                    ((zerop in-scope) 'out-of-scope)
+                                    ((not in-pool) 'not-in-pool)
+                                    (t 'ranked-low))))
+                  (puthash class (1+ (gethash class tally 0)) tally)
+                  (push (format "%-13s %-30s %-8s %-8s %-9s %s"
+                                class
+                                (substring (plist-get q :question) 0
+                                           (min 28 (length (plist-get q :question))))
+                                (or sem "-")
+                                (or kw "-")
+                                (format "%s/%s" (or (nth 0 fused) "-") (nth 1 fused))
+                                (arc-loop--absent-label g))
+                        rows))))))))
+    (princ (format "missed groups: %d\n" absent))
+    (dolist (class '(no-source no-chunks out-of-scope not-in-pool ranked-low))
+      (princ (format "  %-14s %d\n" class (gethash class tally 0))))
+    (princ "\n")
+    (dolist (row (reverse rows)) (princ (concat row "\n")))))
 
 (provide 'arc-loop)
 ;;; arc-loop.el ends here
