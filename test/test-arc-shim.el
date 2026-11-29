@@ -437,5 +437,62 @@ self-identifying prefix, must still classify as a dead daemon."
     (should (= (car result) 2))
     (should (string-match-p "daemon not running" (cdr result)))))
 
+;;; --- The payload `emacsclient -e' is handed, which the stubs above never ---
+;;; looked at.
+;;
+;; Every other mcp test here stands in a fake `emacsclient' that prints canned
+;; output and ignores its argument, so the FORM the shim builds was never read
+;; by anything.  It shipped unbalanced -- one `)' short, in the `let' wrapping
+;; the dispatch call -- for as long as the branch has existed: `emacsclient -e'
+;; cannot read it, which reaches the MCP client as a transport failure, so no
+;; client could use `arc mcp' and nothing here noticed.  A stub that READS the
+;; form instead of ignoring it is the whole fix: the shim's payload is elisp,
+;; and elisp can be read.
+
+(ert-deftest ash-shim-mcp-hands-emacsclient-a-readable-elisp-form ()
+  "The payload must be a complete elisp form, with nothing after it.
+A missing paren is not a cosmetic slip: `emacsclient -e` cannot read it,
+the shim sees a non-zero status, and the MCP client gets a transport error
+that names none of that.  A stray close is as bad as a missing one, which
+is why this also checks that reading consumed the whole string.
+
+The stub RECORDS the form instead of ignoring it, which is the only thing
+the other mcp stubs here do not do -- and the reason an unreadable payload
+survived every one of them."
+  (let* ((dir (make-temp-file "ash-fake-mcp-form" t))
+         (stub (expand-file-name "emacsclient" dir))
+         (form-file (expand-file-name "form" dir))
+         (status nil)
+         (output "")
+         (form ""))
+    (unwind-protect
+        (progn
+          (with-temp-file stub
+            (insert
+             (format (concat "#!/usr/bin/env bash\n"
+                             "printf '%%s' \"$2\" > %s\n"
+                             "printf '%%s\\n' '\"{}\"'\n")
+                     (shell-quote-argument form-file))))
+          (set-file-modes stub #o755)
+          (let ((process-environment
+                 (cons (format "PATH=%s:%s" dir (getenv "PATH"))
+                       process-environment)))
+            (with-temp-buffer
+              (insert "{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+              (setq status (call-process-region (point-min) (point-max)
+                                                ash-shim t '(t t) nil "mcp"))
+              (setq output (buffer-string))))
+          (when (file-exists-p form-file)
+            (setq form (with-temp-buffer
+                         (insert-file-contents form-file)
+                         (buffer-string))))
+          (should (= status 0))
+          (should (string-match-p "arc-tool-mcp-dispatch" form))
+          (should (condition-case nil
+                      (let ((read-result (read-from-string form)))
+                        (= (cdr read-result) (length form)))
+                    (error nil))))
+      (delete-directory dir t))))
+
 (provide 'test-arc-shim)
 ;;; test-arc-shim.el ends here

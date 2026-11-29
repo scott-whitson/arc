@@ -196,7 +196,16 @@ case "$cmd" in
       # empty string before emacsclient prints it, because printing Emacs's
       # literal `nil' would put a non-JSON line on stdout and desynchronise
       # every subsequent MCP message in this persistent loop.
-      form="(let ((response (progn (require 'arc-tool) (arc-tool-mcp-dispatch $(elisp_string "$line")))) (if response (decode-coding-string response 'utf-8) \"\"))"
+      # The form must be a COMPLETE elisp form: `emacsclient -e` reads it, and
+      # an unbalanced one answers `End of file during parsing`, which reaches
+      # the MCP client as a transport failure naming none of that.  The literal
+      # parens after the substitution must therefore count four -- dispatch,
+      # progn, the `response` binding, the binding list -- because the
+      # substitution closes itself with its own `)` instead of closing a Lisp
+      # form.  The first version of this line counted three and shipped
+      # unreadable; ash-shim-mcp-hands-emacsclient-a-readable-elisp-form is the
+      # check that keeps the count honest.
+      form="(let ((response (progn (require 'arc-tool) (arc-tool-mcp-dispatch $(elisp_string "$line"))))) (if response (decode-coding-string response 'utf-8) \"\"))"
       out=$(evaluate "$form") || exit $?
       [ -n "$out" ] && printf '%s\n' "$out"
     done
