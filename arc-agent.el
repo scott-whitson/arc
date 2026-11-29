@@ -580,6 +580,13 @@ a verdict, and the patch is shown rather than applied."
         nil)
        (t
         (let ((candidate (arc-agent--candidate proposal region)))
+          ;; A replacement-shaped proposal carries no patch of its own: the
+          ;; patch is the one the gate will run, and everything downstream --
+          ;; the transcript, the apply button, `arc-agent--last-code' -- reads
+          ;; it from the proposal.  Attaching it here also means an apply
+          ;; applies exactly what was measured, not what was asked for.
+          (when (plist-get candidate :diff)
+            (setf (alist-get 'diff proposal) (plist-get candidate :diff)))
           (if (null candidate)
               (progn (message "arc-agent: a %S proposal with nothing usable in it"
                               (alist-get 'kind proposal))
