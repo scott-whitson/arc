@@ -101,8 +101,16 @@ Defaults to the ARC_VEC0_PATH environment variable (set by Nix)."
   (format "INSERT INTO kinds (name) VALUES %s ON CONFLICT DO NOTHING;"
           (mapconcat (lambda (k) (format "('%s')" k)) arc-kind-list ", ")))
 
-(defconst arc-db-schema-version 3
+(defconst arc-db-schema-version 4
   "Current schema version.  Bump when adding a migration.
+4 added `mutations': the self-improvement loop's journal.  It is not
+retrieval data, and it is deliberately in this database anyway -- WAL,
+`arc--init-db' and the migration list already exist here, and one file is
+the point of the exercise.  The table describes changes to arc rather than
+documents arc indexes, which is why it is documented in arc-loop.el and in
+docs/superpowers/specs/2026-11-28-self-improvement-loop-design.md rather
+than in the README's data-model section.
+
 3 added `collections.provenance': freshness for the kinds whose content
 cannot change without an underlying store path or flake.lock changing.
 Per-source hashing would be 37,780 hashes to learn one bit -- see
@@ -151,6 +159,36 @@ covers all five kinds."
   line_start INTEGER,
   line_end INTEGER,
   title TEXT
+);")
+
+(defun arc-mutations-create-table-sql ()
+  "Generate sql for creating the mutations table.
+The self-improvement loop's journal -- see `arc-loop-run'.  `diff' is
+stored verbatim rather than referenced, because a rejected candidate is
+never committed and its scratch copy is deleted; the journal is the only
+survivor, and the only place that can answer what exactly was tried.
+`eval_set_hash' and `corpus_generation' are per row, not per run: they
+are what make two rows comparable, which is the whole property the table
+exists to provide.  Lineage columns -- which trial produced which -- are
+deliberately absent until there is a proposer to fill them, and arrive by
+`arc--ensure-column' like every earlier migration."
+  "CREATE TABLE IF NOT EXISTS mutations (
+  id INTEGER PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  class TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  diff TEXT NOT NULL,
+  eval_set_hash TEXT NOT NULL,
+  corpus_generation TEXT,
+  static_gate TEXT,
+  test_gate TEXT,
+  objective_before TEXT,
+  objective_after TEXT,
+  dev_before REAL,
+  dev_after REAL,
+  status TEXT NOT NULL,
+  note TEXT
 );")
 
 (defun arc--sql-quote (value)
@@ -317,6 +355,7 @@ exactly `vec0.so' (or your platform's loadable-module suffix)"
   (sqlite-execute db (arc-sources-create-table-sql))
   (sqlite-execute db (arc-sources-create-index-sql))
   (sqlite-execute db (arc-data-create-table-sql))
+  (sqlite-execute db (arc-mutations-create-table-sql))
   (sqlite-execute db (arc-data-embeddings-create-table-sql))
   (sqlite-execute db (arc-data-fts-create-table-sql))
   (arc--migrate-db db))

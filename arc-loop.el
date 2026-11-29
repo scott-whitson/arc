@@ -1,0 +1,821 @@
+;;; arc-loop.el --- gate a change to arc against a held-out measurement -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Scott Whitson
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;;
+;; The contract is docs/superpowers/specs/2026-11-28-self-improvement-loop-design.md.
+;; Read that first; this file is the smallest thing that satisfies it.
+;;
+;; What this is: a candidate change, a gate, a verdict, and a journal row.  What
+;; this is NOT, yet, is a proposer.  A candidate comes from a plist a human
+;; writes, so the gate can be made trustworthy before a model is plugged into it.
+;; Every interesting failure of a loop like this is a gate failure, and a gate
+;; failure found by a model is a gate failure found late and expensively.
+;;
+;; Three decisions here are load-bearing, and each one was chosen against the
+;; cheaper alternative:
+;;
+;;   - Every gate runs in a BATCH process, never in the daemon.  `bin/arc' is
+;;     right that a batch CLI would be the wrong transport for retrieval, but a
+;;     gate is the opposite case: it needs a disposable image.  The daemon's
+;;     image cannot be snapshotted (`dump-emacs-portable' has no way to capture a
+;;     live session with a sqlite handle and a running server), so any in-daemon
+;;     revert would be a reload at best and a restart at worst.  The daemon is
+;;     therefore never mutated at all before a candidate is accepted, and in this
+;;     version not even then.
+;;
+;;   - Nothing here writes to the repository unless a candidate is accepted, and
+;;     in this version an acceptance is only recorded.  Installing is a human
+;;     step.  That makes the whole loop safe to run against a live arc today,
+;;     which is worth more right now than an automatic install whose revert
+;;     semantics have never been exercised.
+;;
+;;   - A class A candidate is scored by `arc-eval-fuse' -- the OFFLINE fusion --
+;;     against a cached pair of arms.  So a class A candidate must live in
+;;     arc-eval.el's fusion path or in one of the two RRF settings, or the
+;;     measurement is of code the live query never runs.  That restriction is
+;;     enforced mechanically rather than trusted, and the harness's own
+;;     offline-reproduces-live check is a precondition for acceptance.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'arc)
+(require 'arc-eval)
+
+(defgroup arc-loop nil
+  "Gate a change to arc against a held-out measurement."
+  :group 'arc)
+
+(defcustom arc-loop-emacs (expand-file-name invocation-name invocation-directory)
+  "Emacs used for the gate processes.
+The binary running this session, so the gate and the session agree on a
+version, and a Nix-provided Emacs is found without naming a store path."
+  :type 'file :group 'arc-loop)
+
+(defcustom arc-loop-eval-split 'dev
+  "Split the score gate measures on.
+`dev' and never `test': a tuning loop that reads `test' once has spent
+it, and there is no path back to an honest number."
+  :type '(choice (const dev) (const test)) :group 'arc-loop)
+
+(defcustom arc-loop-scratch-directory
+  (expand-file-name "arc-loop" temporary-file-directory)
+  "Directory holding candidate copies, arm caches and batch drivers.
+A STABLE path, not a per-process one, and the reason is the cache: an arm
+cache costs 155-158 seconds to build and 0.09 seconds to reuse, so a
+directory that moved with the process id would make every session rebuild
+it.  Reusing a stale cache is not a risk the path has to prevent -- the
+file name is a hash of the eval set and the corpus generation, so a cache
+from a different corpus is not found, not mistaken for current.  The
+values in `temporary-file-directory' are cleared on reboot."
+  :type 'directory :group 'arc-loop)
+
+(defconst arc-loop-forbidden-targets
+  '("arc-loop.el")
+  "Files a candidate may never change.
+`arc-loop.el' is here because a loop that can rewrite its own gate is a
+loop whose verdicts cannot be trusted, which defeats the point of having
+one.")
+
+(defconst arc-loop-forbidden-symbols
+  '(arc-eval-set-file arc-eval-question-split arc-eval-split
+    arc-eval-metrics arc-eval--objective arc-eval--better-p
+    arc-eval--group-rank arc-eval--expect-sql arc-eval-k
+    arc-eval-read-set)
+  "Symbols a candidate may never change.
+These are the grader.  `arc-eval-question-split' is the entry that would
+otherwise look harmless: changing its hash reshuffles which questions are
+held out while leaving the eval set and every metric byte-identical.")
+
+(defconst arc-loop-class-a-targets '("arc-eval.el")
+  "Files a class A candidate may change.
+Class A reuses a cached pair of arms, so it can only measure code that
+runs after the arms exist -- the offline fusion in arc-eval.el.")
+
+(defconst arc-loop-class-a-settings '(arc-rrf-k arc-rrf-semantic-weight)
+  "Settings a class A candidate may change.
+The two fusion weights, and nothing else.  A setting that changes the
+arms themselves -- `arc-knn-candidates', for instance -- is class B,
+because reusing a cache built under the old value would score the
+candidate against arms it never produced.")
+
+;;; Candidates ---------------------------------------------------------------
+
+(defun arc-loop-setting (setting &optional class)
+  "Return a one-setting candidate.
+SETTING is a cons of (SYMBOL . VALUE).  CLASS defaults to \"a\"."
+  (arc-loop-settings (list setting) class))
+
+(defun arc-loop-settings (settings &optional class)
+  "Return a candidate that binds SETTINGS.
+SETTINGS is an alist of (SYMBOL . VALUE), applied with `setq' in the gate
+process before scoring.  CLASS defaults to \"a\".
+
+The target names the value as well as the symbol -- `arc-search-pool=300'
+-- because the journal's target is what decides whether a candidate has
+already been accepted, and a bare symbol name cannot tell 300 from 600."
+  (list :kind "setting" :class (or class "a")
+        :target (mapconcat (lambda (c) (format "%s=%S" (car c) (cdr c))) settings ", ")
+        :settings settings))
+
+(defun arc-loop-code (target diff &optional class)
+  "Return a code candidate patching TARGET with DIFF.
+TARGET is a file name relative to the repository root.  DIFF is a unified
+diff applied with `patch -p1'.  CLASS defaults to \"a\"."
+  (list :kind "code" :class (or class "a") :target target :diff diff))
+
+(defun arc-loop--null-candidate ()
+  "Return the null mutation: settings at the values they already hold."
+  (arc-loop-settings (list (cons 'arc-rrf-k arc-rrf-k)
+                           (cons 'arc-rrf-semantic-weight arc-rrf-semantic-weight))))
+
+(defun arc-loop-null-trial ()
+  "Run the null mutation: settings at the values they already hold.
+Every number the gate produces must be identical, so the verdict must be
+`rejected'.  If a no-op candidate is ever accepted, the gate is broken
+somewhere -- a cache leaking between the two runs, a diff that did not
+apply, a stale corpus generation -- and the generation it happened in is
+void.  It is the cheapest check available and the only one that tests the
+decision rather than the metric."
+  (interactive)
+  (arc-loop-run (arc-loop--null-candidate)))
+
+;;; Preconditions ------------------------------------------------------------
+
+(defun arc-loop--repo-root ()
+  "Return the directory the running arc was loaded from."
+  (file-name-directory (locate-library "arc")))
+
+(defun arc-loop--eval-set-hash ()
+  "Return the sha256 of the eval set file's bytes."
+  (with-temp-buffer
+    (insert-file-contents-literally arc-eval-set-file)
+    (secure-hash 'sha256 (current-buffer))))
+
+(defun arc-loop--corpus-generation ()
+  "Return a fingerprint of the indexed corpus.
+Sources, their newest `indexed_at', and the chunk count -- three cheap
+facts that together move when anything a trial depends on moves.
+
+KNOWN GAP, stated rather than discovered later: `arc-recalculate-embeddings'
+replaces every stored vector without touching `sources', so it does not
+move this fingerprint, and a trial that spans one would be scored against
+arms built from the old vectors.  Closing it means a recorded embedding
+generation, which is a change to arc's schema rather than to this file."
+  (let ((row (car (sqlite-select
+                   (arc-db)
+                   "SELECT count(*), max(indexed_at),
+                           (SELECT count(*) FROM data) FROM sources;"))))
+    (format "%s-%s-%s" (nth 0 row) (nth 1 row) (nth 2 row))))
+
+(defun arc-loop--preconditions ()
+  "Signal unless the loop can produce a comparable measurement.
+Check the eval set against the corpus before anything is scored: an
+expectation naming a source the corpus does not contain is
+indistinguishable from a retrieval failure, and a round of analysis went
+into exactly that once."
+  (unless (file-exists-p arc-eval-set-file)
+    (error "arc-loop: no eval set at %s" arc-eval-set-file))
+  (let ((bad (length (arc-eval-validate))))
+    (when (> bad 0)
+      (error "arc-loop: %d eval expectation(s) name a source the corpus lacks; \
+run M-x arc-eval-check and fix the SET, not arc" bad))))
+
+;;; The guardrails -----------------------------------------------------------
+
+(defun arc-loop--diff-targets (diff)
+  "Return the files DIFF claims to patch, read from its +++ headers."
+  (let (files)
+    (dolist (line (split-string diff "\n"))
+      (when (string-match "\\`+++ [ab]/\\(.+?\\)\\(?:\t.*\\)?\\'" line)
+        (push (match-string 1 line) files)))
+    (nreverse files)))
+
+(defun arc-loop--forbidden-hit (candidate)
+  "Return a description of the first guardrail CANDIDATE violates, or nil.
+The `+++' headers are checked against the declared `:target' because the
+guardrails above name files and symbols in the TARGET, while `patch -p1'
+applies whatever the diff names.  Without this, a candidate could declare
+arc-eval.el and patch arc-search.el, passing the class A restriction and
+the forbidden list on its way to being measured as something it is not."
+  (let* ((target (or (plist-get candidate :target) ""))
+         (diff (or (plist-get candidate :diff) ""))
+         (declared (arc-loop--diff-targets diff))
+         (settings (plist-get candidate :settings)))
+    (cond
+     ((member target arc-loop-forbidden-targets) (format "file %s" target))
+     ((cl-loop for sym in arc-loop-forbidden-symbols
+               when (string-match-p (format "\\_<%s\\_>" (regexp-quote (symbol-name sym)))
+                                    diff)
+               return (format "symbol %s" sym)))
+     ((cl-loop for cell in settings
+               when (memq (car cell) arc-loop-forbidden-symbols)
+               return (format "symbol %s" (car cell))))
+     ;; A headerless diff is not checked here: it cannot patch anything, and
+     ;; `arc-loop--apply-diff' reports it as a gate failure.  This clause is
+     ;; for a diff that names one file while the candidate claims another.
+     ((and declared (not (equal declared (list target))))
+      (format "the diff patches %S but the candidate declares %S" declared target)))))
+
+(defun arc-loop--class-a-compatible-p (class candidate)
+  "Return non-nil when a class A CANDIDATE is measurable as class A.
+See `arc-loop-class-a-targets' and `arc-loop-class-a-settings' for why
+this is enforced rather than trusted."
+  (or (not (equal class "a"))
+      (pcase (plist-get candidate :kind)
+        ("code" (member (plist-get candidate :target) arc-loop-class-a-targets))
+        ("setting" (cl-every (lambda (cell) (memq (car cell) arc-loop-class-a-settings))
+                             (plist-get candidate :settings)))
+        (_ nil))))
+
+;;; The scratch copy ---------------------------------------------------------
+
+(defun arc-loop--ensure-scratch-directory ()
+  "Create `arc-loop-scratch-directory' if it does not exist.
+Top-level rather than a side effect inside `arc-loop--cache-file', which
+is named for computing a path and is called from tests that should not be
+creating directories."
+  (make-directory arc-loop-scratch-directory t))
+
+(defun arc-loop--scratch-copy ()
+  "Return a fresh copy of the package, to be patched and gated in.
+Copying beats a git worktree here: the gates need a directory that a
+patched file can be compiled and tested in, this package is a few hundred
+kilobytes of elisp, and a worktree would make an accepted candidate
+indistinguishable from an unrelated branch."
+  (arc-loop--ensure-scratch-directory)
+  (let ((dst (make-temp-file (file-name-concat arc-loop-scratch-directory "candidate-") t))
+        (root (arc-loop--repo-root)))
+    (dolist (f (file-expand-wildcards (expand-file-name "arc*.el" root)))
+      (copy-file f (expand-file-name (file-name-nondirectory f) dst) t))
+    (copy-directory (expand-file-name "test" root)
+                    (expand-file-name "test" dst) t nil)
+    dst))
+
+(defun arc-loop--apply-diff (scratch target diff)
+  "Apply DIFF for TARGET inside SCRATCH.  Return non-nil on success.
+TARGET is already known to be the only file DIFF names -- see
+`arc-loop--forbidden-hit' -- so this is `patch -p1' and a check that the
+patch really touched the file it claimed to."
+  (let ((patchfile (make-temp-file "arc-loop-patch" nil ".diff")))
+    (unwind-protect
+        (progn
+          (with-temp-file patchfile
+            (insert diff)
+            (unless (string-suffix-p "\n" diff) (insert "\n")))
+          (and (file-exists-p (expand-file-name target scratch))
+               (zerop (call-process "patch" nil nil nil "-p1" "-d" scratch "-i" patchfile))))
+      (ignore-errors (delete-file patchfile)))))
+
+;;; The static and test gates ------------------------------------------------
+
+(defun arc-loop--tail (buffer &optional n)
+  "Return the last N characters of BUFFER's text."
+  (with-current-buffer buffer
+    (let ((s (buffer-string)))
+      (if (and n (> (length s) n)) (substring s (- (length s) n)) s))))
+
+(defun arc-loop--static-gate (scratch target)
+  "Byte-compile TARGET inside SCRATCH, warnings being errors.
+Return a plist with :status and :output.  The standard is the package's
+own: `test/run.sh' already fails a build on any `Warning:' line, and a
+loop that negotiated a weaker one for itself would be measuring a
+different package than CI builds."
+  (let* ((buf (generate-new-buffer " *arc-loop-static*"))
+         (file (expand-file-name target scratch))
+         (status (call-process arc-loop-emacs nil (list buf t) nil
+                               "-Q" "-batch" "-L" scratch
+                               "--eval" "(progn (require 'package) (package-initialize))"
+                               "-f" "batch-byte-compile" file))
+         (out (arc-loop--tail buf 2000)))
+    (kill-buffer buf)
+    (list :status (if (and (zerop status) (not (string-match-p "Warning:" out))) "pass" "fail")
+          :output out)))
+
+(defun arc-loop--test-gate (scratch)
+  "Run the package's own suite inside SCRATCH.  Return :status and :summary.
+`test/run.sh' rather than a reimplementation: it already byte-compiles
+everything, runs every suite, and fails when a suite opens the operator's
+real database.  Reusing it means the gate and CI cannot drift apart.
+Interrupting it is C-g; a hung gate is a candidate worth discarding."
+  (let* ((buf (generate-new-buffer " *arc-loop-test*"))
+         (status (call-process "bash" nil (list buf t) nil
+                               (expand-file-name "test/run.sh" scratch)))
+         (out (arc-loop--tail buf 4000))
+         (summary (car (last (seq-filter (lambda (line)
+                                           (string-match-p "arc test summary" line))
+                                         (split-string out "\n"))))))
+    (kill-buffer buf)
+    (list :status (if (zerop status) "pass" "fail")
+          :summary (or summary (format "no summary line; exit %s" status))
+          :output out)))
+
+;;; The score gate -----------------------------------------------------------
+
+(defun arc-loop--cache-file (class candidate &optional baseline-p)
+  "Return the arm cache file for CLASS and CANDIDATE.
+Keyed by the eval set hash and the corpus generation, which are the same
+two facts the journal records per trial: the cache key and the
+comparability check are one mechanism, not two.
+
+A class A candidate shares one cache, because class A is defined as not
+changing the arms.  A class B candidate changes them, so it gets its own --
+and the BASELINE-P run needs a third, because the baseline's arms are the
+ones the candidate is measured against and they are built from the
+baseline's settings.  Building both under one key would score the candidate
+against its own arms and call the result a comparison."
+  (arc-loop--ensure-scratch-directory)
+  (let ((key (mapconcat #'identity
+                        (delq nil (list (arc-loop--eval-set-hash)
+                                        (arc-loop--corpus-generation)
+                                        class
+                                        (unless (equal class "a")
+                                          (if baseline-p
+                                              "baseline"
+                                            (secure-hash 'sha1 (format "%S" candidate))))))
+                        "-")))
+    (expand-file-name (concat (secure-hash 'sha1 key) ".eld") arc-loop-scratch-directory)))
+
+(defun arc-loop--arm-cache (file)
+  "Return the arm cache stored in FILE, building and storing it if absent.
+Building it re-embeds every question and sweeps both arms over the whole
+pool, which measured 155-158 seconds; rescoring a candidate against it
+measured 0.09.  That is the whole reason the cache is a file: one build
+per generation, shared by every candidate in it."
+  (if (file-exists-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (read (current-buffer)))
+    (let ((cache (arc-eval-cache-arms (arc-eval-read-set arc-eval-set-file))))
+      (with-temp-file file
+        (let ((print-length nil) (print-level nil))
+          (prin1 cache (current-buffer))))
+      cache)))
+
+(defun arc-loop--offline-agrees-p (cache)
+  "Return (AGREE TOTAL) for CACHE's positive questions.
+Counts the questions whose live top-k the offline `rrf' at the shipped
+settings reproduces, the same check `arc-eval-report-string' reports.
+Class A scores are computed by the offline fusion, so a corpus where the
+two disagree is a corpus where class A is measuring code the live query
+does not run, and accepting anything there would be an accident."
+  (let ((kmax (apply #'max arc-eval-k))
+        (shipped (arc-eval-shipped-config))
+        (total 0) (agree 0))
+    (dolist (entry cache)
+      (unless (plist-get (plist-get entry :q) :negative)
+        (setq total (1+ total))
+        (when (equal (plist-get entry :live-ids)
+                     (take kmax (mapcar #'car
+                                        (arc-eval-fuse entry shipped
+                                                       most-positive-fixnum))))
+          (setq agree (1+ agree)))))
+    (list agree total)))
+
+(defun arc-loop--batch-main (cache-file result-file apply-form)
+  "Score a candidate and write the result to RESULT-FILE.
+Entry point of the generated batch driver: by the time this runs, the
+driver has already put the candidate's directory on `load-path', so
+`arc-eval' and everything it uses come from the candidate's copy."
+  (let ((result
+         (condition-case err
+             (progn
+               (require 'arc-eval)
+               ;; The apply FORM runs BEFORE the arms are fetched, because a
+               ;; class B candidate changes the arms themselves: its effect has
+               ;; to be in place when `arc-eval-cache-arms' asks
+               ;; `arc-search--effective-pool' how deep to look.  Applying it
+               ;; afterwards -- which the first version did -- scores every
+               ;; class B candidate against unmodified arms and finds that
+               ;; nothing changed, which is a silent no-op rather than a bug
+               ;; that announces itself.
+               (when apply-form (eval apply-form t))
+               (let* ((cache (arc-loop--arm-cache cache-file))
+                      (agrees (arc-loop--offline-agrees-p cache))
+                      (score (arc-eval-score-config cache (arc-eval-shipped-config)
+                                                    arc-loop-eval-split))
+                      (objective (arc-eval--objective score)))
+                 (list :ok t :objective objective :agrees agrees
+                       :shipped (arc-eval-shipped-config)
+                       :document (plist-get score :document))))
+           (error (list :ok nil :error (format "%S" err))))))
+    (with-temp-file result-file
+      (let ((print-length nil) (print-level nil))
+        (prin1 result (current-buffer))))))
+
+(defun arc-loop--driver-source (root cache-file result-file apply-form)
+  "Return the source of the generated batch driver.
+The driver is generated rather than parametrised because it has to be
+loaded from ROOT before anything else is: for a code candidate, ROOT is
+the patched copy, and the whole point is that the patched arc is the arc
+that gets measured."
+  (format ";;; generated by arc-loop -- do not edit\n\
+(setq package-user-dir %S)
+(require 'package)
+(package-initialize)
+(setq arc-sqlite-vec-path %S
+      arc-db-directory %S
+      arc-eval-set-file %S
+      arc-loop-eval-split '%S)
+(add-to-list 'load-path %S)
+(require 'arc-loop)
+(arc-loop--batch-main %S %S '%S)
+"
+          package-user-dir arc-sqlite-vec-path arc-db-directory arc-eval-set-file
+          arc-loop-eval-split root cache-file result-file apply-form))
+
+(defun arc-loop--run-batch (root cache-file apply-form)
+  "Score APPLY-FORM's candidate in a batch process loading arc from ROOT.
+Return the process's result plist, or (:ok nil :error STRING) when it
+died before writing one."
+  (arc-loop--ensure-scratch-directory)
+  (let* ((driver (make-temp-file (file-name-concat arc-loop-scratch-directory "driver-")
+                                 nil ".el"))
+         (result (concat driver ".result"))
+         (buf (generate-new-buffer " *arc-loop-batch*")))
+    (unwind-protect
+        (progn
+          (with-temp-file driver
+            (insert (arc-loop--driver-source root cache-file result apply-form)))
+          (let ((status (call-process arc-loop-emacs nil (list buf t) nil
+                                      "-Q" "-batch" "-l" driver)))
+            (if (file-exists-p result)
+                (with-temp-buffer
+                  (insert-file-contents result)
+                  (read (current-buffer)))
+              (list :ok nil :error (format "batch exited %s with no result\n%s"
+                                           status (arc-loop--tail buf 2000))))))
+      (kill-buffer buf)
+      (ignore-errors (delete-file driver))
+      (ignore-errors (delete-file result)))))
+
+;;; The journal --------------------------------------------------------------
+
+(defun arc-loop--primary (objective)
+  "Return OBJECTIVE's first element, the scalar the journal sorts on.
+The tuple is what the decision uses; the scalar is what a human scans.  A
+journal nobody can read is a table nobody queries, and then the loop
+retries the same failed mutation forever."
+  (car objective))
+
+(defun arc-loop--journal-insert (row)
+  "Insert ROW, a plist, into the mutations table.  Return its id."
+  (sqlite-execute
+   (arc-db)
+   (format "INSERT INTO mutations (created_at, class, kind, target, diff,
+                                  eval_set_hash, corpus_generation, static_gate,
+                                  test_gate, objective_before, objective_after,
+                                  dev_before, dev_after, status, note)
+            VALUES (%d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);"
+           (truncate (float-time))
+           (arc--sql-quote (plist-get row :class))
+           (arc--sql-quote (plist-get row :kind))
+           (arc--sql-quote (plist-get row :target))
+           (arc--sql-quote (plist-get row :diff))
+           (arc--sql-quote (plist-get row :eval-set-hash))
+           (arc--sql-quote (plist-get row :corpus-generation))
+           (arc--sql-quote (plist-get row :static-gate))
+           (arc--sql-quote (plist-get row :test-gate))
+           (arc--sql-quote (plist-get row :objective-before))
+           (arc--sql-quote (plist-get row :objective-after))
+           (let ((v (plist-get row :dev-before))) (if v (format "%s" v) "NULL"))
+           (let ((v (plist-get row :dev-after))) (if v (format "%s" v) "NULL"))
+           (arc--sql-quote (plist-get row :status))
+           (arc--sql-quote (plist-get row :note))))
+  (caar (sqlite-select (arc-db) "SELECT last_insert_rowid();")))
+
+(defun arc-loop--journal-row-to-plist (row)
+  "Convert a mutations ROW to a plist."
+  (list :id (nth 0 row) :created-at (nth 1 row) :class (nth 2 row)
+        :kind (nth 3 row) :target (nth 4 row) :diff (nth 5 row)
+        :eval-set-hash (nth 6 row) :corpus-generation (nth 7 row)
+        :static-gate (nth 8 row) :test-gate (nth 9 row)
+        :objective-before (nth 10 row) :objective-after (nth 11 row)
+        :dev-before (nth 12 row) :dev-after (nth 13 row)
+        :status (nth 14 row) :note (nth 15 row)))
+
+(defun arc-loop-journal (&optional limit)
+  "Show the last LIMIT mutations, newest first.
+LIMIT defaults to 30."
+  (interactive "P")
+  (let ((rows (sqlite-select
+               (arc-db)
+               (format "SELECT id, created_at, class, kind, target, diff,
+                               eval_set_hash, corpus_generation, static_gate,
+                               test_gate, objective_before, objective_after,
+                               dev_before, dev_after, status, note
+                        FROM mutations ORDER BY id DESC LIMIT %d;"
+                       (or limit 30)))))
+    (with-current-buffer (get-buffer-create "*arc-loop-journal*")
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "%-4s %-17s %-3s %-8s %-9s %-6s %-6s %s\n"
+                        "id" "created" "cl" "status" "dev" "static" "test" "target"))
+        (dolist (row rows)
+          (let ((p (arc-loop--journal-row-to-plist row)))
+            (insert (format "%-4d %-17s %-3s %-8s %-6s %-6s %-6s %s\n"
+                            (plist-get p :id)
+                            (format-time-string "%F %R" (seconds-to-time
+                                                         (plist-get p :created-at)))
+                            (plist-get p :class)
+                            (plist-get p :status)
+                            (if (plist-get p :dev-after)
+                                (format "%.4f" (plist-get p :dev-after)) "-")
+                            (or (plist-get p :static-gate) "-")
+                            (or (plist-get p :test-gate) "-")
+                            (plist-get p :target)))))
+        (goto-char (point-min))
+        (special-mode))
+      (pop-to-buffer (current-buffer)))))
+
+;;; The loop ----------------------------------------------------------------
+
+(defun arc-loop-run (candidate)
+  "Gate CANDIDATE, record the outcome in the journal, and return the row.
+CANDIDATE is a plist built by `arc-loop-setting', `arc-loop-settings' or
+`arc-loop-code', by hand or by `arc-loop-propose-pool-sweep'.
+
+Nothing is written to the repository or to the running daemon.  An accepted
+SETTING is appended to `arc-loop-baseline-file', which every later trial
+applies before it scores -- so an acceptance moves the thing the next
+candidate is measured against, rather than being re-offered forever.  An
+accepted CODE candidate has no installer yet, and its note says so."
+  (interactive (list (eval (read-from-minibuffer
+                            "Candidate: " "(arc-loop-setting '(arc-rrf-k 60))"
+                            read-expression-map t)
+                           t)))
+  (arc-loop--preconditions)
+  (let ((class (or (plist-get candidate :class) "a"))
+        (kind (plist-get candidate :kind))
+        (target (or (plist-get candidate :target) "-"))
+        (eval-set-hash (arc-loop--eval-set-hash))
+        (corpus-generation (arc-loop--corpus-generation))
+        (static "n/a") (test "n/a") (note "")
+        (before nil) (after nil) (scratch nil) status)
+    (cl-block gate
+      (let ((hit (arc-loop--forbidden-hit candidate)))
+        (when hit
+          (setq status "gated-out" note (format "forbidden: %s" hit))
+          (cl-return-from gate)))
+      (unless (arc-loop--class-a-compatible-p class candidate)
+        (setq status "gated-out" note "a class A candidate may change only arc-eval.el or the two RRF settings")
+        (cl-return-from gate))
+      (unless (member kind '("code" "setting"))
+        (setq status "gated-out" note (format "unknown candidate kind %S" kind))
+        (cl-return-from gate))
+      (when (equal kind "code")
+        (setq scratch (arc-loop--scratch-copy))
+        (unless (arc-loop--apply-diff scratch target (or (plist-get candidate :diff) ""))
+          (setq status "gated-out" note "diff did not apply")
+          (cl-return-from gate))
+        (let ((g (arc-loop--static-gate scratch target)))
+          (setq static (plist-get g :status))
+          (unless (equal static "pass")
+            (setq status "gated-out" note (format "byte-compile:\n%s" (plist-get g :output)))
+            (cl-return-from gate)))
+        (let ((g (arc-loop--test-gate scratch)))
+          (setq test (plist-get g :status))
+          (unless (equal test "pass")
+            (setq status "gated-out" note (plist-get g :summary))
+            (cl-return-from gate))))
+      (let* ((base-cache (arc-loop--cache-file class candidate :baseline))
+             (cand-cache (arc-loop--cache-file class candidate))
+             (base (arc-loop--run-batch (arc-loop--repo-root) base-cache
+                                        (arc-loop--baseline-apply-form)))
+             (cand (arc-loop--run-batch (or scratch (arc-loop--repo-root)) cand-cache
+                                        (arc-loop--combined-apply-form candidate))))
+        (cond
+         ((not (and (plist-get base :ok) (plist-get cand :ok)))
+          (setq status "crashed"
+                note (format "baseline %S candidate %S"
+                             (or (plist-get base :error) (plist-get base :objective))
+                             (or (plist-get cand :error) (plist-get cand :objective)))))
+         (t
+          (setq before (plist-get base :objective)
+                after (plist-get cand :objective))
+          (let ((agrees (plist-get cand :agrees)))
+            ;; Unconditional, not just for class A: every class is scored by
+            ;; `arc-eval-score-config', which ranks with the offline fusion.
+            ;; A class B candidate that changes the live query path would
+            ;; change `:live-ids' and diverge here for the right reason.
+            (if (not (equal (car agrees) (cadr agrees)))
+                (setq status "gated-out"
+                      note (format "the offline fusion reproduces the live top-k for only %d of %d \
+questions, so every score this loop can compute is of a retriever the caller does \
+not run; a candidate accepted here would be an accident"
+                                   (car agrees) (cadr agrees)))
+              (setq status (if (arc-eval--better-p after before) "accepted" "rejected")
+                    note (format "%s; shipped %S; offline agrees %d/%d"
+                                 (or (arc-loop--install candidate status) "no strict gain")
+                                 (plist-get cand :shipped)
+                                 (car agrees) (cadr agrees)))))))))
+    (let ((row (list :class class :kind kind :target target :diff (or (plist-get candidate :diff) "")
+                     :eval-set-hash eval-set-hash :corpus-generation corpus-generation
+                     :static-gate static :test-gate test
+                     :objective-before (and before (format "%S" before))
+                     :objective-after (and after (format "%S" after))
+                     :dev-before (and before (arc-loop--primary before))
+                     :dev-after (and after (arc-loop--primary after))
+                     :status status :note note)))
+      (arc-loop--journal-insert row)
+      (message "arc-loop: %s  %s%s" status target
+               (if (and before after)
+                   (format "  %s -> %s" (arc-loop--primary before) (arc-loop--primary after))
+                 ""))
+      row)))
+
+(defun arc-loop--apply-form (candidate)
+  "Return the form that applies CANDIDATE in a gate process, or nil.
+Settings are applied by name, after arc has loaded; a code candidate is
+already in place, because the gate process loaded arc from its patched
+copy.  Settings are therefore a special case of a patch, not a parallel
+mechanism."
+  (when (equal (plist-get candidate :kind) "setting")
+    (cons 'progn (mapcar (lambda (cell) (list 'setq (car cell) (cdr cell)))
+                         (plist-get candidate :settings)))))
+
+;;; The baseline -------------------------------------------------------------
+
+(defcustom arc-loop-baseline-file
+  (expand-file-name "baseline.eld" arc-loop-scratch-directory)
+  "File holding the settings this loop has accepted.
+Every trial applies it before it scores, so a candidate is measured against
+the current accepted baseline rather than against the shipped defaults.
+Without it an acceptance moves nothing, the next generation re-measures the
+same baseline, and the same candidate is accepted again.
+
+A file rather than a value in memory, because the gate runs in another
+process and the driver has no way back to this one.  It is also what makes a
+baseline inspectable: `arc-loop-baseline' shows it, and deleting the file
+returns the loop to the shipped values."
+  :type 'file :group 'arc-loop)
+
+(defun arc-loop-baseline ()
+  "Return the accepted baseline as an alist of (SYMBOL . VALUE).
+An absent file and an empty one both mean nothing has been accepted yet -- an
+empty file is what `make-temp-file' leaves, and reading it unguarded signals
+`end-of-file' instead of answering the question."
+  (if (file-exists-p arc-loop-baseline-file)
+      (with-temp-buffer
+        (insert-file-contents arc-loop-baseline-file)
+        (goto-char (point-min))
+        (unless (eobp) (read (current-buffer))))
+    nil))
+
+(defun arc-loop--baseline-apply-form ()
+  "Return the form that applies the accepted baseline, or nil."
+  (let ((base (arc-loop-baseline)))
+    (when base
+      (cons 'progn (mapcar (lambda (cell) (list 'setq (car cell) (cdr cell))) base)))))
+
+(defun arc-loop--baseline-append (candidate)
+  "Add CANDIDATE's settings to the baseline.  Return the merged alist.
+A later value for the same symbol wins: the baseline is one setting per name,
+not a history.  The history is the journal."
+  (let* ((base (arc-loop-baseline))
+         (new (plist-get candidate :settings))
+         (merged (append (cl-remove-if (lambda (cell) (assq (car cell) new)) base)
+                         new)))
+    (arc-loop--ensure-scratch-directory)
+    (with-temp-file arc-loop-baseline-file
+      (let ((print-length nil) (print-level nil))
+        (prin1 merged (current-buffer))))
+    merged))
+
+(defun arc-loop--current-value (symbol)
+  "Return SYMBOL's accepted value if the baseline has one, else its value now."
+  (let ((cell (assq symbol (arc-loop-baseline))))
+    (if cell (cdr cell) (symbol-value symbol))))
+
+(defun arc-loop--combined-apply-form (candidate)
+  "Return the form applying the baseline and then CANDIDATE, or nil.
+Candidate last, so its setting wins over a baseline entry of the same name --
+which is how a candidate can propose moving a knob the baseline already set."
+  (let ((base (arc-loop--baseline-apply-form))
+        (own (arc-loop--apply-form candidate)))
+    (cond ((and base own) (list 'progn base own))
+          (t (or own base)))))
+
+(defun arc-loop--install (candidate status)
+  "Install CANDIDATE when STATUS accepted it, and describe what happened.
+Return a short note, or nil when there is nothing to say.  A setting is
+installed by appending it to the baseline, so the next trial's baseline
+includes it.
+
+A code candidate is NOT installed, and saying so plainly is the point: there
+is no installer, so the baseline would not move, and the note is what stops
+that being invisible.  `arc-loop--already-accepted-p' is the second half of
+that guard."
+  (when (equal status "accepted")
+    (if (equal (plist-get candidate :kind) "setting")
+        (progn
+          (arc-loop--baseline-append candidate)
+          (format "installed into the baseline: %s" (plist-get candidate :target)))
+      "ACCEPTED BUT NOT INSTALLED: code candidates have no installer, so the baseline did not move")))
+
+(defun arc-loop--already-accepted-p (candidate)
+  "Non-nil when CANDIDATE was already accepted against this corpus generation.
+Asked of the journal rather than of the baseline, because an accepted CODE
+candidate never reaches the baseline: without this guard the next generation
+would measure it against an unmoved baseline and accept it again, for ever.
+
+The identity is kind plus target plus diff.  That is exact because a settings
+candidate's target carries its value -- see `arc-loop-settings'."
+  (let ((generation (arc-loop--corpus-generation)))
+    (cl-some (lambda (row)
+               (let ((p (arc-loop--journal-row-to-plist row)))
+                 (and (equal (plist-get p :status) "accepted")
+                      (equal (plist-get p :corpus-generation) generation)
+                      (equal (plist-get p :kind) (plist-get candidate :kind))
+                      (equal (plist-get p :target) (plist-get candidate :target))
+                      (equal (plist-get p :diff) (or (plist-get candidate :diff) "")))))
+             (sqlite-select (arc-db) "SELECT * FROM mutations WHERE status = 'accepted';"))))
+
+;;; The proposer -------------------------------------------------------------
+
+(defcustom arc-loop-propose-pool-values '(100 300 400 600)
+  "Pool depths `arc-loop-propose-pool-sweep' tries, in order.
+Deeper pooling is the first thing to try on a retriever whose misses are
+total: `recall@5' equals `recall@10' exactly on the 2026-11-28 corpus, which
+says the expected sources are absent from the candidate set rather than
+ranked too low.  No amount of fusion fixes a candidate that was never there."
+  :type '(repeat integer) :group 'arc-loop)
+
+(defcustom arc-loop-propose-knn-values '(60 100)
+  "KNN candidate counts `arc-loop-propose-pool-sweep' tries, in order."
+  :type '(repeat integer) :group 'arc-loop)
+
+(defun arc-loop-propose-pool-sweep ()
+  "Return class B candidates that change how deep retrieval looks.
+Mechanical on purpose.  A grid over the knobs that decide the candidate set is
+the honest first proposer for a retriever that misses outright; the model
+belongs where a grid cannot reach, which is why this exists before any model
+does.
+
+Each candidate is class B because it changes the arms, so each one costs a
+fresh cache build.  Candidates that cannot change the arms are dropped: a
+no-op costs the same 156 seconds and proves nothing that
+`arc-loop-null-trial' does not prove for free.
+
+There are two kinds of no-op.  One is a value equal to the effective one.  The
+other is structural: `arc-search--effective-pool' is
+`(max arc-search-pool arc-knn-candidates)', so an `arc-knn-candidates' at or
+below `arc-search-pool' cannot move the pool at all, and for a scope on the
+brute-force branch it cannot move the plan either.  Measured on the first
+pool-sweep generation: `arc-knn-candidates=60' and `=100' each spent 156
+seconds to reproduce the baseline objective to seventeen decimal places."
+  (let* ((pool (arc-loop--current-value 'arc-search-pool))
+         (candidates
+          (append
+           (mapcar (lambda (v) (arc-loop-settings (list (cons 'arc-search-pool v)) "b"))
+                   arc-loop-propose-pool-values)
+           (mapcar (lambda (v) (arc-loop-settings (list (cons 'arc-knn-candidates v)) "b"))
+                   (cl-remove-if (lambda (v) (<= v pool)) arc-loop-propose-knn-values)))))
+    (cl-remove-if
+     (lambda (candidate)
+       (cl-some (lambda (cell) (equal (cdr cell) (arc-loop--current-value (car cell))))
+                (plist-get candidate :settings)))
+     candidates)))
+
+;;; A generation ------------------------------------------------------------
+
+(defun arc-loop-generation (candidates &optional label)
+  "Gate CANDIDATES in order and stop at the first acceptance.
+Return the accepting trial's row, or nil when none was accepted.
+
+Stopping is not an optimisation.  Every trial in a generation measures the
+baseline it started with, so a second acceptance would be a verdict about a
+baseline that no longer exists.  One accept moves the baseline and the
+generation ends; the next generation re-baselines.
+
+Candidates already accepted against this corpus generation are skipped, which
+matters because an accepted code candidate leaves the baseline where it was."
+  (interactive (list (arc-loop-propose-pool-sweep)))
+  (arc-loop--preconditions)
+  (let ((started (float-time)) (tried 0) (skipped 0) (total (length candidates))
+        (accepted nil))
+    (cl-block done
+      (dolist (candidate candidates)
+        (if (arc-loop--already-accepted-p candidate)
+            (setq skipped (1+ skipped))
+          (setq tried (1+ tried))
+          (message "arc-loop: %s trial %d/%d -- %s" (or label "-") tried total
+                   (plist-get candidate :target))
+          (let ((row (arc-loop-run candidate)))
+            (when (equal (plist-get row :status) "accepted")
+              (setq accepted row)
+              (cl-return-from done))))))
+    (message "arc-loop: %s -- %d tried, %d skipped, %s, %.1f min"
+             (or label "-") tried skipped
+             (if accepted
+                 (format "accepted %s" (plist-get accepted :target))
+               "nothing accepted")
+             (/ (- (float-time) started) 60.0))
+    accepted))
+
+(provide 'arc-loop)
+;;; arc-loop.el ends here

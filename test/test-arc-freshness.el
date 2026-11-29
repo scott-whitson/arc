@@ -11,10 +11,10 @@
 (require 'arc-index)
 (require 'arc-test-helpers)
 
-(ert-deftest afr-schema-is-v3-with-provenance ()
+(ert-deftest afr-schema-is-current-with-provenance ()
   (let ((arc-embedding-size 3))
     (arc-test-with-temp-db
-     (should (= 3 (caar (sqlite-select (arc-db) "PRAGMA user_version;"))))
+     (should (= arc-db-schema-version (caar (sqlite-select (arc-db) "PRAGMA user_version;"))))
      (should (arc--column-exists-p (arc-db) "collections" "provenance")))))
 
 (ert-deftest afr-migration-adds-provenance-to-a-v2-database ()
@@ -29,7 +29,8 @@
        (arc--migrate-db db)
        (should (arc--column-exists-p db "collections" "provenance"))
        (should (= 1 (caar (sqlite-select db "SELECT count(*) FROM collections;"))))
-       (should (= 3 (caar (sqlite-select db "PRAGMA user_version;"))))))))
+       (should (= arc-db-schema-version
+                  (caar (sqlite-select db "PRAGMA user_version;"))))))))
 
 (ert-deftest afr-provenance-round-trips ()
   (let ((arc-embedding-size 3))

@@ -1,0 +1,381 @@
+;;; test-arc-loop.el --- the self-improvement loop's decision logic -*- lexical-binding: t; -*-
+;;
+;; WHAT THESE TESTS COVER, stated so their absence from the gates is not a
+;; surprise: the decision logic that runs BEFORE and AFTER the gates, plus the
+;; guardrails and the journal.  The three gates themselves spend real time in
+;; real subprocesses -- the test gate runs the whole 557-test suite, and an arm
+;; cache build measured 156 seconds -- so they are exercised by hand, by running
+;; `arc-loop-null-trial', not from here.  A unit test that stubbed them would
+;; assert that this file's idea of the gate matches this file's idea of the gate.
+(require 'ert)
+(require 'cl-lib)
+(defvar alo-root (expand-file-name ".." (file-name-directory
+                                         (or load-file-name buffer-file-name))))
+(add-to-list 'load-path alo-root)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
+(require 'arc-test-vec0)
+(arc-test-ensure-vec0-or-skip!)
+(require 'arc)
+(require 'arc-test-helpers)
+(require 'arc-loop)
+
+(defconst alo-sample (expand-file-name "test/fixtures/eval-set-sample.eld" alo-root)
+  "A synthetic eval set, so a hash here never names the operator's vault.")
+
+;;; The guardrails -----------------------------------------------------------
+
+(ert-deftest alo-refuses-a-candidate-that-touches-the-loop-itself ()
+  "A loop that can rewrite its own gate is a loop nothing can be concluded
+from, so `arc-loop.el' is refused before any gate runs."
+  (should (arc-loop--forbidden-hit (arc-loop-code "arc-loop.el" "--- a/x\n+++ b/x\n"))))
+
+(ert-deftest alo-forbidden-symbol-must-match-a-whole-symbol ()
+  "The check is a symbol match, not a substring: a candidate that merely
+mentions a longer identifier must not be refused, or the guardrail starts
+rejecting honest work and gets deleted."
+  (should (arc-loop--forbidden-hit
+           (arc-loop-code "arc-eval.el" "-(setq arc-eval-k '(1))\n+(setq arc-eval-k '(5))\n")))
+  (should-not (arc-loop--forbidden-hit
+               (arc-loop-code "arc-eval.el" "+;; arc-eval-knobs are elsewhere\n")))
+  (should (arc-loop--forbidden-hit
+           (arc-loop-code "arc-eval.el" "+-;; arc-eval-question-split is the hash\n"))))
+
+(ert-deftest alo-refuses-a-setting-that-changes-the-grader ()
+  (should (arc-loop--forbidden-hit
+           (arc-loop-setting (cons 'arc-eval-k '(5 10))))))
+
+(ert-deftest alo-refuses-a-diff-that-patches-a-file-it-did-not-declare ()
+  "The guardrails name files and symbols in `:target', while `patch -p1'
+applies whatever the diff names.  Without this check a candidate could
+declare arc-eval.el, patch arc-search.el, and pass both the class A
+restriction and the forbidden list on the way to being measured as
+something it is not.  This is the hole the byte-compile gate found."
+  (should (arc-loop--forbidden-hit
+           (arc-loop-code "arc-eval.el"
+                          "--- a/arc-search.el\n+++ b/arc-search.el\n@@ -1 +1 @@\n-a\n+b\n")))
+  (should-not (arc-loop--forbidden-hit
+               (arc-loop-code "arc-eval.el"
+                              "--- a/arc-eval.el\n+++ b/arc-eval.el\n@@ -1 +1 @@\n-a\n+b\n"))))
+
+(ert-deftest alo-class-a-only-touches-the-fusion-file ()
+  "Class A is scored by the OFFLINE fusion against cached arms, so a file
+outside arc-eval.el would be measured without ever being run."
+  (should (arc-loop--class-a-compatible-p "a" (arc-loop-code "arc-eval.el" "")))
+  (should-not (arc-loop--class-a-compatible-p "a" (arc-loop-code "arc-search.el" "")))
+  (should (arc-loop--class-a-compatible-p "b" (arc-loop-code "arc-search.el" ""))))
+
+(ert-deftest alo-class-a-settings-are-the-two-fusion-knobs ()
+  "A setting that changes the arms is class B: reusing a cache built under
+the old value would score the candidate against arms it never produced."
+  (should (arc-loop--class-a-compatible-p "a" (arc-loop-setting (cons 'arc-rrf-k 60))))
+  (should-not (arc-loop--class-a-compatible-p
+               "a" (arc-loop-setting (cons 'arc-knn-candidates 80))))
+  (should (arc-loop--class-a-compatible-p
+           "b" (arc-loop-setting (cons 'arc-knn-candidates 80) "b"))))
+
+;;; Candidates and the apply form --------------------------------------------
+
+(ert-deftest alo-apply-form-binds-the-settings ()
+  (let ((arc-rrf-k 1) (arc-rrf-semantic-weight 1))
+    (eval (arc-loop--apply-form
+           (arc-loop-settings (list (cons 'arc-rrf-k 60)
+                                    (cons 'arc-rrf-semantic-weight 2))))
+          t)
+    (should (= arc-rrf-k 60))
+    (should (= arc-rrf-semantic-weight 2))))
+
+(ert-deftest alo-a-code-candidate-has-no-apply-form ()
+  "A code candidate is already in place -- the gate process loaded arc from
+its patched copy -- so there must be nothing extra to apply."
+  (should-not (arc-loop--apply-form (arc-loop-code "arc-eval.el" "--- a/x\n+++ b/x\n"))))
+
+(ert-deftest alo-null-candidate-binds-the-current-values ()
+  "If this test fails, the defaults moved and the null trial would no longer
+be a null trial: it would be an ordinary candidate whose rejection proves
+nothing."
+  (let ((cell (plist-get (arc-loop--null-candidate) :settings)))
+    (should (= (cdr (assq 'arc-rrf-k cell)) arc-rrf-k))
+    (should (= (cdr (assq 'arc-rrf-semantic-weight cell)) arc-rrf-semantic-weight))))
+
+;;; The scratch copy and the patch -------------------------------------------
+
+(ert-deftest alo-applies-a-real-diff-into-its-own-copy ()
+  "The plumbing the unit tests would otherwise never reach: a real copy of
+the package, a real diff, a real file.  Both bugs this test would have
+caught -- a temp-file prefix ending in a slash, and a directory that only
+existed as a side effect of a function named for computing a path -- were
+found by running the loop by hand instead."
+  (let ((arc-loop-scratch-directory (make-temp-file "arc-loop-scratch" t)))
+    (unwind-protect
+        (let* ((scratch (arc-loop--scratch-copy))
+               (diff (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                             "@@ -1,1 +1,2 @@\n"
+                             " ;;; arc-eval.el --- measure what retrieval actually returns -*- lexical-binding: t; -*-\n"
+                             "+;; applied by test-arc-loop\n")))
+          (should (file-exists-p (expand-file-name "arc-eval.el" scratch)))
+          (should (file-exists-p (expand-file-name "test/run.sh" scratch)))
+          (should (arc-loop--apply-diff scratch "arc-eval.el" diff))
+          (should (string-match-p
+                   "applied by test-arc-loop"
+                   (with-temp-buffer
+                     (insert-file-contents (expand-file-name "arc-eval.el" scratch))
+                     (buffer-string))))
+          ;; The declared target has to exist in the copy, or `patch' would be
+          ;; run against a path the candidate invented.
+          (should-not (arc-loop--apply-diff scratch "no-such-file.el" diff)))
+      (delete-directory arc-loop-scratch-directory t))))
+
+;;; The cache key ------------------------------------------------------------
+
+(ert-deftest alo-offline-agreement-compares-the-live-top-k-with-the-offline-fusion ()
+  "Pins the slice, because `take N SEQ' and `seq-take SEQ N' are both real
+functions with opposite argument orders.  Getting it wrong the first time
+returned a wrong count rather than failing, which is the class of bug a
+number hides and a comparison does not."
+  (let* ((entry (list :q '(:question "synthetic") :split 'dev
+                      :semantic '((1 1 0.1) (2 2 0.2) (3 3 0.3))
+                      :keyword '((4 1 -1.0) (2 2 -2.0) (5 3 -3.0))))
+         (live (mapcar #'car (arc-eval-fuse entry (arc-eval-shipped-config)
+                                            arc-knn-candidates))))
+    (should (= 5 (length live)))
+    (should (equal (arc-loop--offline-agrees-p (list (plist-put entry :live-ids live)))
+                   '(1 1)))
+    (should (equal (arc-loop--offline-agrees-p
+                    (list (plist-put entry :live-ids (reverse live))))
+                   '(0 1)))))
+
+(ert-deftest alo-class-a-candidates-share-a-cache-and-class-b-does-not ()
+  "The load-bearing rule: one cache build per generation, not per candidate.
+156 seconds against 0.09 is the difference between a loop that runs and one
+that gets switched off."
+  (let ((arc-embedding-size 3)
+        (arc-eval-set-file alo-sample)
+        (arc-loop-scratch-directory (make-temp-file "arc-loop-cache" t)))
+    (unwind-protect
+        (arc-test-with-temp-db
+         (let ((a (arc-loop-setting (cons 'arc-rrf-k 60)))
+               (b (arc-loop-setting (cons 'arc-rrf-k 80)))
+               (c (arc-loop-code "arc-search.el" "..." "b"))
+               (d (arc-loop-code "arc-search.el" "...!" "b")))
+           (should (equal (arc-loop--cache-file "a" a) (arc-loop--cache-file "a" b)))
+           (should-not (equal (arc-loop--cache-file "b" c) (arc-loop--cache-file "b" d)))))
+      (delete-directory arc-loop-scratch-directory t))))
+
+;;; The journal --------------------------------------------------------------
+
+(ert-deftest alo-journal-round-trips-a-diff-containing-quotes ()
+  "The diff is stored verbatim and read back verbatim.  A diff is full of
+quotes and percent signs by nature, and a journal that mangles the record of
+what was tried is worse than no journal."
+  (let ((arc-embedding-size 3)
+        (diff "--- a/arc-eval.el\n+++ b/arc-eval.el\n-;; it's 100% fine\n+;; it's 50% fine\n"))
+    (arc-test-with-temp-db
+     (let ((id (arc-loop--journal-insert
+                (list :class "a" :kind "code" :target "arc-eval.el" :diff diff
+                      :eval-set-hash "deadbeef" :corpus-generation "1-2-3"
+                      :static-gate "pass" :test-gate "pass"
+                      :objective-before "(0.32 0.47 0.33)" :objective-after "(0.33 0.48 0.34)"
+                      :dev-before 0.32 :dev-after 0.33
+                      :status "accepted" :note "shipped (:method rrf :k 60 :w 2)"))))
+       (should (= 1 id))
+       (let ((row (arc-loop--journal-row-to-plist (car (sqlite-select (arc-db) "SELECT * FROM mutations;")))))
+         (should (equal (plist-get row :diff) diff))
+         (should (equal (plist-get row :status) "accepted"))
+         (should (equal (plist-get row :target) "arc-eval.el"))
+         (should (equal (plist-get row :corpus-generation) "1-2-3"))
+         (should (= (plist-get row :dev-after) 0.33)))))))
+
+(ert-deftest alo-journal-stores-null-for-a-missing-scalar ()
+  "A gated-out row never reached the score gate, so both scalars are absent.
+Storing 0 there would read as a candidate that scored zero."
+  (let ((arc-embedding-size 3))
+    (arc-test-with-temp-db
+     (arc-loop--journal-insert
+      (list :class "a" :kind "setting" :target "arc-rrf-k" :diff ""
+            :eval-set-hash "deadbeef" :corpus-generation "1-2-3"
+            :static-gate "n/a" :test-gate "n/a"
+            :objective-before nil :objective-after nil
+            :dev-before nil :dev-after nil
+            :status "gated-out" :note "forbidden: file arc-loop.el"))
+     (let ((row (arc-loop--journal-row-to-plist (car (sqlite-select (arc-db) "SELECT * FROM mutations;")))))
+       (should-not (plist-get row :dev-before))
+       (should-not (plist-get row :dev-after))
+       (should (equal (plist-get row :static-gate) "n/a"))))))
+
+(ert-deftest alo-a-gated-out-candidate-still-gets-a-journal-row ()
+  "A refusal is evidence.  A guardrail that fires silently looks, from the
+journal, exactly like a candidate that was never proposed."
+  (let ((arc-embedding-size 3)
+        (arc-eval-set-file alo-sample))
+    (arc-test-with-temp-db
+     (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore))
+       (let ((row (arc-loop-run (arc-loop-code "arc-loop.el" ""))))
+         (should (equal (plist-get row :status) "gated-out"))
+         (should (string-match-p "forbidden" (plist-get row :note)))
+         (should (= 1 (caar (sqlite-select (arc-db) "SELECT count(*) FROM mutations;")))))))))
+
+;;; The grader cannot be tuned away ------------------------------------------
+
+(ert-deftest alo-the-split-hash-is-forbidden ()
+  "The entry that would otherwise look harmless: changing this hash reshuffles
+which questions are held out while leaving the eval set, the metrics and every
+stored number byte-identical."
+  (should (memq 'arc-eval-question-split arc-loop-forbidden-symbols))
+  (should (memq 'arc-eval--objective arc-loop-forbidden-symbols))
+  (should (memq 'arc-eval--better-p arc-loop-forbidden-symbols)))
+
+;;; The baseline, the proposer, a generation ---------------------------------
+
+(ert-deftest alo-settings-target-carries-the-value-not-just-the-name ()
+  "The journal's target is what decides whether a candidate was already
+accepted, and `arc-search-pool=300' and `arc-search-pool=600' are different
+candidates.  A bare symbol name cannot tell them apart."
+  (should (equal "arc-search-pool=300"
+                 (plist-get (arc-loop-settings '((arc-search-pool . 300))) :target)))
+  (should (string-match-p "arc-rrf-k=60"
+                          (plist-get (arc-loop-settings '((arc-rrf-k . 60)
+                                                          (arc-rrf-semantic-weight . 2)))
+                                     :target))))
+
+(ert-deftest alo-baseline-replaces-a-repeat-setting-and-keeps-the-rest ()
+  "One setting per name, not a history: the journal is the history."
+  (let ((arc-loop-baseline-file (make-temp-file "alo-baseline" nil ".eld")))
+    (unwind-protect
+        (progn
+          (should-not (arc-loop-baseline))
+          (arc-loop--baseline-append (arc-loop-settings '((a . 1) (b . 2))))
+          (should (equal '((a . 1) (b . 2)) (arc-loop-baseline)))
+          (arc-loop--baseline-append (arc-loop-settings '((a . 9))))
+          (should (equal '((b . 2) (a . 9)) (arc-loop-baseline))))
+      (delete-file arc-loop-baseline-file))))
+
+(ert-deftest alo-current-value-prefers-the-baseline-over-the-variable ()
+  (let ((arc-loop-baseline-file (make-temp-file "alo-baseline" nil ".eld"))
+        (arc-rrf-k 60))
+    (unwind-protect
+        (progn
+          (should (= 60 (arc-loop--current-value 'arc-rrf-k)))
+          (arc-loop--baseline-append (arc-loop-settings '((arc-rrf-k . 120))))
+          (should (= 120 (arc-loop--current-value 'arc-rrf-k))))
+      (delete-file arc-loop-baseline-file))))
+
+(ert-deftest alo-the-candidate-beats-the-baseline-when-both-set-one-name ()
+  "Applied base first, candidate second, so a candidate can propose moving a
+knob the baseline already set -- which is the only way a generation after an
+acceptance can do anything."
+  (let ((arc-loop-baseline-file (make-temp-file "alo-baseline" nil ".eld"))
+        (arc-rrf-k 1) (arc-rrf-semantic-weight 1))
+    (unwind-protect
+        (progn
+          (arc-loop--baseline-append (arc-loop-settings '((arc-rrf-k . 60)
+                                                          (arc-rrf-semantic-weight . 2))))
+          (eval (arc-loop--combined-apply-form (arc-loop-settings '((arc-rrf-k . 120)))) t)
+          (should (= 120 arc-rrf-k))
+          (should (= 2 arc-rrf-semantic-weight)))
+      (delete-file arc-loop-baseline-file))))
+
+(ert-deftest alo-class-b-and-the-baseline-never-share-a-cache ()
+  "A class B candidate's arms are not the baseline's arms.  One key for both
+would score the candidate against the arms it just produced and call that a
+comparison; class A shares one key because class A is defined as not moving
+the arms."
+  (let ((arc-embedding-size 3)
+        (arc-eval-set-file alo-sample)
+        (arc-loop-scratch-directory (make-temp-file "alo-cache" t)))
+    (unwind-protect
+        (arc-test-with-temp-db
+         (let ((candidate (arc-loop-settings '((arc-search-pool . 300)) "b")))
+           (should-not (equal (arc-loop--cache-file "b" candidate :baseline)
+                              (arc-loop--cache-file "b" candidate)))
+           (should-not (equal (arc-loop--cache-file "b" candidate)
+                              (arc-loop--cache-file "b" (arc-loop-settings '((arc-search-pool . 600)) "b"))))
+           (should (equal (arc-loop--cache-file "a" candidate :baseline)
+                          (arc-loop--cache-file "a" candidate)))))
+      (delete-directory arc-loop-scratch-directory t))))
+
+(ert-deftest alo-already-accepted-asks-the-journal-for-this-generation ()
+  "An accepted code candidate never reaches the baseline, so without this the
+next generation would re-measure it against an unmoved baseline and accept it
+again, for ever."
+  (let ((arc-embedding-size 3))
+    (arc-test-with-temp-db
+     (let* ((generation (arc-loop--corpus-generation))
+            (candidate (arc-loop-settings '((arc-search-pool . 300)) "b"))
+            (code (arc-loop-code "arc-search.el" "--- a/arc-search.el\n+++ b/arc-search.el\n" "b"))
+            (insert (lambda (row)
+                      (arc-loop--journal-insert
+                       (append (list :class "b" :eval-set-hash "x"
+                                     :corpus-generation generation
+                                     :static-gate "n/a" :test-gate "n/a")
+                               row)))))
+       (funcall insert (list :kind "setting" :target "arc-search-pool=300" :diff ""
+                             :status "accepted" :note "accepted"))
+       (funcall insert (list :kind "code" :target "arc-search.el"
+                             :diff "--- a/arc-search.el\n+++ b/arc-search.el\n"
+                             :status "accepted" :note "accepted"))
+       ;; A different value on the same symbol is a different candidate.
+       (should-not (arc-loop--already-accepted-p (arc-loop-settings '((arc-search-pool . 600)) "b")))
+       ;; A rejected candidate is not an accepted one.
+       (funcall insert (list :kind "setting" :target "arc-search-pool=900" :diff ""
+                             :status "rejected" :note "no strict gain"))
+       (should-not (arc-loop--already-accepted-p (arc-loop-settings '((arc-search-pool . 900)) "b")))
+       (should (arc-loop--already-accepted-p candidate))
+       (should (arc-loop--already-accepted-p code))))))
+
+(ert-deftest alo-pool-sweep-drops-a-candidate-that-cannot-change-the-arms ()
+  "Two kinds of no-op.  A value equal to the effective one, and a structural
+one: `arc-search--effective-pool' is `(max arc-search-pool
+arc-knn-candidates)', so an `arc-knn-candidates' at or below the pool cannot
+move it.  Measured: both spent 156 seconds reproducing the baseline exactly."
+  (let ((arc-loop-baseline-file (make-temp-file "alo-baseline" nil ".eld"))
+        (arc-search-pool 300)
+        (arc-knn-candidates 40))
+    (unwind-protect
+        (let ((targets (mapcar (lambda (c) (plist-get c :target))
+                               (arc-loop-propose-pool-sweep))))
+          (should (member "arc-search-pool=100" targets))
+          (should-not (member "arc-search-pool=300" targets))
+          (should-not (member "arc-knn-candidates=60" targets))
+          (should-not (member "arc-knn-candidates=100" targets))
+          (let ((arc-loop-propose-knn-values '(60 400)))
+            (should (member "arc-knn-candidates=400"
+                            (mapcar (lambda (c) (plist-get c :target))
+                                    (arc-loop-propose-pool-sweep)))))
+          (arc-loop--baseline-append (arc-loop-settings '((arc-search-pool . 400))))
+          (should-not (member "arc-search-pool=400"
+                              (mapcar (lambda (c) (plist-get c :target))
+                                      (arc-loop-propose-pool-sweep)))))
+      (delete-file arc-loop-baseline-file))))
+
+(ert-deftest alo-a-generation-stops-at-the-first-acceptance ()
+  "Every trial measures the baseline it started with, so a second acceptance
+would be a verdict about a baseline that no longer exists."
+  (let ((ran nil))
+    (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
+              ((symbol-function 'arc-loop--already-accepted-p) (lambda (_candidate) nil))
+              ((symbol-function 'arc-loop-run)
+               (lambda (candidate)
+                 (push (plist-get candidate :target) ran)
+                 (list :status (if (equal (plist-get candidate :target) "b=2")
+                                   "accepted" "rejected")))))
+      (let ((result (arc-loop-generation (list (arc-loop-settings '((a . 1)))
+                                               (arc-loop-settings '((b . 2)))
+                                               (arc-loop-settings '((c . 3)))))))
+        (should (equal "accepted" (plist-get result :status)))
+        (should (equal '("a=1" "b=2") (reverse ran)))))))
+
+(ert-deftest alo-a-generation-skips-an-already-accepted-candidate ()
+  (let ((ran nil))
+    (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
+              ((symbol-function 'arc-loop--already-accepted-p)
+               (lambda (candidate) (equal "a=1" (plist-get candidate :target))))
+              ((symbol-function 'arc-loop-run)
+               (lambda (candidate)
+                 (push (plist-get candidate :target) ran)
+                 (list :status "rejected"))))
+      (arc-loop-generation (list (arc-loop-settings '((a . 1)))
+                                 (arc-loop-settings '((b . 2)))))
+      (should (equal '("b=2") ran)))))
+
+(provide 'test-arc-loop)
+;;; test-arc-loop.el ends here
