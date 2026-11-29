@@ -24,12 +24,19 @@
     (should (= 10 (alist-get 'value p)))))
 
 (ert-deftest aag-parses-a-fenced-code-proposal ()
+  "Pretty-printed, because that is what a model sends.  On one line this
+passed while `.' -- which never matches a newline in an Emacs regexp --
+refused every real reply."
   (let* ((diff "--- a/arc-eval.el\n+++ b/arc-eval.el\n@@ -1,1 +1,2 @@\n ;; it's fine\n+;; still fine\n")
          (text (concat "```json\n"
-                       (json-encode `((kind . "code") (target . "arc-eval.el")
-                                      (diff . ,diff) (why . "a comment")))
+                       (with-temp-buffer
+                         (insert (json-encode `((kind . "code") (target . "arc-eval.el")
+                                                (diff . ,diff) (why . "a comment"))))
+                         (json-pretty-print-buffer)
+                         (buffer-string))
                        "\n```"))
          (p (arc-agent-parse text)))
+    (should (> (cl-count ?\n text) 4))
     (should (equal "code" (alist-get 'kind p)))
     (should (equal diff (alist-get 'diff p)))))
 
@@ -176,10 +183,36 @@ read back."
                         (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n")
                         (why . "test"))
                       (list :static-gate "pass" :test-gate "pass" :class "a"
-                            :status "rejected" :dev-before 0.5 :dev-after 0.5
-                            :note "no strict gain"))
+                            :status "accepted" :dev-before 0.5 :dev-after 0.6
+                            :note "gain"))
     (with-current-buffer "*arc-agent*"
       (should (string-match-p "apply into the repo" (buffer-string))))))
+
+(defun aag--rendered-button-p (row)
+  "Render a code proposal with ROW and return non-nil if it got a button."
+  (with-current-buffer (get-buffer-create "*arc-agent*")
+    (let ((inhibit-read-only t)) (erase-buffer)))
+  (arc-agent-render "the task"
+                    '((kind . "code") (target . "arc-eval.el")
+                      (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n"))
+                    row)
+  (with-current-buffer "*arc-agent*"
+    (string-match-p "apply into the repo" (buffer-string))))
+
+(ert-deftest aag-only-an-accepted-row-is-applicable ()
+  "Static pass and test fail was offered for applying: the button read the
+static gate alone.  A rejected patch passed both gates and bought nothing,
+and is not applicable either -- the human's decision, recorded here."
+  (should-not (aag--rendered-button-p
+               (list :static-gate "pass" :test-gate "fail" :status "gated-out")))
+  (should-not (aag--rendered-button-p
+               (list :static-gate "pass" :test-gate "pass" :status "rejected")))
+  (should-not (aag--rendered-button-p
+               (list :static-gate "pass" :test-gate "pass" :status "crashed")))
+  (should-not (arc-agent--applicable-p
+               (list :static-gate "pass" :test-gate "fail" :status "accepted")))
+  (should (arc-agent--applicable-p
+           (list :static-gate "pass" :test-gate "pass" :status "accepted"))))
 
 (ert-deftest aag-a-gate-failed-code-row-gets-no-apply-button ()
   (let ((arc-agent--last-code nil))
@@ -193,6 +226,128 @@ read back."
                             :note "byte-compile"))
     (with-current-buffer "*arc-agent*"
       (should-not (string-match-p "apply into the repo" (buffer-string))))))
+
+;;; The allow-list, the HTTP status, the dirty-file refusal --------------------
+
+(ert-deftest aag-refuses-a-setting-outside-the-allow-list ()
+  "The list was shown to the model and never checked, so any variable could
+be set in the gate process -- `arc-db-directory' among them."
+  (should-not (arc-agent--candidate
+               (arc-agent-parse "{\"kind\":\"setting\",\"target\":\"arc-db-directory\",\"value\":\"/tmp\"}")))
+  (should-not (arc-agent--candidate (arc-agent-parse "{\"kind\":\"setting\",\"value\":1}")))
+  ;; `intern-soft', so a refused name is not created as a side effect.
+  (should-not (arc-agent--candidate
+               (arc-agent-parse "{\"kind\":\"setting\",\"target\":\"aag-no-such-symbol-x9\",\"value\":1}")))
+  (should-not (intern-soft "aag-no-such-symbol-x9")))
+
+(ert-deftest aag-a-non-200-answer-signals ()
+  "A 500 with a JSON body used to surface as \"no choices\", which reads as a
+model that proposed nothing rather than a server that failed."
+  (cl-letf (((symbol-function 'url-retrieve-synchronously)
+             (lambda (&rest _)
+               (let ((b (generate-new-buffer " *aag-http*")))
+                 (with-current-buffer b
+                   (insert "HTTP/1.1 500 Internal Server Error\nContent-Type: application/json\n\n"
+                           "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}"))
+                 b))))
+    (let ((err (should-error (arc-agent-ask "hi"))))
+      (should (string-match-p "500" (cadr err))))))
+
+(defun aag--git (dir &rest args)
+  (with-temp-buffer
+    (unless (zerop (apply #'call-process "git" nil t nil "-C" dir args))
+      (error "git %S: %s" args (buffer-string)))))
+
+(ert-deftest aag-apply-refuses-a-file-with-uncommitted-work ()
+  "The printed undo is `git checkout -- FILE', which would discard an edit
+made before the patch.  So a dirty file is refused, and the edit survives;
+a clean one is applied, and the undo restores exactly the committed file."
+  (let* ((repo (make-temp-file "aag-repo" t))
+         (file (expand-file-name "arc-eval.el" repo))
+         (patch '((kind . "code") (target . "arc-eval.el")
+                  (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n@@ -1,1 +1,2 @@\n ;; one\n+;; patched\n"))))
+    (unwind-protect
+        (progn
+          (aag--git repo "init" "-q")
+          (with-temp-file file (insert ";; one\n"))
+          (aag--git repo "add" "arc-eval.el")
+          (aag--git repo "-c" "user.name=t" "-c" "user.email=t@t" "commit" "-q" "-m" "x")
+          (cl-letf (((symbol-function 'arc-loop--repo-root) (lambda () (file-name-as-directory repo)))
+                    ((symbol-function 'y-or-n-p) (lambda (prompt) (string-prefix-p "Apply" prompt))))
+            (with-temp-file file (insert ";; one\n;; my own edit\n"))
+            (should-error (arc-agent-apply-last patch) :type 'user-error)
+            (should (string-match-p "my own edit" (with-temp-buffer (insert-file-contents file)
+                                                                    (buffer-string))))
+            (aag--git repo "checkout" "--" "arc-eval.el")
+            (arc-agent-apply-last patch)
+            (should (string-match-p "patched" (with-temp-buffer (insert-file-contents file)
+                                                                (buffer-string))))))
+      (delete-directory repo t))))
+
+(ert-deftest aag-apply-refuses-when-git-cannot-answer ()
+  (let ((dir (make-temp-file "aag-nogit" t)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'arc-loop--repo-root) (lambda () (file-name-as-directory dir))))
+          (should-error (arc-agent-apply-last '((kind . "code") (target . "arc-eval.el") (diff . "x")))
+                        :type 'user-error))
+      (delete-directory dir t))))
+
+;;; The model sees the code it patches ---------------------------------------
+
+(ert-deftest aag-a-task-naming-a-function-gets-its-source ()
+  (pcase-let ((`(,file ,start ,end ,text ,_cut)
+               (arc-agent--code-region "make arc-eval-fuse break ties by source id")))
+    (should (equal file "arc-eval.el"))
+    (should (string-prefix-p "(defun arc-eval-fuse " text))
+    (should (<= (length text) arc-agent-code-limit))
+    (should (= (1+ (- end start)) (length (split-string text "\n"))))
+    (should (string-match-p "arc-eval.el, lines" (arc-agent--code-context
+                                                  "make arc-eval-fuse break ties by source id")))))
+
+(ert-deftest aag-a-task-naming-nothing-is-told-settings-only ()
+  "No whole files: gonk's context is 8192 tokens."
+  (should-not (arc-agent--code-region "make retrieval better somehow"))
+  (should (string-match-p "Only a setting" (arc-agent--code-context "make retrieval better somehow"))))
+
+(ert-deftest aag-a-forbidden-file-is-never-shown ()
+  (should-not (arc-agent--code-region "speed up arc-loop--tail")))
+
+(ert-deftest aag-a-long-definition-is-cut-at-the-limit ()
+  (let ((arc-agent-code-limit 200))
+    (pcase-let ((`(,_f ,start ,end ,text ,cut)
+                 (arc-agent--code-region "change arc-eval-fuse")))
+      (should cut)
+      (should (<= (length text) 200))
+      (should (= (1+ (- end start)) (length (split-string text "\n")))))))
+
+(ert-deftest aag-a-diff-against-the-shown-region-applies ()
+  "End to end, with the model stubbed: the region is shown, a diff is written
+against exactly those lines and numbers, and it applies in a scratch copy.
+A region whose text or line numbers were off would fail here."
+  (pcase-let* ((`(,file ,start ,end ,text ,_cut)
+                (arc-agent--code-region "make arc-eval-fuse break ties by source id"))
+               (lines (split-string text "\n"))
+               (n (1+ (- end start)))
+               (diff (concat (format "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n"
+                                     file file start n start (1+ n))
+                             " " (car lines) "\n+  ;; ties broken by id\n"
+                             (mapconcat (lambda (l) (concat " " l "\n")) (cdr lines) "")))
+               (reply (json-encode `((kind . "code") (target . ,file) (diff . ,diff)
+                                     (why . "ties")))))
+    (cl-letf (((symbol-function 'arc-agent-ask) (lambda (&rest _) reply)))
+      (let* ((candidate (arc-agent--candidate (arc-agent-parse (arc-agent-ask "x"))))
+             (arc-loop-scratch-directory (make-temp-file "aag-scratch" t)))
+        (unwind-protect
+            (let ((scratch (arc-loop--scratch-copy)))
+              (should (equal "a" (plist-get candidate :class)))
+              (should (arc-loop--apply-diff scratch file (plist-get candidate :diff))))
+          (delete-directory arc-loop-scratch-directory t))))))
+
+(ert-deftest aag-a-code-proposal-outside-arc-eval-is-class-b ()
+  "Left at the default class A, every file but arc-eval.el was gated out."
+  (should (equal "b" (plist-get (arc-agent--candidate
+                                 '((kind . "code") (target . "arc-search.el") (diff . "x")))
+                                :class))))
 
 (provide 'test-arc-agent)
 ;;; test-arc-agent.el ends here

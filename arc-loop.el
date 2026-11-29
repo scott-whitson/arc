@@ -89,7 +89,11 @@ one.")
   "Symbols a candidate may never change.
 These are the grader.  `arc-eval-question-split' is the entry that would
 otherwise look harmless: changing its hash reshuffles which questions are
-held out while leaving the eval set and every metric byte-identical.")
+held out while leaving the eval set and every metric byte-identical.
+
+Checked as a regular expression over the diff text, so this is a cheap
+first refusal and not the protection: a name built at run time walks past
+it.  The protection is the sandbox -- see `arc-loop-bwrap-program'.")
 
 (defconst arc-loop-class-a-targets '("arc-eval.el")
   "Files a class A candidate may change.
@@ -273,8 +277,11 @@ indistinguishable from an unrelated branch."
         (root (arc-loop--repo-root)))
     (dolist (f (file-expand-wildcards (expand-file-name "arc*.el" root)))
       (copy-file f (expand-file-name (file-name-nondirectory f) dst) t))
-    (copy-directory (expand-file-name "test" root)
-                    (expand-file-name "test" dst) t nil)
+    ;; Not only test/: several suites read bin/arc, README.org and docs/, and
+    ;; without them the test gate failed every candidate, the null one too.
+    (dolist (d '("test" "bin" "docs"))
+      (copy-directory (expand-file-name d root) (expand-file-name d dst) t nil))
+    (copy-file (expand-file-name "README.org" root) (expand-file-name "README.org" dst) t)
     dst))
 
 (defun arc-loop--apply-diff (scratch target diff)
@@ -292,6 +299,82 @@ patch really touched the file it claimed to."
                (zerop (call-process "patch" nil nil nil "-p1" "-d" scratch "-i" patchfile))))
       (ignore-errors (delete-file patchfile)))))
 
+;;; The sandbox --------------------------------------------------------------
+
+(defcustom arc-loop-bwrap-program "bwrap"
+  "Bubblewrap, which every gate that runs a CODE candidate runs under.
+Model-written code is compiled -- which runs its macros and
+`eval-when-compile' forms -- tested, and loaded by the score gate.  As the
+user, with the home directory writable, that is arbitrary code against the
+operator's files and the live index.  The forbidden-symbol guard is a
+regular expression over the diff text, a cheap first refusal and nothing
+more: `(intern (concat ...))' walks past it.  The sandbox is the protection.
+
+When this is not found a code candidate is gated out, never run bare.  A
+setting candidate needs no sandbox: it runs arc's own code with a value."
+  :type 'string :group 'arc-loop)
+
+(defun arc-loop--sandbox-available-p ()
+  "Non-nil when `arc-loop-bwrap-program' can be run."
+  (executable-find arc-loop-bwrap-program))
+
+(defun arc-loop--sandbox (scratch &rest needs)
+  "The bwrap command prefix confining a code candidate to SCRATCH.
+Read-only: /nix and the system paths Emacs and test/run.sh need, and
+`package-user-dir' and the vec0 extension wherever they live.  Read-write:
+SCRATCH and a private /tmp.  The home directory is not mounted at all.
+
+NEEDS may hold `:index', which mounts the database directory and the eval
+set read-only for the score gate, and `:net'.  The network is the
+tradeoff: bwrap shares all of it or none, and both the score gate (which
+re-embeds every question when it builds an arm cache) and the suite
+(several tests embed through the live endpoint) need the embedding
+endpoint.  A candidate's code can therefore reach the network in those two
+gates; it can write nothing but SCRATCH.  The static gate gets no network.
+
+The operator's configuration file (`arc-config-file'), when it exists,
+is mounted read-only at its own path and named in ARC_CONFIG: HOME is
+SCRATCH in here, so the default path would resolve to a file that is not
+there, and a gate that loads arc without the operator's plan, collections
+and embedder measures a different corpus from the one the operator
+searches.
+
+Reading the database read-only needs its -wal and -shm files to exist,
+which they do while another connection holds it open -- and the caller of
+`arc-loop-run' always does, since its preconditions query the index.
+
+Signal when bwrap is missing: an unsandboxed fallback is the one thing
+this function must never return."
+  (let ((bwrap (or (arc-loop--sandbox-available-p)
+                   (error "arc-loop: no sandbox: install bubblewrap")))
+        (ro (lambda (path) (when (and path (file-exists-p path))
+                             (list "--ro-bind" path path)))))
+    (append
+     (list bwrap "--unshare-all")
+     (when (memq :net needs) (list "--share-net"))
+     (list "--die-with-parent" "--new-session"
+           "--ro-bind" "/nix" "/nix" "--ro-bind" "/etc" "/etc")
+     (mapcan (lambda (p) (list "--ro-bind-try" p p))
+             '("/run/current-system" "/usr" "/bin" "/lib" "/lib64"))
+     (list "--dev" "/dev" "--proc" "/proc" "--tmpfs" "/tmp"
+           "--bind" scratch scratch
+           "--chdir" scratch
+           "--setenv" "HOME" scratch
+           ;; The Emacs running this session first, so test/run.sh's bare
+           ;; `emacs' resolves even when the user's profile is under the
+           ;; (unmounted) home directory.
+           "--setenv" "PATH" (concat (file-name-directory arc-loop-emacs) ":"
+                                     (or (getenv "PATH") "")))
+     (funcall ro (expand-file-name package-user-dir))
+     (funcall ro arc-sqlite-vec-path)
+     (when-let* ((config (and arc-config-file (expand-file-name arc-config-file)))
+                 ((file-exists-p config)))
+       (list "--ro-bind" config config "--setenv" "ARC_CONFIG" config))
+     (when (memq :index needs)
+       (append (funcall ro arc-db-directory)
+               (funcall ro arc-eval-set-file)))
+     (list "--"))))
+
 ;;; The static and test gates ------------------------------------------------
 
 (defun arc-loop--tail (buffer &optional n)
@@ -301,17 +384,18 @@ patch really touched the file it claimed to."
       (if (and n (> (length s) n)) (substring s (- (length s) n)) s))))
 
 (defun arc-loop--static-gate (scratch target)
-  "Byte-compile TARGET inside SCRATCH, warnings being errors.
+  "Byte-compile TARGET inside SCRATCH, warnings being errors, sandboxed.
 Return a plist with :status and :output.  The standard is the package's
 own: `test/run.sh' already fails a build on any `Warning:' line, and a
 loop that negotiated a weaker one for itself would be measuring a
 different package than CI builds."
   (let* ((buf (generate-new-buffer " *arc-loop-static*"))
          (file (expand-file-name target scratch))
-         (status (call-process arc-loop-emacs nil (list buf t) nil
-                               "-Q" "-batch" "-L" scratch
-                               "--eval" "(progn (require 'package) (package-initialize))"
-                               "-f" "batch-byte-compile" file))
+         (cmd (append (arc-loop--sandbox scratch)
+                      (list arc-loop-emacs "-Q" "-batch" "-L" scratch
+                            "--eval" "(progn (require 'package) (package-initialize))"
+                            "-f" "batch-byte-compile" file)))
+         (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd)))
          (out (arc-loop--tail buf 2000)))
     (kill-buffer buf)
     (list :status (if (and (zerop status) (not (string-match-p "Warning:" out))) "pass" "fail")
@@ -319,13 +403,16 @@ different package than CI builds."
 
 (defun arc-loop--test-gate (scratch)
   "Run the package's own suite inside SCRATCH.  Return :status and :summary.
+Sandboxed, with the network -- see `arc-loop--sandbox'.
 `test/run.sh' rather than a reimplementation: it already byte-compiles
 everything, runs every suite, and fails when a suite opens the operator's
 real database.  Reusing it means the gate and CI cannot drift apart.
 Interrupting it is C-g; a hung gate is a candidate worth discarding."
   (let* ((buf (generate-new-buffer " *arc-loop-test*"))
-         (status (call-process "bash" nil (list buf t) nil
-                               (expand-file-name "test/run.sh" scratch)))
+         (cmd (append (arc-loop--sandbox scratch :net)
+                      (list (executable-find "bash")
+                            (expand-file-name "test/run.sh" scratch))))
+         (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd)))
          (out (arc-loop--tail buf 4000))
          (summary (car (last (seq-filter (lambda (line)
                                            (string-match-p "arc test summary" line))
@@ -518,12 +605,20 @@ The driver is generated rather than parametrised because it has to be
 loaded from ROOT before anything else is: for a code candidate, ROOT is
 the patched copy, and the whole point is that the patched arc is the arc
 that gets measured."
-  (format ";;; generated by arc-loop -- do not edit\n\
+  (let ((print-length nil) (print-level nil))
+    (format ";;; generated by arc-loop -- do not edit\n\
 (setq package-user-dir %S)
 (require 'package)
 (package-initialize)
 (setq arc-sqlite-vec-path %S
       arc-db-directory %S
+      ;; The operator's embedder, not the compiled default: a batch Emacs
+      ;; loads no init file, and `arc-check-embedder' refuses a query from a
+      ;; model the vectors were not made with.  A provider is a struct and
+      ;; prints readably, as `arc--async-do' relies on too.
+      arc-embeddings-provider '%S
+      arc-embedding-size %S
+      arc-db-read-only t
       arc-eval-set-file %S
       arc-loop-eval-split '%S)
 (add-to-list 'load-path %S)
@@ -537,24 +632,49 @@ that gets measured."
 (setq arc-enabled-collections (mapcar #'car arc-index-plan))
 (arc-loop--batch-main %S %S '%S)
 "
-          package-user-dir arc-sqlite-vec-path arc-db-directory arc-eval-set-file
-          arc-loop-eval-split root cache-file result-file apply-form))
+            package-user-dir arc-sqlite-vec-path arc-db-directory
+            arc-embeddings-provider arc-embedding-size arc-eval-set-file
+            arc-loop-eval-split root cache-file result-file apply-form)))
 
-(defun arc-loop--run-batch (root cache-file apply-form)
+(defun arc-loop--run-batch (root cache-file apply-form &optional sandboxed)
   "Score APPLY-FORM's candidate in a batch process loading arc from ROOT.
 Return the process's result plist, or (:ok nil :error STRING) when it
-died before writing one."
+died before writing one.
+
+SANDBOXED runs it under `arc-loop--sandbox' with ROOT, a candidate's
+scratch copy, as the only writable directory.  The driver, its result and
+the arm cache then live in ROOT: the cache is copied in when it exists, so
+a class A candidate cannot rewrite the shared one, and copied out when the
+run built it, which only a class B candidate does and only under its own
+key."
   (arc-loop--ensure-scratch-directory)
-  (let* ((driver (make-temp-file (file-name-concat arc-loop-scratch-directory "driver-")
-                                 nil ".el"))
+  (let* ((dir (if sandboxed root arc-loop-scratch-directory))
+         (driver (make-temp-file (file-name-concat dir "driver-") nil ".el"))
          (result (concat driver ".result"))
+         (cache (if sandboxed
+                    (expand-file-name (file-name-nondirectory cache-file) root)
+                  cache-file))
          (buf (generate-new-buffer " *arc-loop-batch*")))
+    (when (and sandboxed (file-exists-p cache-file))
+      (copy-file cache-file cache t))
     (unwind-protect
         (progn
           (with-temp-file driver
-            (insert (arc-loop--driver-source root cache-file result apply-form)))
-          (let ((status (call-process arc-loop-emacs nil (list buf t) nil
-                                      "-Q" "-batch" "-l" driver)))
+            (insert (arc-loop--driver-source root cache result apply-form)))
+          (let* ((cmd (append (and sandboxed (arc-loop--sandbox root :index :net))
+                              (list arc-loop-emacs "-Q" "-batch" "-l" driver)))
+                 ;; The batch Emacs reads the configuration file this
+                 ;; session read, even when `arc-config-file' was set in
+                 ;; init rather than through ARC_CONFIG.  The sandbox sets
+                 ;; it again, to the same path, only when it mounts it.
+                 (process-environment
+                  (if arc-config-file
+                      (cons (concat "ARC_CONFIG=" (expand-file-name arc-config-file))
+                            process-environment)
+                    process-environment))
+                 (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd))))
+            (when (and sandboxed (not (file-exists-p cache-file)) (file-exists-p cache))
+              (copy-file cache cache-file))
             (if (file-exists-p result)
                 (with-temp-buffer
                   (insert-file-contents result)
@@ -682,6 +802,9 @@ accepted CODE candidate has no installer yet, and its note says so."
         (setq status "gated-out" note (format "unknown candidate kind %S" kind))
         (cl-return-from gate))
       (when (equal kind "code")
+        (unless (arc-loop--sandbox-available-p)
+          (setq status "gated-out" note "no sandbox: install bubblewrap")
+          (cl-return-from gate))
         (setq scratch (arc-loop--scratch-copy))
         (unless (arc-loop--apply-diff scratch target (or (plist-get candidate :diff) ""))
           (setq status "gated-out" note "diff did not apply")
@@ -700,8 +823,14 @@ accepted CODE candidate has no installer yet, and its note says so."
              (cand-cache (arc-loop--cache-file class candidate))
              (base (arc-loop--run-batch (arc-loop--repo-root) base-cache
                                         (arc-loop--baseline-apply-form)))
-             (cand (arc-loop--run-batch (or scratch (arc-loop--repo-root)) cand-cache
-                                        (arc-loop--combined-apply-form candidate))))
+             ;; Not run when the baseline failed.  For class A the two share
+             ;; a cache key, so a sandboxed candidate would build the shared
+             ;; cache itself and every later baseline would read its arms.
+             (cand (if (plist-get base :ok)
+                       (arc-loop--run-batch (or scratch (arc-loop--repo-root)) cand-cache
+                                            (arc-loop--combined-apply-form candidate)
+                                            (and scratch t))
+                     (list :ok nil :error "not run: the baseline failed"))))
         (cond
          ((not (and (plist-get base :ok) (plist-get cand :ok)))
           (setq status "crashed"
@@ -756,7 +885,8 @@ already in place, because the gate process loaded arc from its patched
 copy.  Settings are therefore a special case of a patch, not a parallel
 mechanism."
   (when (equal (plist-get candidate :kind) "setting")
-    (cons 'progn (mapcar (lambda (cell) (list 'setq (car cell) (cdr cell)))
+    (cons 'progn (mapcar (lambda (cell)
+                           (list 'setq (car cell) (list 'quote (cdr cell))))
                          (plist-get candidate :settings)))))
 
 ;;; The baseline -------------------------------------------------------------
@@ -791,7 +921,8 @@ empty file is what `make-temp-file' leaves, and reading it unguarded signals
   "Return the form that applies the accepted baseline, or nil."
   (let ((base (arc-loop-baseline)))
     (when base
-      (cons 'progn (mapcar (lambda (cell) (list 'setq (car cell) (cdr cell))) base)))))
+      (cons 'progn (mapcar (lambda (cell) (list 'setq (car cell) (list 'quote (cdr cell))))
+                           base)))))
 
 (defun arc-loop--baseline-append (candidate)
   "Add CANDIDATE's settings to the baseline.  Return the merged alist.

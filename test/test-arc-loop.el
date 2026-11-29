@@ -226,6 +226,109 @@ Storing 0 there would read as a candidate that scored zero."
        (should-not (plist-get row :dev-after))
        (should (equal (plist-get row :static-gate) "n/a"))))))
 
+(ert-deftest alo-a-code-candidate-without-a-sandbox-is-gated-out ()
+  "Model-written code never runs bare: no bwrap, no gate."
+  (let ((arc-embedding-size 3)
+        (arc-eval-set-file alo-sample)
+        (arc-loop-bwrap-program "alo-no-such-bwrap"))
+    (arc-test-with-temp-db
+     (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
+               ((symbol-function 'arc-loop--scratch-copy)
+                (lambda () (error "copied before checking for the sandbox"))))
+       (let ((row (arc-loop-run (arc-loop-code "arc-eval.el" "--- a/arc-eval.el\n+++ b/arc-eval.el\n"))))
+         (should (equal (plist-get row :status) "gated-out"))
+         (should (equal (plist-get row :note) "no sandbox: install bubblewrap")))
+       (should-error (arc-loop--sandbox "/tmp"))))))
+
+(ert-deftest alo-a-patch-that-writes-outside-scratch-fails-in-the-sandbox ()
+  "The static gate byte-compiles the patch, which runs its
+`eval-when-compile' forms.  Here one writes a file in the repository --
+outside the scratch copy, and outside /tmp, which is private in the sandbox
+and would swallow the write.  Under bwrap the write fails, the compile with
+it, and nothing is created."
+  (if (not (arc-loop--sandbox-available-p))
+      (ert-skip "SKIP: bubblewrap not found; the sandbox is untested here")
+    (let* ((arc-loop-scratch-directory (make-temp-file "arc-loop-scratch" t))
+           (victim (expand-file-name (format ".alo-sandbox-victim-%d" (emacs-pid)) alo-root))
+           (diff (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                         "@@ -1,1 +1,2 @@\n"
+                         " ;;; arc-eval.el --- measure what retrieval actually returns -*- lexical-binding: t; -*-\n"
+                         (format "+(eval-when-compile (with-temp-file %S (insert \"escaped\")))\n"
+                                 victim))))
+      (unwind-protect
+          (let ((scratch (arc-loop--scratch-copy)))
+            (should (arc-loop--apply-diff scratch "arc-eval.el" diff))
+            (let ((g (arc-loop--static-gate scratch "arc-eval.el")))
+              (should (equal "fail" (plist-get g :status))))
+            (should-not (file-exists-p victim)))
+        (ignore-errors (delete-file victim))
+        (delete-directory arc-loop-scratch-directory t)))))
+
+(ert-deftest alo-the-driver-carries-the-operators-embedder ()
+  "A batch Emacs loads no init file, so without this the gate embeds with the
+compiled default and `arc-check-embedder' refuses every trial after the
+operator changes embedder."
+  (let* ((arc-embeddings-provider (make-llm-ollama :embedding-model "alo-embed"))
+         (arc-embedding-size 1024)
+         (src (arc-loop--driver-source "/r" "/c" "/o" nil))
+         provider size)
+    (with-temp-buffer
+      (insert src)
+      (goto-char (point-min))
+      (condition-case nil
+          (while t
+            (let ((form (read (current-buffer))))
+              (when (eq (car-safe form) 'setq)
+                (cl-loop for (sym val) on (cdr form) by #'cddr
+                         do (pcase sym
+                              ('arc-embeddings-provider (setq provider (eval val t)))
+                              ('arc-embedding-size (setq size val)))))))
+        (end-of-file nil)))
+    (should (llm-ollama-p provider))
+    (should (equal "alo-embed" (llm-ollama-embedding-model provider)))
+    (should (= 1024 size))))
+
+(ert-deftest alo-a-failed-baseline-does-not-run-the-candidate ()
+  "Class A shares one cache key between baseline and candidate; a candidate
+run after a failed baseline would build the shared cache itself."
+  (let ((arc-embedding-size 3)
+        (arc-eval-set-file alo-sample)
+        (runs 0))
+    (arc-test-with-temp-db
+     (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
+               ((symbol-function 'arc-loop--run-batch)
+                (lambda (&rest _) (cl-incf runs) (list :ok nil :error "boom"))))
+       (let ((row (arc-loop-run (arc-loop-setting (cons 'arc-rrf-k 61)))))
+         (should (equal "crashed" (plist-get row :status)))
+         (should (= 1 runs)))))))
+
+(ert-deftest alo-fold-metrics-ignore-the-held-out-split ()
+  "The acceptance test must read only the split the gate measures."
+  (let* ((arc-loop-eval-split 'dev)
+         (mk (lambda (text split hit)
+               (list :q (list :question text :expect '((:path "/a"))) :split split
+                     :semantic (if hit '((1 1 0.1)) '((2 1 0.1))) :keyword nil
+                     :sources (list (cons 1 "/a") (cons 2 "/b")))))
+         (dev (list (funcall mk "q1" 'dev t)))
+         (with-test (append dev (list (funcall mk "q2" 'test nil)))))
+    ;; q2, held out, is a hit and q1 a miss, so q2 moves some fold if it is
+    ;; counted, whichever fold the hash puts it in.
+    (cl-letf (((symbol-function 'arc-eval--entry-ranks)
+               (lambda (e _c _l) (if (equal "q2" (plist-get (plist-get e :q) :question)) '(1) '(nil)))))
+      (should (equal (arc-loop--fold-metrics (list :entries dev) nil)
+                     (arc-loop--fold-metrics (list :entries with-test) nil))))))
+
+(ert-deftest alo-the-rank-distribution-reads-a-v2-cache ()
+  "The diagnostics treated the cache as a bare list; a v2 cache is a plist."
+  (let ((entry (list :q '(:question "q") :split 'dev :semantic nil :keyword nil)))
+    (cl-letf (((symbol-function 'arc-loop--arm-cache)
+               (lambda (_f) (list :config nil :entries (list entry))))
+              ((symbol-function 'arc-loop--cache-file) (lambda (&rest _) "/nonexistent"))
+              ((symbol-function 'arc-eval--diagnose-scope) #'ignore)
+              ((symbol-function 'arc-eval--entry-ranks) (lambda (&rest _) '(3))))
+      (should (string-match-p "1 positive dev questions"
+                              (with-output-to-string (arc-loop-rank-distribution)))))))
+
 (ert-deftest alo-a-gated-out-candidate-still-gets-a-journal-row ()
   "A refusal is evidence.  A guardrail that fires silently looks, from the
 journal, exactly like a candidate that was never proposed."
@@ -421,6 +524,25 @@ nobody searches while reporting percentages about the whole index."
                            (read (current-buffer)))
                          t)
                 (error nil))))))
+
+(ert-deftest alo-the-sandbox-mounts-and-names-the-config-file-only-when-it-exists ()
+  "HOME is the scratch copy inside the sandbox, so the gate sees the
+operator's configuration file only through an explicit bind and ARC_CONFIG."
+  (cl-letf (((symbol-function 'arc-loop--sandbox-available-p)
+             (lambda () "/bin/bwrap")))
+    (let ((file (make-temp-file "alo-config" nil ".eld" "(:enabled-collections (\"a\"))")))
+      (unwind-protect
+          (let* ((arc-config-file file)
+                 (args (arc-loop--sandbox "/tmp")))
+            (should (cl-search (list "--ro-bind" file file) args :test #'equal))
+            (should (cl-search (list "--setenv" "ARC_CONFIG" file) args :test #'equal))
+            (should (< (cl-search (list "--setenv" "ARC_CONFIG") args :test #'equal)
+                       (cl-position "--" args :test #'equal))))
+        (delete-file file)))
+    (let* ((arc-config-file "/nonexistent/alo-config.eld")
+           (args (arc-loop--sandbox "/tmp")))
+      (should-not (member arc-config-file args))
+      (should-not (member "ARC_CONFIG" args)))))
 
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
