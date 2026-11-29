@@ -20,6 +20,12 @@
 ;; special-case for top-level `require' something to resolve
 ;; `make-llm-ollama' against, with identical runtime behavior.
 (require 'llm-ollama)
+;; Before any defcustom in arc: `arc-config-load' runs when this loads and
+;; binds the variables the operator's config file sets, which the
+;; defcustoms here and in `arc-scope' and `arc-index' then keep.  Every
+;; arc module that defines one of those variables requires this file
+;; first, so this one require covers every entry point.
+(require 'arc-config)
 
 ;; Declared here so `arc-close-db' can clear them: `arc-index.el' owns
 ;; these caches, but this file loads first and a closed connection must

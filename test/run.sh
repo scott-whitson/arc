@@ -36,6 +36,13 @@ emacs_args=(-Q -batch -L . --eval "(progn (require 'package) (package-initialize
 scratch_db="$(mktemp -d)"
 emacs_args+=(--eval "(setq arc-db-directory \"$scratch_db\")")
 
+# Likewise no suite may read the operator's configuration file
+# (~/.config/arc/config.eld, see `arc-config-file'): it would replace the
+# index plan, collections, scopes and embedder the suites assume with
+# whatever this machine uses. A path that cannot exist makes every
+# `arc-config-load' a no-op; a suite that wants a file passes its own.
+export ARC_CONFIG=/nonexistent/arc-test-config.eld
+
 # Byte-compile gate. A missing `require' can leave every ERT suite green
 # -- phase 4's header line shipped broken exactly that way, because
 # nothing in the package required `arc-index' and six suites did not

@@ -64,6 +64,15 @@ narrow, validated CLI-facing contract.
         (error "arc: unknown scope %S (try: %s)" name
                (string-join (mapcar #'car arc-scope-presets) ", ")))))
 
+(defconst arc-tool-schema-version 1
+  "Version of the JSON shapes the `arc-tool-*' verbs return.
+Every payload carries it as `schema_version', so a caller outside Emacs
+can refuse a shape it was not written against instead of misreading a
+renamed or retyped field.  Raise it when a field is removed, renamed or
+changes type; adding a field does not raise it, so callers must ignore
+fields they do not know.  docs/mcp.md documents the shapes for this
+version.")
+
 (defconst arc-tool--trust-metadata
   '(:status "untrusted" :scope "retrieved corpus text")
   "Trust metadata attached to every result returned to an agent.
@@ -197,7 +206,8 @@ stable across search results and is the value returned as `source_id'."
                                        source-id))))
          (line (nth 2 (car passages))))
     (json-serialize
-     (list :source_id source-id
+     (list :schema_version arc-tool-schema-version
+           :source_id source-id
            :kind (or kind :null)
            :path (or path :null)
            :org_id (or org-id :null)
@@ -307,7 +317,8 @@ legacy in-Emacs callers retain `semantic' without widening the CLI."
          (docs (arc-search-documents query scope arm))
          (tags (arc-tool--tags-by-source docs)))
     (json-serialize
-     (list :query query
+     (list :schema_version arc-tool-schema-version
+           :query query
            :scope (or scope-name "default")
            :scope_description (arc-scope-describe scope)
            :filters (arc-tool--filters-json filters)
@@ -322,8 +333,11 @@ legacy in-Emacs callers retain `semantic' without widening the CLI."
   "Search QUERY with preset SCOPE-NAME intersected by typed FILTERS.
 FILTERS is a plist accepted by `arc-tool--normalize-filters'.  This
 agent/CLI-facing entry point deliberately accepts only `keyword',
-`fused' and `exact' (the arms that never embed); the legacy
-`arc-tool-search' entry point additionally accepts `semantic'."
+`fused' and `exact'; the legacy `arc-tool-search' entry point
+additionally accepts `semantic'.  `keyword' and `exact' never embed.
+`fused', the default and the MCP default, does: it embeds QUERY with
+`arc-embeddings-provider' for its vector half (see `arc--find-similar'),
+so it needs the embedder reachable and costs one embedding round trip."
   (arc-tool--search-json query scope-name limit (arc-tool--arm arm) filters))
 
 (defun arc-tool-search (query &optional scope-name limit arm)
@@ -445,7 +459,8 @@ before choosing a separate reindex or prune action."
          (phantoms (arc-tool--lifecycle-phantoms))
          (orphans (arc-tool--lifecycle-orphans)))
     (json-serialize
-     (list :read_only t
+     (list :schema_version arc-tool-schema-version
+           :read_only t
            :contract "report only; no source reads, embeddings, reindex, prune, or delete"
            :limit limit
            :missing_file_sources
@@ -476,7 +491,8 @@ before choosing a separate reindex or prune action."
 (defun arc-tool-scopes ()
   "Return the available scopes, with their sizes, as a JSON string."
   (json-serialize
-   (list :scopes
+   (list :schema_version arc-tool-schema-version
+         :scopes
          (vconcat
           (mapcar (lambda (preset)
                     (list :name (car preset)
@@ -513,7 +529,8 @@ without changing the shape or the TTL-bounded freshness of either
 field.  (`:collections' and the per-source counts remain live; they
 are index reads, not corpus hashes.)"
   (json-serialize
-   (list :chunks (caar (sqlite-select (arc-db) "SELECT count(*) FROM data;"))
+   (list :schema_version arc-tool-schema-version
+         :chunks (caar (sqlite-select (arc-db) "SELECT count(*) FROM data;"))
          :sources (caar (sqlite-select (arc-db) "SELECT count(*) FROM sources;"))
          :kinds (vconcat
                  (mapcar (lambda (kv)
@@ -701,44 +718,91 @@ adds the trust boundary required by callers that only inspect content text."
                                payload)))
                  :structuredContent structured)))))
 
+(defun arc-tool--mcp-tool-error (id message)
+  "Return a tool result for ID reporting that the tool failed with MESSAGE.
+MCP separates a protocol error (a JSON-RPC `error' member: the request
+itself was malformed, named a tool that does not exist, or the server
+broke) from a tool that ran and failed: an unknown scope, a bad filter,
+a missing source id, an unreachable embedder.  The second is a normal
+`result' with `isError' true and the message as text content, because
+it is addressed to the model, which can read the message and correct
+its arguments; a JSON-RPC error is addressed to the client and usually
+never reaches the model at all."
+  (json-serialize
+   (list :jsonrpc "2.0" :id (arc-tool--mcp-wire-id id)
+         :result (list :content (vector (list :type "text" :text message))
+                       :isError t))))
+
+(defun arc-tool--mcp-run (name arguments)
+  "Run the MCP tool NAME with ARGUMENTS and return its JSON payload string.
+Every failure here, including an argument that fails validation, is a
+tool failure: `arc-tool--mcp-call' turns the signal into an `isError'
+result.  NAME is already known to be one of `arc-tool--mcp-tools'."
+  (pcase name
+    ("arc_search"
+     (let* ((query (arc-tool--mcp-required-string arguments "query"))
+            (scope (arc-tool--mcp-param arguments "scope"))
+            (limit (arc-tool--mcp-optional-integer arguments "limit"))
+            (arm-name (or (arc-tool--mcp-param arguments "arm") "fused"))
+            (arm (pcase arm-name
+                   ("keyword" 'keyword)
+                   ("fused" 'fused)
+                   ("exact" 'exact)
+                   (_ (error "arc MCP: arm must be keyword, fused or exact"))))
+            (filters (arc-tool--mcp-filters
+                      (arc-tool--mcp-param arguments "filters"))))
+       (unless (or (null scope) (stringp scope))
+         (error "arc MCP: scope must be a string"))
+       (arc-tool-search-filtered query scope limit arm filters)))
+    ("arc_preview"
+     (let ((source-id (arc-tool--mcp-optional-integer arguments "source_id"))
+           (limit (arc-tool--mcp-optional-integer arguments "limit")))
+       (unless source-id (error "arc MCP: source_id is required"))
+       (arc-tool-preview source-id limit)))
+    ("arc_scopes" (arc-tool-scopes))
+    ("arc_stats" (arc-tool-stats))
+    ("arc_lifecycle"
+     (arc-tool-lifecycle (arc-tool--mcp-optional-integer arguments "limit")))))
+
 (defun arc-tool--mcp-call (id params)
-  "Dispatch MCP `tools/call' PARAMS and return a JSON-RPC response."
-  (condition-case err
-      (let* ((name (arc-tool--mcp-required-string params "name"))
-             (arguments (or (arc-tool--mcp-param params "arguments") nil)))
-        (unless (listp arguments)
-          (error "arc MCP: arguments must be an object"))
-        (pcase name
-          ("arc_search"
-           (let* ((query (arc-tool--mcp-required-string arguments "query"))
-                  (scope (arc-tool--mcp-param arguments "scope"))
-                  (limit (arc-tool--mcp-optional-integer arguments "limit"))
-                  (arm-name (or (arc-tool--mcp-param arguments "arm") "fused"))
-                  (arm (pcase arm-name
-                         ("keyword" 'keyword)
-                         ("fused" 'fused)
-                         ("exact" 'exact)
-                         (_ (error "arc MCP: arm must be keyword, fused or exact"))))
-                  (filters (arc-tool--mcp-filters
-                            (arc-tool--mcp-param arguments "filters"))))
-             (unless (or (null scope) (stringp scope))
-               (error "arc MCP: scope must be a string"))
-             (arc-tool--mcp-result id
-                                   (arc-tool-search-filtered
-                                    query scope limit arm filters))))
-          ("arc_preview"
-           (let ((source-id (arc-tool--mcp-optional-integer arguments "source_id"))
-                 (limit (arc-tool--mcp-optional-integer arguments "limit")))
-             (unless source-id (error "arc MCP: source_id is required"))
-             (arc-tool--mcp-result id (arc-tool-preview source-id limit))))
-          ("arc_scopes" (arc-tool--mcp-result id (arc-tool-scopes)))
-          ("arc_stats" (arc-tool--mcp-result id (arc-tool-stats)))
-          ("arc_lifecycle"
-           (arc-tool--mcp-result
-            id (arc-tool-lifecycle
-                (arc-tool--mcp-optional-integer arguments "limit"))))
-          (_ (arc-tool--mcp-error id -32602 (format "unknown tool %s" name)))))
-    (error (arc-tool--mcp-error id -32602 (error-message-string err)))))
+  "Dispatch MCP `tools/call' PARAMS and return a JSON-RPC response.
+A missing or non-string tool name, non-object arguments and an unknown
+tool are protocol errors (-32602, invalid params): the call never
+reached a tool.  Anything the tool itself signals becomes an `isError'
+result; see `arc-tool--mcp-tool-error' for why the two differ.  Only
+the tool run is guarded here, so a failure while building the response
+is left to `arc-tool-mcp-dispatch', which reports it as an internal
+error."
+  (let ((name (arc-tool--mcp-param params "name"))
+        (arguments (arc-tool--mcp-param params "arguments")))
+    (cond
+     ((not (and (stringp name) (not (string-empty-p name))))
+      (arc-tool--mcp-error id -32602 "arc MCP: name must be a non-empty string"))
+     ((not (listp arguments))
+      (arc-tool--mcp-error id -32602 "arc MCP: arguments must be an object"))
+     ((not (seq-find (lambda (tool) (equal (plist-get tool :name) name))
+                     arc-tool--mcp-tools))
+      (arc-tool--mcp-error id -32602 (format "unknown tool %s" name)))
+     (t
+      (let ((payload (condition-case err
+                         (cons 'ok (arc-tool--mcp-run name arguments))
+                       (error (cons 'failed (error-message-string err))))))
+        (if (eq (car payload) 'ok)
+            (arc-tool--mcp-result id (cdr payload))
+          (arc-tool--mcp-tool-error id (cdr payload))))))))
+
+(defun arc-tool--mcp-request-id (request)
+  "Return REQUEST's id when it has a valid one, else nil.
+For an internal error: JSON-RPC requires the response to carry the
+request's id whenever it can be determined, so the client can match the
+failure to its call; a null id is only for a request whose id could not
+be read.  REQUEST is whatever the parser returned, so this checks the
+shape before trusting it."
+  (and (consp request)
+       (cl-every #'consp request)
+       (arc-tool--mcp-has-key-p request "id")
+       (let ((id (arc-tool--mcp-param request "id")))
+         (and (arc-tool--mcp-valid-id-p id) id))))
 
 (defun arc-tool-mcp-dispatch (line)
   "Handle one newline-delimited JSON-RPC MCP request LINE.
@@ -749,21 +813,34 @@ JSON object both otherwise become nil with `json-array-type' `list'.  The
 wire's first non-whitespace character disambiguates those two cases before a
 missing-id object is allowed to become a notification.
 
+Errors are classified by where they happen.  A LINE that does not parse
+is -32700 (parse error) with a null id, the only case where no id can be
+known.  A signal anywhere after a successful parse is a server bug, not
+the caller's: it is -32603 (internal error) carrying the request's id,
+or no response at all when the request is a notification (an object
+with no `id').
+Tool failures never get here; `arc-tool--mcp-call' returns them as
+`isError' results.
+
 This is the protocol adapter only; all tool behavior delegates to existing
 read-only `arc-tool-*' functions."
-  (let ((trimmed (string-trim line)))
-    (condition-case err
-        (let* ((json-object-type 'alist)
-               (json-array-type 'list)
-               ;; Keep JSON null distinct from an empty object.  Empty objects
-               ;; are valid JSON-RPC values that will fail the method check;
-               ;; null is a non-object Invalid Request.
-               (json-null :arc-mcp-json-null)
-               (request (json-read-from-string line)))
+  (let* ((trimmed (string-trim line))
+         (json-object-type 'alist)
+         (json-array-type 'list)
+         ;; Keep JSON null distinct from an empty object.  Empty objects
+         ;; are valid JSON-RPC values that will fail the method check;
+         ;; null is a non-object Invalid Request.
+         (json-null :arc-mcp-json-null)
+         (parsed (condition-case err
+                     (cons 'ok (json-read-from-string line))
+                   (error (cons 'failed (error-message-string err)))))
+         (request (cdr parsed)))
+    (if (eq (car parsed) 'failed)
+        (arc-tool--mcp-error nil -32700 request)
+      (condition-case err
           (cond
            ;; `[]' parses as nil with list arrays, so inspect the original
-           ;; first character as well as the parsed value.  A malformed line
-           ;; still reaches the parser and remains Parse Error (-32700).
+           ;; first character as well as the parsed value.
            ((or (string-prefix-p "[" trimmed)
                 (eq request :arc-mcp-json-null)
                 (not (string-prefix-p "{" trimmed)))
@@ -813,7 +890,7 @@ read-only `arc-tool-*' functions."
                  (list :jsonrpc "2.0" :id (arc-tool--mcp-wire-id id)
                        :result (list :protocolVersion "2024-11-05"
                                      :capabilities (list :tools (arc-tool--mcp-empty-object))
-                                     :serverInfo (list :name "arc" :version "0.1.0")))))
+                                     :serverInfo (list :name "arc" :version arc-version)))))
                ((equal method "ping")
                 (json-serialize (list :jsonrpc "2.0" :id (arc-tool--mcp-wire-id id)
                                       :result (arc-tool--mcp-empty-object))))
@@ -822,8 +899,16 @@ read-only `arc-tool-*' functions."
                  (list :jsonrpc "2.0" :id (arc-tool--mcp-wire-id id)
                        :result (list :tools arc-tool--mcp-tools))))
                ((equal method "tools/call") (arc-tool--mcp-call id params))
-               (t (arc-tool--mcp-error id -32601 (format "unknown method %s" method))))))))
-      (error (arc-tool--mcp-error nil -32700 (error-message-string err))))))
+               (t (arc-tool--mcp-error id -32601 (format "unknown method %s" method)))))))
+        (error
+         ;; JSON-RPC forbids any reply to a notification, an error included:
+         ;; the client has no id to match it to and would read it as the
+         ;; answer to some other request.
+         (unless (and (consp request)
+                      (cl-every #'consp request)
+                      (not (arc-tool--mcp-has-key-p request "id")))
+           (arc-tool--mcp-error (arc-tool--mcp-request-id request) -32603
+                                (error-message-string err))))))))
 
 (provide 'arc-tool)
 ;;; arc-tool.el ends here

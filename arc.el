@@ -84,6 +84,16 @@
   "Local, offline, config-aware retrieval engine."
   :group 'tools)
 
+(defconst arc-version (or (package-get-version) "unknown")
+  "The package version, from this file's `Version:' header.
+`package-get-version' is pure, so byte-compiling this file folds the
+header's value into the .elc; loaded from source, it reads the header
+at load time.  An installed package reports its directory's version
+(a MELPA snapshot number), which is the version that is actually
+running.  \"unknown\" covers evaluating this buffer with no file behind
+it, where there is no header to read.  The MCP `serverInfo.version'
+reports this value, so a client can tell which arc it is talking to.")
+
 (defcustom arc-limit 10
   "How many chunks retrieval hands the caller.
 

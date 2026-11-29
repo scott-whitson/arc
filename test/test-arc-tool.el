@@ -596,7 +596,76 @@ notification."
                      "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"arc_search\",\"arguments\":{}}}"))))
      (should (= (alist-get 'code (alist-get 'error unknown)) -32601))
      (should (= (alist-get 'code (alist-get 'error bad-tool)) -32602))
-     (should (= (alist-get 'code (alist-get 'error bad-args)) -32602)))))
+     ;; A tool that ran and failed is a result the model can read, not a
+     ;; protocol error.
+     (should-not (alist-get 'error bad-args))
+     (should (= (alist-get 'id bad-args) 11))
+     (let ((result (alist-get 'result bad-args)))
+       (should (eq (alist-get 'isError result) t))
+       (should (string-match-p "query must be a non-empty string"
+                               (alist-get 'text (car (alist-get 'content result)))))))))
+
+(ert-deftest att-mcp-tool-failure-is-an-iserror-result ()
+  "A failure inside a tool keeps the request id and carries the message."
+  (arc-test-with-temp-db
+   (let* ((out (att--parse
+                (arc-tool-mcp-dispatch
+                 "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"tools/call\",\"params\":{\"name\":\"arc_preview\",\"arguments\":{\"source_id\":999}}}")))
+          (result (alist-get 'result out)))
+     (should (equal (alist-get 'id out) "s1"))
+     (should (eq (alist-get 'isError result) t))
+     (should (string-match-p "source id 999 not found"
+                             (alist-get 'text (car (alist-get 'content result))))))))
+
+(ert-deftest att-mcp-internal-error-is-32603-with-the-request-id ()
+  "A signal outside a tool is the server's fault: -32603, never -32700.
+-32700 claims the line did not parse, and a null id leaves the client
+unable to match the failure to its call."
+  (cl-letf (((symbol-function 'arc-tool--mcp-result)
+             (lambda (&rest _) (error "Boom"))))
+    (arc-test-with-temp-db
+     (let ((out (att--parse
+                 (arc-tool-mcp-dispatch
+                  "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"arc_scopes\"}}"))))
+       (should (= (alist-get 'id out) 21))
+       (should (= (alist-get 'code (alist-get 'error out)) -32603))
+       (should (string-match-p "Boom" (alist-get 'message (alist-get 'error out))))))))
+
+(ert-deftest att-mcp-internal-error-on-a-notification-sends-nothing ()
+  "JSON-RPC forbids replying to a notification, even with an error."
+  (cl-letf (((symbol-function 'arc-tool--mcp-params-valid-p)
+             (lambda (&rest _) (error "Boom"))))
+    (should-not (arc-tool-mcp-dispatch "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"))
+    (let ((out (att--parse
+                (arc-tool-mcp-dispatch
+                 "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ping\"}"))))
+      (should (= (alist-get 'id out) 22))
+      (should (= (alist-get 'code (alist-get 'error out)) -32603)))))
+
+(ert-deftest att-mcp-server-version-is-the-package-version ()
+  (let ((init (att--parse
+               (arc-tool-mcp-dispatch
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"))))
+    (should (stringp arc-version))
+    (should-not (equal arc-version "unknown"))
+    (should (equal (alist-get 'version (alist-get 'serverInfo (alist-get 'result init)))
+                   arc-version))))
+
+(ert-deftest att-every-payload-carries-the-schema-version ()
+  (arc-test-with-temp-db
+   (arc-index-source
+    '(:kind "file" :path "/tmp/sv.txt"
+      :chunks ((:text "schema token" :line-start 1 :line-end 1)))
+    "test")
+   (let ((source-id (caar (sqlite-select (arc-db) "SELECT id FROM sources;"))))
+     (dolist (payload (list (arc-tool-search "schema token" "everything" 5 'keyword)
+                            (arc-tool-search-filtered "schema token" nil 5 'keyword)
+                            (arc-tool-preview source-id)
+                            (arc-tool-scopes)
+                            (arc-tool-stats)
+                            (arc-tool-lifecycle)))
+       (should (equal (alist-get 'schema_version (att--parse payload))
+                      arc-tool-schema-version))))))
 
 (ert-deftest att-stats-freshness-row-maps-kind-and-detail-correctly ()
   "`arc-freshness-report' rows are (NAME KIND STATE DETAIL).  KIND (the
