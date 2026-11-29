@@ -30,9 +30,25 @@ which `arc-eval''s :org-id matching depends on."
 
 (ert-deftest acl-dotted-data-roots-are-their-own-collections ()
   "`home' cannot reach them: `arc-ignore-invisible-files' is t."
-  (dolist (name '("emacs" "claude" "agent-shell"))
+  (dolist (name '("emacs" "claude" "agent-shell" "pi"))
     (should (assoc name arc-collection-directory-alist))
     (should (eq 'file (alist-get name arc-index-plan nil nil #'equal)))))
+
+(ert-deftest acl-pi-skill-collections-live-inside-pi-and-are-planned ()
+  "The three package skill trees are INSIDE ~/.pi/agent, so they overlap
+`pi' by construction, and an overlap that is not excluded is reported by
+`arc-reindex-all'.  What keeps these from being reported is
+`~/.pi/agent/.arcignore' naming `node_modules/' -- a file outside this
+repository, since an ignore file can only live at a collection's own
+root.  So what is asserted here is the shape that file depends on: the
+paths are nested under `pi', they sit under a `node_modules' directory,
+and all three are planned rather than configured and forgotten."
+  (let ((pi (file-name-as-directory (arc-collection-directory "pi"))))
+    (dolist (name '("pi-lens" "pi-intercom" "pi-subagents"))
+      (should (eq 'file (alist-get name arc-index-plan nil nil #'equal)))
+      (let ((dir (file-name-as-directory (arc-collection-directory name))))
+        (should (string-prefix-p pi dir))
+        (should (string-match-p "/node_modules/" dir))))))
 
 (ert-deftest acl-mail-is-configured-but-not-planned ()
   "Opt-in, not surprise."

@@ -417,6 +417,13 @@ see)."
     ("emacs"       . ,(expand-file-name ".config/emacs" (getenv "HOME")))
     ("claude"      . ,(expand-file-name ".claude" (getenv "HOME")))
     ("agent-shell" . ,(expand-file-name ".agent-shell" (getenv "HOME")))
+    ("pi"          . ,(expand-file-name ".pi/agent" (getenv "HOME")))
+    ("pi-lens"     . ,(expand-file-name
+                       ".pi/agent/npm/node_modules/pi-lens/skills" (getenv "HOME")))
+    ("pi-intercom" . ,(expand-file-name
+                       ".pi/agent/npm/node_modules/pi-intercom/skills" (getenv "HOME")))
+    ("pi-subagents" . ,(expand-file-name
+                        ".pi/agent/npm/node_modules/pi-subagents/skills" (getenv "HOME")))
     ("mail"        . ,(expand-file-name ".mail" (getenv "HOME"))))
   "Map a collection name to the directory it indexes.
 Derived from $HOME -- never hardcode an absolute home path here.
@@ -431,11 +438,27 @@ prose; measure your own rather than trusting a number from someone
 else's.  Its overlap with `vault' is excluded through
 ~/.arcignore; see `arc-ignore-patterns-files'.
 
-That same exclusion is why `emacs', `claude' and `agent-shell' are
+That same exclusion is why `emacs', `claude', `agent-shell' and `pi' are
 separate entries: they hold data, they live under dotted roots, and
 `home' cannot see them.  Turning `arc-ignore-invisible-files' off
 globally to reach them is not the alternative -- that would admit
 every byte of cache under every dotted directory along with them.
+
+`pi-lens', `pi-intercom' and `pi-subagents' are three trees INSIDE `pi'
+(`~/.pi/agent/npm/node_modules/*/skills'), so they overlap it by
+construction.  That overlap is excluded rather than reported because
+`~/.pi/agent/.arcignore' names `node_modules/' -- an ignore file at the
+collection root is the only place such an exclusion can live, and this
+is what keeps a dependency tree out of `pi' while three of the files
+inside it are collections in their own right.  Those skill files shape
+how every agent behaves, and a package manager owns their paths, so the
+names are repeated here rather than derived: an `npm update' that moves
+them should fail the census loudly, not silently index nothing.
+
+`~/.pi/agent' is 692 MB, of which 670 MB is session transcripts in
+sessions/ and sessions-archive/.  Those are excluded by the collection's
+own ignore file; see the comment there for why, and for what to do if
+you disagree.
 
 `mail' is configured but deliberately absent from `arc-index-plan'.
 Indexing mail should be something the operator turns on, not something
@@ -449,13 +472,15 @@ that happens because a default changed."
 
 (defcustom arc-index-plan
   '(("vault" . org) ("home" . file) ("emacs" . file)
-    ("claude" . file) ("agent-shell" . file)
+    ("claude" . file) ("agent-shell" . file) ("pi" . file)
+    ("pi-lens" . file) ("pi-intercom" . file) ("pi-subagents" . file)
     ("nix options" . nixopt) ("hm options" . hmopt) ("builtin manuals" . info))
   "Collections to build and the chunker each uses.
 `vault' must stay on the `org' chunker: the `file' chunker would index
 the same text without org ids or titles, and `arc-eval''s `:org-id'
 expectations match on exactly those.  `mail' is absent on purpose; see
-`arc-collection-directory-alist'."
+`arc-collection-directory-alist', which also explains why the three
+`pi-*' skill collections are planned separately from `pi'."
   :type '(alist :key-type string :value-type symbol) :group 'arc)
 
 (defcustom arc-index-nixopt-cap nil
