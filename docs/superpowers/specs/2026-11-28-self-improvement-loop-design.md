@@ -12,6 +12,40 @@ a held-out measurement, and records what happened in arc's own database. It is
 not a general agent. It is a harness around a fitness function that already
 exists.
 
+## Read this first: the gate measured the wrong corpus
+
+Every measurement in this document taken before 2026-11-28 20:40 was taken with
+`arc-enabled-collections` at its **default** -- one collection, `builtin manuals`
+-- because a gate runs in a batch Emacs that loads no operator config, and
+`arc-scope-normalize` reads an unscoped question as exactly that list. The eval
+set's unscoped twins are precisely the questions whose answers live elsewhere, so:
+
+- the `dev` document nDCG@10 baseline was **0.3257** and is **0.5406** on the same
+  corpus and the same questions. A 66% relative error, in the direction of looking
+  far worse than it is.
+- "`recall@5` equals `recall@10`" is a property of a one-collection corpus, not of
+  the retriever.
+- the rank distribution (39% of groups absent) and the arms-absence result are
+  **void**: those sources were outside the scope, not outside the arms.
+- the pool sweep's six rejections are **void**: within one collection, depth is
+  not where the answer could be.
+
+The pool-depth generation did not find this, and neither did the
+offline-reproduces-live check, because both applied the same wrong scope to both
+sides and therefore agreed with each other. What found it was a diagnostic that
+printed the effective scope next to the answer. Three fixes, and the third is the
+one that generalises:
+
+1. the generated driver sets `arc-enabled-collections` from `arc-index-plan`;
+2. the cache key includes the enabled collections, so a cache built under one
+   scope is never scored under another;
+3. `arc-loop--preconditions` **refuses to run** when the two disagree, because a
+   wrong measurement that looks like a number is worse than an error.
+
+The lesson is not "check the scope". It is that **a measurement must not depend on
+ambient configuration**: the gate inherited a default, reported percentages about
+the whole index, and nothing in the output said otherwise.
+
 ## What this reuses, and what it must not reinvent
 
 | Need | Already in arc |

@@ -133,6 +133,7 @@ diff applied with `patch -p1'.  CLASS defaults to \"a\"."
   (arc-loop-settings (list (cons 'arc-rrf-k arc-rrf-k)
                            (cons 'arc-rrf-semantic-weight arc-rrf-semantic-weight))))
 
+;;;###autoload
 (defun arc-loop-null-trial ()
   "Run the null mutation: settings at the values they already hold.
 Every number the gate produces must be identical, so the verdict must be
@@ -178,6 +179,22 @@ Check the eval set against the corpus before anything is scored: an
 expectation naming a source the corpus does not contain is
 indistinguishable from a retrieval failure, and a round of analysis went
 into exactly that once."
+  ;; The scope, before anything is measured.  An unscoped question means
+  ;; `arc-enabled-collections' -- see `arc-scope-normalize' -- so a process
+  ;; whose value differs from the plan measures a different corpus while
+  ;; reporting about this one.  That is not hypothetical: the gates ran in a
+  ;; batch Emacs where the default applied -- one collection, `builtin
+  ;; manuals' -- and the dev baseline read 0.3257 where the honest figure for
+  ;; the same corpus and the same questions is 0.5406.  Refusing to run is
+  ;; the only useful response to a mismatch, because a wrong measurement that
+  ;; looks like a number is worse than an error.
+  (let ((want (sort (copy-sequence (mapcar #'car arc-index-plan)) #'string<))
+        (have (sort (copy-sequence arc-enabled-collections) #'string<)))
+    (unless (equal want have)
+      (error "arc-loop: `arc-enabled-collections' (%S) does not match \
+`arc-index-plan' (%S); set it from the plan before measuring (see emanix-arc.el, \
+which does), or the gate scores a corpus nobody searches"
+             arc-enabled-collections (mapcar #'car arc-index-plan))))
   (unless (file-exists-p arc-eval-set-file)
     (error "arc-loop: no eval set at %s" arc-eval-set-file))
   (let ((bad (length (arc-eval-validate))))
@@ -320,7 +337,10 @@ Interrupting it is C-g; a hung gate is a candidate worth discarding."
   "Return the arm cache file for CLASS and CANDIDATE.
 Keyed by the eval set hash and the corpus generation, which are the same
 two facts the journal records per trial: the cache key and the
-comparability check are one mechanism, not two.
+comparability check are one mechanism, not two.  The enabled collections
+are in the key too: an unscoped question means `arc-enabled-collections'
+(see `arc-scope-normalize'), so a cache built under one list and scored
+under another measures a different corpus without saying so.
 
 A class A candidate shares one cache, because class A is defined as not
 changing the arms.  A class B candidate changes them, so it gets its own --
@@ -332,6 +352,7 @@ against its own arms and call the result a comparison."
   (let ((key (mapconcat #'identity
                         (delq nil (list (arc-loop--eval-set-hash)
                                         (arc-loop--corpus-generation)
+                                        (mapconcat #'identity arc-enabled-collections ",")
                                         class
                                         (unless (equal class "a")
                                           (if baseline-p
@@ -423,6 +444,13 @@ that gets measured."
       arc-loop-eval-split '%S)
 (add-to-list 'load-path %S)
 (require 'arc-loop)
+;; An unscoped question means `arc-enabled-collections'.  A batch Emacs has
+;; the DEFAULT for it -- one collection on this host, `builtin manuals' -- not
+;; the operator's plan, so without this line the gate measures a corpus nobody
+;; searches and reports percentages about the whole index.  That is the worst
+;; bug this loop has had; see the section of the spec on the gate measuring the
+;; wrong corpus.
+(setq arc-enabled-collections (mapcar #'car arc-index-plan))
 (arc-loop--batch-main %S %S '%S)
 "
           package-user-dir arc-sqlite-vec-path arc-db-directory arc-eval-set-file
@@ -498,6 +526,7 @@ retries the same failed mutation forever."
         :dev-before (nth 12 row) :dev-after (nth 13 row)
         :status (nth 14 row) :note (nth 15 row)))
 
+;;;###autoload
 (defun arc-loop-journal (&optional limit)
   "Show the last LIMIT mutations, newest first.
 LIMIT defaults to 30."
@@ -534,6 +563,7 @@ LIMIT defaults to 30."
 
 ;;; The loop ----------------------------------------------------------------
 
+;;;###autoload
 (defun arc-loop-run (candidate)
   "Gate CANDIDATE, record the outcome in the journal, and return the row.
 CANDIDATE is a plist built by `arc-loop-setting', `arc-loop-settings' or
@@ -783,6 +813,7 @@ seconds to reproduce the baseline objective to seventeen decimal places."
 
 ;;; A generation ------------------------------------------------------------
 
+;;;###autoload
 (defun arc-loop-generation (candidates &optional label)
   "Gate CANDIDATES in order and stop at the first acceptance.
 Return the accepting trial's row, or nil when none was accepted.

@@ -377,5 +377,26 @@ would be a verdict about a baseline that no longer exists."
                                  (arc-loop-settings '((b . 2)))))
       (should (equal '("b=2") ran)))))
 
+(ert-deftest alo-the-driver-measures-the-scope-the-plan-implies ()
+  "A batch Emacs does not load the operator's config, so
+`arc-enabled-collections' sits at its default -- one collection on this
+host -- and `arc-scope-normalize' reads an unscoped question as exactly
+that list.  Without the line this asserts, the gate measures a corpus
+nobody searches while reporting percentages about the whole index."
+  (let ((source (arc-loop--driver-source "/tmp/x" "/tmp/c" "/tmp/r" nil)))
+    (should (string-match-p
+             (regexp-quote "(setq arc-enabled-collections (mapcar #'car arc-index-plan))")
+             source))
+    ;; The driver has to stay readable elisp, or `emacsclient' is not the only
+    ;; thing that fails to parse it.
+    (with-temp-buffer
+      (insert source)
+      (goto-char (point-min))
+      (should (condition-case nil
+                  (progn (while (progn (skip-chars-forward " \t\n") (not (eobp)))
+                           (read (current-buffer)))
+                         t)
+                (error nil))))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
