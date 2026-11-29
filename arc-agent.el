@@ -64,6 +64,12 @@ read as a broken model."
   "Corpus sources to put in front of the model."
   :type 'natnum :group 'arc-agent)
 
+(defcustom arc-agent-journal-limit 15
+  "How many past trials to put in front of the model.
+Long enough to cover a mechanical sweep's refusals, short enough not to bury
+the task."
+  :type 'natnum :group 'arc-agent)
+
 (defcustom arc-agent-settings
   '(arc-rrf-k arc-rrf-semantic-weight arc-search-pool arc-knn-candidates)
   "Settings the agent may propose a value for.
@@ -149,6 +155,53 @@ knows them."
     (error (format "\n\n(Retrieval failed: %s. Propose from the task alone.)"
                    (error-message-string err)))))
 
+(defvar arc-agent--last-code nil
+  "The last code proposal whose gates passed, for `arc-agent-apply-last'.")
+
+(defun arc-agent--journal-context ()
+  "What this loop has already measured, as a string.
+This is the proposer's memory, and it exists because of an observed failure:
+asked which setting would help, the model proposed `arc-search-pool=10' and then
+`=15'.  Both were refused, and the second is the interesting one -- it varied
+the number on a knob the mechanical grid already owns, which means the proposer
+needed to know what had been *swept*, not just what had been tried.
+
+Not scoped by corpus generation, which was the first attempt and was wrong: the
+generation moves whenever arc-watch reindexes, so the memory emptied itself
+every few minutes and hid six refusals of the same knob.  A row's generation is
+shown instead, because that is what tells a reader whether its measurement was
+about this corpus."
+  (let* ((rows (condition-case nil
+                   (sqlite-select
+                    (arc-db)
+                    (format "SELECT target, status, dev_before, dev_after, corpus_generation
+                             FROM mutations ORDER BY id DESC LIMIT %d;"
+                            arc-agent-journal-limit))
+                 (error nil)))
+         (current (arc-loop--corpus-generation))
+         (num (lambda (x) (if (numberp x) (format "%.4f" x) "-"))))
+    (concat
+     (if (null rows)
+         "\nThis loop has no trials recorded yet.\n"
+       (concat "\nAlready measured (do not propose these again):\n"
+               (mapconcat
+                (lambda (row)
+                  (format "  %s %s%s (dev %s -> %s)"
+                          (nth 0 row) (nth 1 row)
+                          (if (equal (nth 4 row) current) "" "  [other corpus]")
+                          (funcall num (nth 2 row)) (funcall num (nth 3 row))))
+                rows "\n")
+               "\n"))
+     (format "Accepted baseline: %S\n"
+             (or (arc-loop-baseline) "shipped values, nothing accepted yet"))
+     (format "\nThe mechanical grid already sweeps %s (see \`arc-loop-propose-pool-sweep');\
+ a different number on one of those is a slower grid, not a proposal.  Prefer
+ what a grid cannot express: a change to how the arms are built or ordered, or
+ to the query path.\n"
+             (mapcar (lambda (cell) (car cell))
+                     (append (mapcar (lambda (v) (cons 'arc-search-pool v)) arc-loop-propose-pool-values)
+                             (mapcar (lambda (v) (cons 'arc-knn-candidates v)) arc-loop-propose-knn-values)))))))
+
 (defun arc-agent-parse (text)
   "Return the proposal in TEXT, or nil when TEXT is not one.
 A bare JSON object, or one inside a ```json fence. Anything else is refused
@@ -208,32 +261,81 @@ copy would be a second answer to the same question."
          (arc-loop-code target diff))))
     (_ nil)))
 
-(defun arc-agent-render (task proposal row)
-  "Show TASK, PROPOSAL and ROW in a buffer."
+(defun arc-agent--append (text &optional patch-for-apply)
+  "Append TEXT to the agent buffer, and a button when there is a patch.
+Appends rather than erases: the point of the buffer is to be the session, and
+a session that forgets its last task cannot be read back."
   (with-current-buffer (get-buffer-create "*arc-agent*")
     (let ((inhibit-read-only t))
-      (erase-buffer)
-      (insert (format "task: %s\n\n" task))
-      (insert (format "proposal: %S\n\n" (alist-get 'kind proposal)))
-      (when (alist-get 'why proposal)
-        (insert (format "why: %s\n\n" (alist-get 'why proposal))))
-      (when (alist-get 'diff proposal)
-        (insert "diff:\n")
-        (insert (alist-get 'diff proposal))
-        (insert "\n\n"))
-      (insert (format "static gate: %s\n" (plist-get row :static-gate)))
-      (insert (format "test gate:   %s\n" (plist-get row :test-gate)))
-      (insert (format "class:       %s\n" (plist-get row :class)))
-      (insert (format "verdict:     %s\n" (plist-get row :status)))
-      (insert (format "dev before:  %s\n" (plist-get row :dev-before)))
-      (insert (format "dev after:   %s\n" (plist-get row :dev-after)))
-      (insert (format "note:        %s\n" (plist-get row :note)))
-      (insert "\nA code verdict is a measurement of the patch, nothing more: the loop
-never writes a file. A setting it accepted is in its baseline, not in your
-config. `M-x arc-loop-journal' is the record either way.\n")
+      (when (= (point-min) (point-max))
+        (insert "Tasks, proposals and verdicts, oldest first.
+
+"))
+      (goto-char (point-max))
+      (insert text)
+      (when patch-for-apply
+        (insert-text-button
+         "[apply into the repo]"
+         'follow-link t
+         'help-echo "applies the patch and loads the file; undo is git checkout"
+         'action (lambda (_button) (arc-agent-apply-last patch-for-apply))))
       (goto-char (point-min))
-      (special-mode))
-    (pop-to-buffer (current-buffer))))
+      (special-mode)))
+  (pop-to-buffer (get-buffer-create "*arc-agent*")))
+
+(defun arc-agent-render (task proposal row)
+  "Append TASK, PROPOSAL and ROW to the agent buffer.
+A code proposal whose gates passed carries an apply button, because the gate
+is what makes applying it defensible: the same patch compiled and passed the
+suite in a scratch copy of this same directory."
+  (let* ((diff (alist-get 'diff proposal))
+         (passed (equal (plist-get row :static-gate) "pass")))
+    (arc-agent--append
+     (concat
+      (format "
+--- task: %s
+" task)
+      (format "proposal: %s  %s
+" (alist-get 'kind proposal)
+              (or (alist-get 'why proposal) ""))
+      (when diff (format "%s
+" diff))
+      (format "static %s | test %s | class %s | verdict %s
+"
+              (plist-get row :static-gate) (plist-get row :test-gate)
+              (plist-get row :class) (plist-get row :status))
+      (format "dev %s -> %s
+%s
+"
+              (plist-get row :dev-before) (plist-get row :dev-after)
+              (plist-get row :note)))
+     (when (and diff passed) proposal))))
+
+(defun arc-agent-apply-last (&optional proposal)
+  "Apply a gated patch to the repository, and say how to undo it.
+Offered only for a patch whose static gate passed, and the undo is the reason
+it is installable at all: the file is in git, so `git checkout -- FILE' is a
+complete revert and a mutation with no revert is not a candidate. That is
+jiti's rule rather than an improvisation -- one caller-owned checkpoint per
+attempt, and a mutation surface narrowed to what the rollback can cover."
+  (interactive)
+  (let ((p (or proposal arc-agent--last-code)))
+    (unless p (user-error "arc-agent: no gated patch to apply"))
+    (let* ((target (alist-get 'target p))
+           (diff (alist-get 'diff p))
+           (root (arc-loop--repo-root)))
+      (unless (y-or-n-p (format "Apply %s to %s?  undo: git -C %s checkout -- %s"
+                                target root root target))
+        (user-error "arc-agent: cancelled"))
+      (unless (arc-loop--apply-diff root target diff)
+        (user-error "arc-agent: patch did not apply -- the file moved since it was gated"))
+      (message "arc-agent: applied %s.  Undo: git -C %s checkout -- %s"
+               target root target)
+      ;; Loading it is what sm-harness calls reload_harness. The gates already
+      ;; compiled and tested this code, so this is not a leap of faith.
+      (when (y-or-n-p (format "Load %s into this session now?" target))
+        (load (expand-file-name target root) nil nil t)
+        (message "arc-agent: loaded %s" target)))))
 
 ;;;###autoload
 (defun arc-agent-step (task)
@@ -246,6 +348,7 @@ a verdict, and the patch is shown rather than applied."
   (message "arc-agent: retrieving context...")
   (let* ((prompt (concat "Task: " task
                          (arc-agent--context task)
+                         (arc-agent--journal-context)
                          (format "\n\nAvailable settings: %S\n"
                                  arc-agent-settings)))
          (kind (if (string-match-p "\\<setting\\|knob\\|weight\\|pool\\>" task)
@@ -276,6 +379,9 @@ a verdict, and the patch is shown rather than applied."
                      nil)
             (message "arc-agent: gating %s..." (plist-get candidate :target))
             (let ((row (arc-loop-run candidate)))
+              (when (and (plist-get candidate :diff)
+                         (equal (plist-get row :static-gate) "pass"))
+                (setq arc-agent--last-code proposal))
               (arc-agent-render task proposal row)
               row))))))))
 

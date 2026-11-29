@@ -14,6 +14,7 @@
 (require 'arc-test-vec0)
 (arc-test-ensure-vec0-or-skip!)
 (require 'arc)
+(require 'arc-test-helpers)
 (require 'arc-agent)
 
 (ert-deftest aag-parses-a-bare-setting-proposal ()
@@ -93,6 +94,105 @@ cache build, which looks like a fault in the change."
 (ert-deftest aag-refuses-a-setting-whose-value-is-not-a-number ()
   (should-not (arc-agent--candidate (arc-agent-parse
                                      "{\"kind\":\"setting\",\"target\":\"arc-search-pool\",\"value\":\"ten\"}"))))
+
+;;; The proposer's memory, and the apply guard --------------------------------
+
+(defun aag--journal-insert (target status before after)
+  "A journal row for the current corpus generation."
+  (arc-loop--journal-insert
+   (list :class "b" :kind "setting" :target target :diff ""
+         :eval-set-hash "x" :corpus-generation (arc-loop--corpus-generation)
+         :static-gate "n/a" :test-gate "n/a"
+         :objective-before (format "%S" before) :objective-after (format "%S" after)
+         :dev-before before :dev-after after :status status :note "test")))
+
+(ert-deftest aag-the-journal-context-names-what-was-already-refused ()
+  "The proposer re-proposed a candidate this loop had refused six times, because
+it could not see the record. This is that record."
+  (let ((arc-embedding-size 3)
+        (arc-loop-baseline-file (make-temp-file "aag-baseline" nil ".eld")))
+    (unwind-protect
+        (arc-test-with-temp-db
+         (aag--journal-insert "arc-search-pool=10" "rejected" 0.5406 0.5363)
+         (aag--journal-insert "arc-search-pool=300" "rejected" 0.5406 0.5406)
+         (aag--journal-insert "arc-rrf-k=10" "accepted" 0.5406 0.61)
+         (let ((text (arc-agent--journal-context)))
+           (should (string-match-p "arc-search-pool=10" text))
+           (should (string-match-p "rejected" text))
+           (should (string-match-p "0.5363" text))
+           (should (string-match-p "arc-rrf-k=10" text))
+           (should (string-match-p "do not propose these again" text))))
+      (delete-file arc-loop-baseline-file))))
+
+(ert-deftest aag-the-journal-context-keeps-another-generations-trials-but-marks-them ()
+  "Scoping the memory by corpus generation was the first attempt and it was
+wrong: the generation moves whenever arc-watch reindexes, so the memory emptied
+itself and hid six refusals of the same knob. The row is kept and labelled."
+  (let ((arc-embedding-size 3))
+    (arc-test-with-temp-db
+     (arc-loop--journal-insert
+      (list :class "b" :kind "setting" :target "arc-search-pool=999" :diff ""
+            :eval-set-hash "x" :corpus-generation "some-other-corpus"
+            :static-gate "n/a" :test-gate "n/a"
+            :objective-before nil :objective-after nil
+            :dev-before 0.1 :dev-after 0.2 :status "rejected" :note "old"))
+     (let ((text (arc-agent--journal-context)))
+       (should (string-match-p "999" text))
+       (should (string-match-p "other corpus" text))))))
+
+(ert-deftest aag-the-journal-context-names-the-space-a-grid-already-sweeps ()
+  "The proposer offered pool=10, then pool=15. A different number on a knob the
+mechanical grid owns is a slower grid, so it is told which knobs those are."
+  (let ((arc-embedding-size 3))
+    (arc-test-with-temp-db
+     (let ((text (arc-agent--journal-context)))
+       (should (string-match-p "mechanical grid already sweeps" text))
+       (should (string-match-p "arc-search-pool" text))
+       (should (string-match-p "arc-knn-candidates" text))))))
+
+(ert-deftest aag-applying-without-a-gated-patch-is-refused ()
+  (let ((arc-agent--last-code nil))
+    (should-error (arc-agent-apply-last nil))))
+
+(ert-deftest aag-the-buffer-appends-rather-than-replacing ()
+  "The buffer is the session; a session that forgets the last task cannot be
+read back."
+  (let ((arc-agent--last-code nil))
+    (with-current-buffer (get-buffer-create "*arc-agent*")
+      (let ((inhibit-read-only t)) (erase-buffer)))
+    (arc-agent--append "first task block\n")
+    (arc-agent--append "second task block\n")
+    (with-current-buffer "*arc-agent*"
+      (should (string-match-p "first task block" (buffer-string)))
+      (should (string-match-p "second task block" (buffer-string)))
+      (should (= 2 (how-many "task block" (point-min) (point-max)))))))
+
+(ert-deftest aag-a-passed-code-row-gets-an-apply-button ()
+  (let ((arc-agent--last-code nil))
+    (with-current-buffer (get-buffer-create "*arc-agent*")
+      (let ((inhibit-read-only t)) (erase-buffer)))
+    (arc-agent-render "the task"
+                      '((kind . "code") (target . "arc-eval.el")
+                        (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n")
+                        (why . "test"))
+                      (list :static-gate "pass" :test-gate "pass" :class "a"
+                            :status "rejected" :dev-before 0.5 :dev-after 0.5
+                            :note "no strict gain"))
+    (with-current-buffer "*arc-agent*"
+      (should (string-match-p "apply into the repo" (buffer-string))))))
+
+(ert-deftest aag-a-gate-failed-code-row-gets-no-apply-button ()
+  (let ((arc-agent--last-code nil))
+    (with-current-buffer (get-buffer-create "*arc-agent*")
+      (let ((inhibit-read-only t)) (erase-buffer)))
+    (arc-agent-render "the task"
+                      '((kind . "code") (target . "arc-eval.el")
+                        (diff . "--- a/arc-eval.el\n+++ b/arc-eval.el\n"))
+                      (list :static-gate "fail" :test-gate "n/a" :class "a"
+                            :status "gated-out" :dev-before nil :dev-after nil
+                            :note "byte-compile"))
+    (with-current-buffer "*arc-agent*"
+      (should-not (string-match-p "apply into the repo" (buffer-string))))))
 
 (provide 'test-arc-agent)
 ;;; test-arc-agent.el ends here
