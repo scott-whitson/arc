@@ -240,28 +240,52 @@ Storing 0 there would read as a candidate that scored zero."
          (should (equal (plist-get row :note) "no sandbox: install bubblewrap")))
        (should-error (arc-loop--sandbox "/tmp"))))))
 
-(ert-deftest alo-a-patch-that-writes-outside-scratch-fails-in-the-sandbox ()
-  "The static gate byte-compiles the patch, which runs its
-`eval-when-compile' forms.  Here one writes a file in the repository --
-outside the scratch copy, and outside /tmp, which is private in the sandbox
-and would swallow the write.  Under bwrap the write fails, the compile with
-it, and nothing is created."
+(ert-deftest alo-a-patch-that-writes-outside-scratch-never-reaches-the-host ()
+  "The static gate byte-compiles the patch, which runs its macros and its
+`eval-when-compile' forms -- so a code candidate's own code runs before any
+test or measurement does, and the sandbox is what keeps that off the host.
+This is asserted rather than assumed: a deliberate error signalled from an
+`eval-when-compile' form makes the gate report a failed compile, with the
+error's own text in its output.
+
+Two shapes of escape, because they behave differently in there.  A path
+whose parent no mount point created -- anything under the repository --
+makes the write signal, and the compile with it.  A path under a directory
+bwrap *did* create as a mount point, which includes the home directory (for
+`package-user-dir'), accepts the write into the sandbox's own filesystem and
+reports nothing.  Neither may reach the host, and that is what is asserted:
+testing only the first shape would pass for the wrong reason and would stop
+testing anything the day bwrap's mount set changed."
   (if (not (arc-loop--sandbox-available-p))
       (ert-skip "SKIP: bubblewrap not found; the sandbox is untested here")
     (let* ((arc-loop-scratch-directory (make-temp-file "arc-loop-scratch" t))
-           (victim (expand-file-name (format ".alo-sandbox-victim-%d" (emacs-pid)) alo-root))
-           (diff (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
-                         "@@ -1,1 +1,2 @@\n"
-                         " ;;; arc-eval.el --- measure what retrieval actually returns -*- lexical-binding: t; -*-\n"
-                         (format "+(eval-when-compile (with-temp-file %S (insert \"escaped\")))\n"
-                                 victim))))
+           (pid (emacs-pid))
+           (unparented (expand-file-name (format ".alo-sandbox-repo-%d" pid) alo-root))
+           (in-mount-point (expand-file-name (format ".alo-sandbox-home-%d" pid) "~")))
       (unwind-protect
-          (let ((scratch (arc-loop--scratch-copy)))
-            (should (arc-loop--apply-diff scratch "arc-eval.el" diff))
-            (let ((g (arc-loop--static-gate scratch "arc-eval.el")))
-              (should (equal "fail" (plist-get g :status))))
-            (should-not (file-exists-p victim)))
-        (ignore-errors (delete-file victim))
+          (progn
+            (dolist (victim (list unparented in-mount-point))
+              (let* ((diff (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                                   "@@ -1,1 +1,2 @@\n"
+                                   " ;;; arc-eval.el --- measure what retrieval actually returns -*- lexical-binding: t; -*-\n"
+                                   (format "+(eval-when-compile (with-temp-file %S (insert \"escaped\")))\n"
+                                           victim)))
+                     ;; A fresh copy each time: the patch has already been
+                     ;; applied to the previous one.
+                     (scratch (arc-loop--scratch-copy)))
+                ;; The host itself would allow the write, so an absent file
+                ;; below is the sandbox's doing and not a permission of the
+                ;; host being tested by accident.
+                (should (file-writable-p (file-name-directory victim)))
+                (should (arc-loop--apply-diff scratch "arc-eval.el" diff))
+                (let ((g (arc-loop--static-gate scratch "arc-eval.el")))
+                  ;; Only the unparented shape can fail, and it must: that is
+                  ;; the compile reporting the write's error.
+                  (when (equal victim unparented)
+                    (should (equal "fail" (plist-get g :status)))))
+                (should-not (file-exists-p victim)))))
+        (dolist (victim (list unparented in-mount-point))
+          (ignore-errors (delete-file victim)))
         (delete-directory arc-loop-scratch-directory t)))))
 
 (ert-deftest alo-the-driver-carries-the-operators-embedder ()

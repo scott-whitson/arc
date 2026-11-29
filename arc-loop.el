@@ -322,7 +322,18 @@ setting candidate needs no sandbox: it runs arc's own code with a value."
   "The bwrap command prefix confining a code candidate to SCRATCH.
 Read-only: /nix and the system paths Emacs and test/run.sh need, and
 `package-user-dir' and the vec0 extension wherever they live.  Read-write:
-SCRATCH and a private /tmp.  The home directory is not mounted at all.
+SCRATCH and a private /tmp.  The home directory is not mounted, so none of
+it is readable from in here.
+
+What bwrap does create is the mount-point directories it is handed a
+destination for, `package-user-dir' among them, and those are writable
+directories on the sandbox's own root rather than the operator's.  A
+candidate that writes to a path under one therefore does not fail: the
+write is accepted, lands in there, and goes away with the sandbox.  A path
+whose parent no mount point created -- anything under the repository, for
+instance -- does fail, and the static gate reports that as a failed
+compile.  What the sandbox guarantees either way is the part that matters:
+nothing outside SCRATCH reaches the host.
 
 NEEDS may hold `:index', which mounts the database directory and the eval
 set read-only for the score gate, and `:net'.  The network is the
