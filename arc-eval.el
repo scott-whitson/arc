@@ -996,5 +996,31 @@ Retrieval only -- the chat model is never called."
              (arc-eval-recall results (car arc-eval-k))
              (length results))))
 
+;;; Consistency, and the two diagnostics that found the exception.
+
+(defun arc-eval-scope-consistent-p ()
+  "Non-nil when `arc-enabled-collections' is exactly `arc-index-plan'\'s set.
+An unscoped question means `arc-enabled-collections' (see
+`arc-scope-normalize'), so a process whose value differs from the plan
+retrieves a different corpus.  Sorted, because the order of the list does
+not change which corpus is searched.
+
+This exists because the difference is invisible in every number it
+produces: an `arc-loop' gate once ran with the default -- one collection,
+`builtin manuals' -- and reported a dev baseline of 0.3257 where the same
+corpus and questions give 0.5406."
+  (equal (sort (copy-sequence arc-enabled-collections) #'string<)
+         (sort (copy-sequence (mapcar #'car arc-index-plan)) #'string<)))
+
+(defun arc-eval--diagnose-scope ()
+  "Print the scope these diagnostics are about to measure, and warn if odd."
+  (princ (format "enabled collections: %S\n"
+                 arc-enabled-collections))
+  (unless (arc-eval-scope-consistent-p)
+    (princ (format "WARNING: the plan is %S -- an unscoped question here means the\n\
+list above, not the plan, so read every figure below as being about that list.\n"
+                   (mapcar #'car arc-index-plan))))
+  (princ "\n"))
+
 (provide 'arc-eval)
 ;;; arc-eval.el ends here

@@ -179,22 +179,23 @@ Check the eval set against the corpus before anything is scored: an
 expectation naming a source the corpus does not contain is
 indistinguishable from a retrieval failure, and a round of analysis went
 into exactly that once."
-  ;; The scope, before anything is measured.  An unscoped question means
-  ;; `arc-enabled-collections' -- see `arc-scope-normalize' -- so a process
-  ;; whose value differs from the plan measures a different corpus while
-  ;; reporting about this one.  That is not hypothetical: the gates ran in a
-  ;; batch Emacs where the default applied -- one collection, `builtin
-  ;; manuals' -- and the dev baseline read 0.3257 where the honest figure for
-  ;; the same corpus and the same questions is 0.5406.  Refusing to run is
-  ;; the only useful response to a mismatch, because a wrong measurement that
-  ;; looks like a number is worse than an error.
-  (let ((want (sort (copy-sequence (mapcar #'car arc-index-plan)) #'string<))
-        (have (sort (copy-sequence arc-enabled-collections) #'string<)))
-    (unless (equal want have)
-      (error "arc-loop: `arc-enabled-collections' (%S) does not match \
-`arc-index-plan' (%S); set it from the plan before measuring (see emanix-arc.el, \
-which does), or the gate scores a corpus nobody searches"
-             arc-enabled-collections (mapcar #'car arc-index-plan))))
+  ;; State the scope, before anything is measured.  An unscoped question means
+  ;; `arc-enabled-collections' -- see `arc-scope-normalize' -- and a batch Emacs
+  ;; loads no operator config, so the default (one collection, `builtin manuals')
+  ;; can be in force in a process while the gates themselves use the plan.  That
+  ;; mismatch is how this loop once reported a 0.3257 baseline over a corpus
+  ;; narrower than the one it named.
+  ;;
+  ;; It now REPORTS rather than refuses, which is a reversal worth its reason: the
+  ;; gate is immune by construction -- the driver settles the scope and the cache
+  ;; key is the plan's -- so refusing would block honest batch runs to guard nothing.
+  ;; Saying it out loud is what stops the output being read as a figure about a
+  ;; corpus this process cannot see.
+  (unless (arc-eval-scope-consistent-p)
+    (message "arc-loop: `arc-enabled-collections' here is %S but the plan is %S -- \
+the gate uses the plan, so the measurement is unaffected, but this process's own \
+arc calls are not seeing the plan's corpus"
+             arc-enabled-collections (mapcar #'car arc-index-plan)))
   (unless (file-exists-p arc-eval-set-file)
     (error "arc-loop: no eval set at %s" arc-eval-set-file))
   (let ((bad (length (arc-eval-validate))))
@@ -337,10 +338,12 @@ Interrupting it is C-g; a hung gate is a candidate worth discarding."
   "Return the arm cache file for CLASS and CANDIDATE.
 Keyed by the eval set hash and the corpus generation, which are the same
 two facts the journal records per trial: the cache key and the
-comparability check are one mechanism, not two.  The enabled collections
-are in the key too: an unscoped question means `arc-enabled-collections'
-(see `arc-scope-normalize'), so a cache built under one list and scored
-under another measures a different corpus without saying so.
+comparability check are one mechanism, not two.  The scope is in the key
+too, and it is THE PLAN's list rather than `arc-enabled-collections': an
+unscoped question means the latter (see `arc-scope-normalize'), and the
+gate driver settles the latter from the former, so keying on the plan is
+keying on what the arms were actually built under.  Keying on this
+process's ambient value would make the key depend on who launched it.
 
 A class A candidate shares one cache, because class A is defined as not
 changing the arms.  A class B candidate changes them, so it gets its own --
@@ -352,7 +355,8 @@ against its own arms and call the result a comparison."
   (let ((key (mapconcat #'identity
                         (delq nil (list (arc-loop--eval-set-hash)
                                         (arc-loop--corpus-generation)
-                                        (mapconcat #'identity arc-enabled-collections ",")
+                                        (mapconcat #'identity
+                                                   (mapcar #'car arc-index-plan) ",")
                                         class
                                         (unless (equal class "a")
                                           (if baseline-p
@@ -847,6 +851,86 @@ matters because an accepted code candidate leaves the baseline where it was."
                "nothing accepted")
              (/ (- (float-time) started) 60.0))
     accepted))
+
+;;; Diagnostics ---------------------------------------------------------------
+;;
+;; These live here rather than in arc-eval.el because they read THIS module's
+;; cache: `arc-loop--cache-file` and `arc-loop--arm-cache`.  arc-eval.el cannot
+;; hold them -- arc-loop requires arc-eval, so calling back the other way is a
+;; cycle -- and the cache is the loop's, so this is also the honest home.
+
+(defun arc-loop--rank-buckets (ranks)
+  "RANKS bucketed for printing: (TOTAL 1-5 6-10 11-20 21-50 51-200 absent)."
+  (let (buckets)
+    (dolist (r ranks)
+      (push (cond ((null r) 'absent) ((<= r 5) 'a1) ((<= r 10) 'a2)
+                  ((<= r 20) 'a3) ((<= r 50) 'a4) (t 'a5))
+            buckets))
+    (cons (length ranks)
+          (mapcar (lambda (k) (cl-count k buckets)) '(a1 a2 a3 a4 a5 absent)))))
+
+;;;###autoload
+(defun arc-loop-rank-distribution ()
+  "Show where the expected sources actually land, by rank bucket.
+Chunk level and document level, read out of a cached pair of arms, so it
+costs no embedding.  This is the diagnostic that turned one number into
+the next: recall@10 0.48 became 39% of groups outside the candidate set,
+which became those groups being outside the scope being searched."
+  (interactive)
+  (let* ((cache (arc-loop--arm-cache (arc-loop--cache-file "b" nil :baseline)))
+         (shipped (arc-eval-shipped-config))
+         (dev (cl-remove-if-not
+               (lambda (e) (and (not (plist-get (plist-get e :q) :negative))
+                                (eq 'dev (plist-get e :split))))
+               cache)))
+    (arc-eval--diagnose-scope)
+    (princ (format "%d positive dev questions\n\n" (length dev)))
+    (dolist (level '(chunk document))
+      (let* ((ranks (apply #'append
+                           (mapcar (lambda (e) (arc-eval--entry-ranks e shipped level)) dev)))
+             (h (arc-loop--rank-buckets ranks))
+             (n (float (car h))))
+        (princ (format "%s level, %d expectation groups\n" level (car h)))
+        (cl-loop for label in '("rank 1-5" "rank 6-10" "rank 11-20" "rank 21-50"
+                                "rank 51-200" "absent")
+                 for value in (cdr h)
+                 do (princ (format "  %-12s %4d  %5.1f%%\n" label value
+                                   (if (zerop n) 0.0 (* 100 (/ value n))))))
+        (princ "\n")))))
+
+;;;###autoload
+(defun arc-loop-arm-depth ()
+  "Compare the arms at `arc-knn-candidates' with the arms at the scope's pool.
+`arc-eval-cache-arms' binds `arc-knn-candidates' to the pool, and that
+binding moves the PLAN as well as the LIMIT: `arc-scope-vector-plan'
+computes its vec0 k from the value it sees, as ceil(k * total / n).  So
+the depth the metrics are computed at changes which neighbours vec0 is
+asked for, not merely how many are kept.  Printing the two plans side by
+side is what made that visible rather than assumed."
+  (interactive)
+  (let ((cache (arc-loop--arm-cache (arc-loop--cache-file "b" nil :baseline)))
+        (tested 0))
+    (arc-eval--diagnose-scope)
+    (dolist (e (take 25 cache))
+      (let* ((q (plist-get e :q))
+             (text (plist-get q :question))
+             (scope (arc-scope-normalize (plist-get q :scope))))
+        (when (and text scope)
+          (setq tested (1+ tested))
+          (let* ((pool (arc-search--effective-pool scope))
+                 (vec (arc-vector-to-sqlite (llm-embedding arc-embeddings-provider text)))
+                 (shallow (let ((arc-knn-candidates arc-knn-candidates))
+                            (sqlite-select (arc-db) (arc-eval--arm-sql-semantic scope vec))))
+                 (deep (let ((arc-knn-candidates pool))
+                         (sqlite-select (arc-db) (arc-eval--arm-sql-semantic scope vec)))))
+            (princ (format "%-52s pool %-5d plan@%d %-14S plan@pool %-14S rows %d vs %d\n"
+                           (substring text 0 (min 50 (length text))) pool
+                           arc-knn-candidates
+                           (let ((arc-knn-candidates arc-knn-candidates))
+                             (arc-scope-vector-plan scope))
+                           (let ((arc-knn-candidates pool)) (arc-scope-vector-plan scope))
+                           (length shallow) (length deep)))))))
+    (princ (format "\n%d question(s)\n" tested))))
 
 (provide 'arc-loop)
 ;;; arc-loop.el ends here
