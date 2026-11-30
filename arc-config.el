@@ -90,6 +90,11 @@ instead of surfacing later as a query that matches nothing or a
                         value))))
     (error "arc config: %S has the wrong shape: %S" key value)))
 
+;; Declared rather than required at load time: `llm-openai' prints a licence
+;; warning when it is loaded, and only an `openai-compatible' provider needs
+;; it, so the require stays inside that branch.
+(declare-function make-llm-openai-compatible "llm-openai" (&rest args))
+
 (defconst arc-config--embeddings-keys
   '((ollama :model :host :port :size)
     (openai-compatible :url :model :size))
