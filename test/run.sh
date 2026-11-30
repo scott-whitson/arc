@@ -66,7 +66,7 @@ log="$(mktemp)"
 trap 'rm -f "$log"; rm -rf "$scratch_db"' EXIT
 for f in test/test-*.el; do
   echo "== $f"
-  emacs "${emacs_args[@]}" -l "$f" -f ert-run-tests-batch-and-exit 2>&1 | tee "$log"
+  emacs "${emacs_args[@]}" -l test/stub-embedder.el -l "$f" -f ert-run-tests-batch-and-exit 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   [ "$status" -eq 0 ] || fail=1
   if [ -n "$(ls -A "$scratch_db")" ]; then

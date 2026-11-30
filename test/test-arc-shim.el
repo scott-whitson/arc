@@ -19,11 +19,44 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
+(require 'seq)
 
 (defvar ash-root (expand-file-name ".." (file-name-directory
                                          (or load-file-name buffer-file-name))))
 
 (defvar ash-shim (expand-file-name "bin/arc" ash-root))
+
+;; The shim talks to the socket named by ARC_SOCKET, and to the `arc'
+;; daemon when that is unset.  An empty value means no `-s' at all, so
+;; emacsclient falls back to EMACS_SOCKET_NAME, which is how the tests
+;; below aim at stubs and dead sockets.  Without this, every call here
+;; would reach the operator's real `arc' daemon.  Only
+;; `ash-shim-defaults-to-the-arc-socket' unsets it.
+(setenv "ARC_SOCKET" "")
+
+(ert-deftest ash-shim-defaults-to-the-arc-socket ()
+  "With ARC_SOCKET unset the shim must pass `-s arc' to emacsclient."
+  (let* ((dir (make-temp-file "ash-fake-socket" t))
+         (stub (expand-file-name "emacsclient" dir))
+         (argv (expand-file-name "argv" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file stub
+            (insert (format "#!/usr/bin/env bash\nprintf '%%s\\n' \"$@\" > %s\nprintf '\"\"'\n"
+                            (shell-quote-argument argv))))
+          (set-file-modes stub #o755)
+          (let ((process-environment
+                 (cons (format "PATH=%s:%s" dir (getenv "PATH"))
+                       (cl-remove-if (lambda (e) (string-prefix-p "ARC_SOCKET=" e))
+                                     process-environment))))
+            (with-temp-buffer (call-process ash-shim nil '(t t) nil "stats")))
+          (should (equal (seq-take (with-temp-buffer
+                                     (insert-file-contents argv)
+                                     (split-string (buffer-string) "\n" t))
+                                   2)
+                         '("-s" "arc"))))
+      (delete-directory dir t))))
 
 (ert-deftest ash-shim-exists-and-is-executable ()
   (should (file-exists-p ash-shim))
