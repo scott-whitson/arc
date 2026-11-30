@@ -263,6 +263,20 @@ answered, so the requests are dropped without a reply."
       (setf (arc-session-status session) 'done)
       (arc-acp--kill-buffers session))))
 
+;;;; Emacs exiting
+
+;; An agent is a child process, and a `:noquery' process dies with Emacs
+;; only if the signal reaches it.  A hung or detached agent would outlive
+;; the editor, so every live one is killed on the way out.
+(defun arc-acp--stop-all ()
+  "Kill every live agent process.  Runs from `kill-emacs-hook'."
+  (maphash (lambda (_conn session)
+             (when (arc-acp--live-p session)
+               (arc-acp--kill session)))
+           arc-acp--sessions))
+
+(add-hook 'kill-emacs-hook #'arc-acp--stop-all)
+
 ;;;; Permissions
 
 (cl-defmethod arc-acp-connection-receive :around ((conn arc-acp-connection) message)

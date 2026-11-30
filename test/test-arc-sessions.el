@@ -184,5 +184,117 @@
                                              :type 'user-error))))
       (should-not (arc-session-all)))))
 
+;;; Lifetimes
+
+(defun asp-fake-session (dir)
+  "Start a session on the fake agent in DIR, and wait until it is idle."
+  (let* ((scenario (make-temp-file "asp-scenario"))
+         (backend (make-arc-acp-backend
+                   :name "fake"
+                   :command (arc-test-fake-agent scenario (make-temp-file "asp-log"))))
+         (session (arc-session-create backend dir "fake")))
+    (with-temp-file scenario (prin1 '(:turns nil) (current-buffer)))
+    (arc-backend-start backend session)
+    (arc-test-wait-until (lambda () (eq (arc-session-status session) 'idle)))
+    session))
+
+(defun asp-process (session)
+  (plist-get (arc-session-state session) :process))
+
+(ert-deftest asp-killing-the-buffer-keeps-the-session ()
+  (let ((arc-session--registry (make-hash-table :test #'equal))
+        (arc-session-events-functions nil)
+        (dir (file-name-as-directory (make-temp-file "asp-proj" t)))
+        session chat)
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (setq session (asp-fake-session dir))
+          (arc-session-add-entry session (list :type 'notice :text "hello"))
+          (setq chat (arc-chat-open session))
+          (kill-buffer chat)
+          (should (memq session (arc-session-all)))
+          (should (process-live-p (asp-process session)))
+          (should-not (arc-chat-buffer session))
+          (arc-sessions)
+          (with-current-buffer arc-sessions--buffer-name
+            (goto-char (point-min))
+            (forward-line 1)
+            (should (eq (tabulated-list-get-id) session))
+            (arc-sessions-open))
+          (setq chat (arc-chat-buffer session))
+          (should chat)
+          (with-current-buffer chat
+            (should (string-match-p "hello" (buffer-string)))))
+      (when (get-buffer arc-sessions--buffer-name)
+        (kill-buffer arc-sessions--buffer-name))
+      (when (buffer-live-p chat) (kill-buffer chat))
+      (when session (arc-session-end session))
+      (delete-directory dir t))))
+
+(ert-deftest asp-kill-emacs-leaves-no-agent-process ()
+  (let ((arc-session--registry (make-hash-table :test #'equal))
+        (arc-session-events-functions nil)
+        (dir (file-name-as-directory (make-temp-file "asp-proj" t)))
+        (sessions nil))
+    (unwind-protect
+        (progn
+          (should (memq #'arc-acp--stop-all kill-emacs-hook))
+          (push (asp-fake-session dir) sessions)
+          (push (asp-fake-session dir) sessions)
+          (should (cl-every (lambda (s) (process-live-p (asp-process s))) sessions))
+          (arc-acp--stop-all)
+          (arc-test-wait-until
+           (lambda () (not (cl-some (lambda (s) (process-live-p (asp-process s)))
+                                    sessions)))
+           2))
+      (dolist (s sessions) (arc-session-end s))
+      (delete-directory dir t))))
+
+(ert-deftest asp-ending-a-session-stops-it-and-says-so ()
+  (let ((arc-session--registry (make-hash-table :test #'equal))
+        (arc-session-events-functions nil)
+        (dir (file-name-as-directory (make-temp-file "asp-proj" t)))
+        session events)
+    (unwind-protect
+        (progn
+          (setq session (asp-fake-session dir))
+          (add-hook 'arc-session-events-functions
+                    (lambda (_s event _e) (push event events)))
+          (arc-session-end session)
+          (should (eq (arc-session-status session) 'done))
+          (should (memq 'ended events))
+          (arc-test-wait-until (lambda () (not (process-live-p (asp-process session))))
+                               2))
+      (delete-directory dir t))))
+
+(ert-deftest asp-c-in-the-pane-offers-the-project-at-point ()
+  (asp-with-sessions ((a "/p/" idle 1.0) (b "/q/" idle 2.0))
+    (let (offered)
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (arc-sessions)
+            (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                      ((symbol-function 'read-directory-name)
+                       (lambda (_prompt dir &rest _)
+                         (setq offered dir)
+                         (user-error "stop"))))
+              (with-current-buffer arc-sessions--buffer-name
+                (setq default-directory "/elsewhere/")
+                (goto-char (point-min))
+                (while (not (eq (tabulated-list-get-id) a)) (forward-line 1))
+                (should-error (call-interactively #'arc-session-new)
+                              :type 'user-error)))
+            (should (equal offered "/p/")))
+        (when (get-buffer arc-sessions--buffer-name)
+          (kill-buffer arc-sessions--buffer-name))))))
+
+(ert-deftest asp-the-columns-fit-the-pane ()
+  (should (<= (+ 1 (apply #'+ (mapcar (lambda (c) (1+ (nth 1 c)))
+                                      (with-temp-buffer (arc-sessions-mode)
+                                                        tabulated-list-format))))
+              30)))
+
 (provide 'test-arc-sessions)
 ;;; test-arc-sessions.el ends here

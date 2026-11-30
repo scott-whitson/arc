@@ -28,6 +28,8 @@
 (require 'arc-acp)
 (require 'arc-chat)
 (require 'project)
+(require 'cl-lib)
+(require 'subr-x)
 
 (defun arc-session--root (dir)
   "Return DIR as an absolute directory name with a trailing slash."
@@ -57,6 +59,30 @@ else `arc-session-default-backend'."
       (user-error "No session backend named %s (see `arc-session-backends')" name))
     (make-arc-acp-backend :name name :command (cdr cell))))
 
+;; The pane buffer's `default-directory' is that of whichever buffer first
+;; made the pane, so it says nothing about where the person is working.
+(defun arc-session--project-to-offer ()
+  "Return the project for a new session, or read one from the minibuffer.
+In the sessions pane that is the project of the row at point (a heading's
+directory, or a session's project), else of the buffer in the selected
+non-side window.  Elsewhere it is the current buffer's project."
+  (let* ((in-pane (derived-mode-p 'arc-sessions-mode))
+         (row (and in-pane (tabulated-list-get-id)))
+         (row-project (cond ((arc-session-p row) (arc-session-project row))
+                            ((stringp row) row)))
+         (window (and in-pane
+                      (cl-find-if-not (lambda (w) (window-parameter w 'window-side))
+                                      (window-list nil 'no-minibuffer))))
+         (dir (cond (row-project)
+                    (window (buffer-local-value 'default-directory
+                                                (window-buffer window)))
+                    (t default-directory))))
+    (or (and (not row-project)
+             (let ((default-directory dir))
+               (when-let* ((current (project-current)))
+                 (project-root current))))
+        (read-directory-name "Project: " dir))))
+
 ;;;###autoload
 (defun arc-session-new (&optional ask-backend)
   "Start an agent session in a project and show its chat buffer.
@@ -64,9 +90,7 @@ The project is the current one, or a directory read from the minibuffer.
 With prefix argument ASK-BACKEND, choose the backend instead of using the
 project's.  Return the chat buffer."
   (interactive "P")
-  (let* ((project (if-let* ((current (project-current)))
-                      (project-root current)
-                    (read-directory-name "Project: ")))
+  (let* ((project (arc-session--project-to-offer))
          (_ (unless (file-directory-p project)
               (user-error "No such project directory: %s" project)))
          (backend (arc-session--backend
@@ -103,7 +127,7 @@ project's.  Return the chat buffer."
 
 (define-derived-mode arc-sessions-mode tabulated-list-mode "ARC sessions"
   "Major mode listing every agent session, grouped by project."
-  (setq tabulated-list-format [("" 1 nil) ("Session" 20 nil) ("Backend" 8 nil)]
+  (setq tabulated-list-format [("" 1 nil) ("Session" 16 nil) ("Backend" 8 nil)]
         tabulated-list-padding 1
         tabulated-list-entries #'arc-sessions--rows)
   (tabulated-list-init-header)
