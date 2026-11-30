@@ -49,6 +49,34 @@ This is the only way other code learns of session changes.")
 (defvar arc-session--counter 0
   "Count of sessions made, to keep ids unique within one millisecond.")
 
+;;;; Choosing a backend
+;;
+;; Which agents exist and which one a project uses are settings, not code,
+;; so they are defcustoms the config file can set.  They live here, after
+;; `(require 'arc-config)', because the file only supplies a variable that
+;; is still unbound when its `defcustom' is evaluated.
+
+(defcustom arc-session-backends
+  '(("pi" "pi-bolt" "--acp") ("claude" "claude-agent-acp"))
+  "Agents a session can run, as an alist of NAME to the command that starts it.
+The command is a list: the program, then its arguments.  Each agent must
+speak ACP on its standard input and output."
+  :type '(alist :key-type string :value-type (repeat string))
+  :group 'arc)
+
+(defcustom arc-session-default-backend "pi"
+  "Name, in `arc-session-backends', of the agent a new session uses.
+`arc-session-project-backends' overrides it per project."
+  :type 'string
+  :group 'arc)
+
+(defcustom arc-session-project-backends nil
+  "Alist of project root to the backend name that project's sessions use.
+A root matches however it is written (`~/x', `/home/me/x/'): both sides are
+expanded and given a trailing slash before they are compared."
+  :type '(alist :key-type directory :value-type string)
+  :group 'arc)
+
 ;;;; Backend interface
 
 (cl-defgeneric arc-backend-name (backend)

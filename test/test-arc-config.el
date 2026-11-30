@@ -182,5 +182,25 @@ variable set after arc loads replaces the file's."
                          768
                          "mxbai-embed-large")))))))
 
+(ert-deftest acf-session-keys-set-their-variables ()
+  (acf-with-file "(:session-backends ((\"pi\" \"pi-bolt\" \"--acp\") (\"x\" \"x-agent\"))
+ :session-default-backend \"x\"
+ :session-project-backends ((\"/p/\" . \"x\"))
+ :session-mcp-servers ((:name \"arc\" :command \"arc\" :args (\"mcp\"))))"
+    (let ((settings (arc-config-read file)))
+      (should (equal (alist-get 'arc-session-backends settings)
+                     '(("pi" "pi-bolt" "--acp") ("x" "x-agent"))))
+      (should (equal (alist-get 'arc-session-default-backend settings) "x"))
+      (should (equal (alist-get 'arc-session-project-backends settings)
+                     '(("/p/" . "x"))))
+      (should (equal (plist-get (car (alist-get 'arc-session-mcp-servers settings))
+                                :name)
+                     "arc")))))
+
+(ert-deftest acf-a-bad-backend-command-is-named ()
+  (acf-with-file "(:session-backends ((\"pi\")))"
+    (let ((err (should-error (arc-config-read file))))
+      (should (string-match-p ":session-backends" (error-message-string err))))))
+
 (provide 'test-arc-config)
 ;;; test-arc-config.el ends here
