@@ -73,6 +73,48 @@
                   (:provider ollama :model "x" :dims 768)))
     (should-error (arc-config--provider spec))))
 
+(ert-deftest acf-an-openai-compatible-provider-is-a-llama-server ()
+  "This machine serves its embedder with llama-server and has no Ollama, so
+the config has to be able to say so.  The endpoint is named by `:url', which
+is the shape `llm-openai' speaks."
+  (let ((built (arc-config--provider
+                '(:provider openai-compatible
+                  :url "http://127.0.0.1:8081/v1/"
+                  :model "nomic-embed-text" :size 768))))
+    (should (= 768 (cdr built)))
+    (should (llm-openai-compatible-p (car built)))
+    (should (equal "http://127.0.0.1:8081/v1/"
+                   (llm-openai-compatible-url (car built))))
+    (should (equal "nomic-embed-text"
+                   (llm-openai-compatible-embedding-model (car built))))))
+
+(ert-deftest acf-naming-a-llama-server-in-a-file-reads-back ()
+  (acf-with-file
+   "(:embedding (:provider openai-compatible :url \"http://127.0.0.1:8081/v1/\"
+                :model \"nomic-embed-text\" :size 768))"
+   (let ((settings (arc-config-read file)))
+     (should (= 768 (alist-get 'arc-embedding-size settings)))
+     (should (llm-openai-compatible-p
+              (alist-get 'arc-embeddings-provider settings))))))
+
+(ert-deftest acf-each-provider-refuses-the-others-keys ()
+  "A `:host' handed to an HTTP endpoint names something the endpoint does not
+have; refusing it keeps the file honest about what the process will do."
+  (should-error (arc-config--provider
+                 '(:provider openai-compatible :url "http://x/v1/" :model "m" :host "localhost")))
+  (should-error (arc-config--provider
+                 '(:provider ollama :model "m" :url "http://x/v1/")))
+  ;; the endpoint is required, and named as a URL
+  (should-error (arc-config--provider '(:provider openai-compatible :model "m")))
+  (should-error (arc-config--provider
+                 '(:provider openai-compatible :url "127.0.0.1:8081" :model "m")))
+  ;; an unknown provider names the ones there are
+  (let ((err (should-error (arc-config--provider '(:provider openai :model "m")))))
+    (should (string-match-p "openai-compatible" (error-message-string err))))
+  ;; and a repeated key is still refused
+  (should-error (arc-config--provider
+                 '(:provider ollama :model "m" :host "h" :host "g"))))
+
 (ert-deftest acf-malformed-files-are-errors ()
   (dolist (contents '(""
                       "(:enabled-collections (\"a\")) (:index-plan nil)"

@@ -21,7 +21,16 @@
 ;;    :scopes (("everything" . (:all t))
 ;;             ("vault" . (:collections ("vault"))))
 ;;    :embedding (:provider ollama :model "nomic-embed-text"
-;;                :host "localhost" :port 11434 :size 768))
+;;                :host "localhost" :port 11434 :size 768)
+;;    :embedding (:provider openai-compatible :model "nomic-embed-text"
+;;                :url "http://127.0.0.1:8081/v1/" :size 768))
+;;
+;; The second shape is a `llama-server': `openai-compatible' is what it speaks,
+;; and it is the one to use on a host that serves its embedder with llama.cpp
+;; and has no Ollama to point at.  Both are the same model here on purpose --
+;; the stored vectors decide which model may query them, and
+;; `arc-check-embedder' refuses a mismatch rather than answering with
+;; confident nonsense.
 ;;
 ;; Every key is optional.  An absent file changes nothing.
 
@@ -81,45 +90,76 @@ instead of surfacing later as a query that matches nothing or a
                         value))))
     (error "arc config: %S has the wrong shape: %S" key value)))
 
+(defconst arc-config--embeddings-keys
+  '((ollama :model :host :port :size)
+    (openai-compatible :url :model :size))
+  "Keys each `:embedding' `:provider' accepts, `:provider' itself aside.
+A key belonging to the other provider is refused rather than ignored: a
+`:host' handed to an HTTP endpoint names something the endpoint does not
+have, and dropping it quietly would leave a file that says one thing and a
+process doing another.")
+
 (defun arc-config--provider (spec)
   "Return (PROVIDER . SIZE) for the embedding SPEC plist.
-SPEC is (:provider ollama :model NAME [:host HOST] [:port PORT]
-[:size DIMENSION]).  Ollama is the only provider arc constructs today:
-it is the one `arc-db' requires and defaults to.  Another provider is
-an error rather than a guess, because the wrong embedder is not a
-degraded result -- `arc-check-embedder' refuses every query whose
-model differs from the one the vectors were made with.  SIZE is nil
-when SPEC has no `:size'; an omitted `:host' or `:port' takes
-`make-llm-ollama''s default."
-  (let ((rest spec) seen)
+SPEC is (:provider PROVIDER ...) with the keys `arc-config--embeddings-keys'
+allows for that provider:
+
+  (:provider ollama :model NAME [:host HOST] [:port PORT] [:size DIM])
+  (:provider openai-compatible :url URL :model NAME [:size DIM])
+
+`openai-compatible' is how a llama.cpp server is named -- it is what
+`llm-openai' speaks -- which matters because a machine that serves its
+embedder with `llama-server' has no Ollama to point at.  A provider whose
+model does not match the stored vectors is refused at query time by
+`arc-check-embedder', not here: this file says what to run, and only the
+database knows what the vectors were made with.  SIZE is nil when SPEC has
+no `:size', and the provider's own defaults fill in the rest."
+  (let* ((provider (plist-get spec :provider))
+         (allowed (cdr (assq provider arc-config--embeddings-keys)))
+         (rest spec) seen)
+    (unless allowed
+      (error "arc config: :embedding :provider must be one of %s, got %S"
+             (mapconcat (lambda (cell) (symbol-name (car cell)))
+                        arc-config--embeddings-keys ", ")
+             provider))
     (while rest
       (let ((key (car rest)))
-        (unless (and (memq key '(:provider :model :host :port :size)) (cdr rest))
-          (error "arc config: unknown or valueless :embedding key %S" key))
+        (unless (and (memq key (cons :provider allowed)) (cdr rest))
+          (error "arc config: :embedding for %s takes %s, not %S"
+                 provider (mapconcat #'symbol-name allowed ", ") key))
         (when (memq key seen)
           (error "arc config: duplicate :embedding key %S" key))
         (push key seen)
-        (setq rest (cddr rest)))))
-  (let ((provider (plist-get spec :provider))
-        (model (plist-get spec :model))
-        (host (plist-get spec :host))
-        (port (plist-get spec :port))
-        (size (plist-get spec :size)))
-    (unless (eq provider 'ollama)
-      (error "arc config: :embedding :provider must be ollama, got %S" provider))
-    (unless (and (stringp model) (not (string-empty-p model)))
-      (error "arc config: :embedding :model must be a non-empty string"))
-    (unless (or (null host) (and (stringp host) (not (string-empty-p host))))
-      (error "arc config: :embedding :host must be a non-empty string"))
-    (unless (or (null port) (and (natnump port) (< 0 port 65536)))
-      (error "arc config: :embedding :port must be an integer from 1 to 65535"))
-    (unless (or (null size) (and (natnump size) (> size 0)))
-      (error "arc config: :embedding :size must be a positive integer"))
-    (cons (apply #'make-llm-ollama
-                 :embedding-model model
-                 (append (and host (list :host host))
-                         (and port (list :port port))))
-          size)))
+        (setq rest (cddr rest))))
+    (let ((model (plist-get spec :model))
+          (host (plist-get spec :host))
+          (port (plist-get spec :port))
+          (url (plist-get spec :url))
+          (size (plist-get spec :size)))
+      (unless (and (stringp model) (not (string-empty-p model)))
+        (error "arc config: :embedding :model must be a non-empty string"))
+      (unless (or (null size) (and (natnump size) (> size 0)))
+        (error "arc config: :embedding :size must be a positive integer"))
+      (pcase provider
+        ('ollama
+         (unless (or (null host) (and (stringp host) (not (string-empty-p host))))
+           (error "arc config: :embedding :host must be a non-empty string"))
+         (unless (or (null port) (and (natnump port) (< 0 port 65536)))
+           (error "arc config: :embedding :port must be an integer from 1 to 65535"))
+         (cons (apply #'make-llm-ollama
+                      :embedding-model model
+                      (append (and host (list :host host))
+                              (and port (list :port port))))
+               size))
+        ('openai-compatible
+         (unless (and (stringp url) (string-prefix-p "http" url))
+           (error "arc config: :embedding :url must be an http(s) URL, got %S" url))
+         ;; `llm-openai' is not free software, which is why arc does not
+         ;; require it for the default provider; a llama-server endpoint is the
+         ;; reason to load it at all, and the model is local either way.
+         (require 'llm-openai)
+         (cons (make-llm-openai-compatible :url url :embedding-model model)
+               size))))))
 
 (defun arc-config-read (file)
   "Return the settings in FILE as an alist of (VARIABLE . VALUE).
