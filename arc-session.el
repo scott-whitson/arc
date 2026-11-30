@@ -162,11 +162,18 @@ Without backend support the turn is cancelled and TEXT is queued first."
   "Record that SESSION's turn ended with STOP-REASON, then run the queue.
 Does nothing once the session is `done' or `failed': a backend's late
 callback, such as a prompt reply arriving after `arc-session-end', must
-not bring a finished session back to `idle' or send its queue."
+not bring a finished session back to `idle' or send its queue.
+Permission requests still pending are marked `cancelled' and dropped."
   (unless (memq (arc-session-status session) '(done failed))
     (when (equal stop-reason "refusal")
       (arc-session-add-entry
        session (list :type 'notice :text "The agent refused this request.")))
+    ;; A request still pending when the turn is over cannot be answered
+    ;; any more, so it must not outlive the turn.
+    (dolist (request (arc-session-permissions session))
+      (when-let* ((id (plist-get request :entry-id)))
+        (arc-session-update-entry session id '(:answer cancelled))))
+    (setf (arc-session-permissions session) nil)
     (arc-session-set-status session 'idle)
     (when (arc-session-queue session)
       (arc-session-send session (pop (arc-session-queue session))))))

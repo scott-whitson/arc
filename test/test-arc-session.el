@@ -167,4 +167,14 @@
       (should (equal (arc-session-queue s) '("later")))
       (should-not (arc-test-backend-methods b 'prompt)))))
 
+(ert-deftest ases-turn-ended-drops-a-pending-permission ()
+  (ases--with-session (b s)
+    (arc-session-set-status s 'working)
+    (arc-session-request-permission s '(:request r1 :title "one" :options (a)))
+    (arc-session-turn-ended s "cancelled")
+    (should (eq (arc-session-status s) 'idle))
+    (should-not (arc-session-permissions s))
+    (should (eq (plist-get (arc-session-last-entry s 'permission) :answer) 'cancelled))
+    (should-not (arc-test-backend-methods b 'answer))))
+
 ;;; test-arc-session.el ends here

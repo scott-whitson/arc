@@ -138,19 +138,24 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
          (default-directory (if (file-directory-p project)
                                 (file-name-as-directory project)
                               default-directory))
+         (name (format "arc-acp %s" (arc-session-id session)))
+         ;; `jsonrpc.el' finds the agent's stderr by this exact name, so
+         ;; it owns the buffer and forwards what the agent prints there to
+         ;; its events log.
+         (stderr (get-buffer-create (format "*%s stderr*" name)))
          (proc (condition-case err
                    (make-process
-                    :name (format "arc-acp %s" (arc-session-id session))
+                    :name name
                     :command (arc-acp-backend-command backend)
                     :connection-type 'pipe :noquery t
-                    :stderr (generate-new-buffer
-                             (format "*arc-acp stderr %s*" (arc-session-id session))))
-                 (error (arc-acp--fail session (error-message-string err))
+                    :stderr stderr)
+                 (error (kill-buffer stderr)
+                        (arc-acp--fail session (error-message-string err))
                         nil))))
     (when proc
       (let ((conn (make-instance
                    'arc-acp-connection
-                   :name (format "arc-acp %s" (arc-session-id session))
+                   :name name
                    :process proc
                    :request-dispatcher #'arc-acp--request
                    :notification-dispatcher
@@ -175,6 +180,19 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
            (arc-acp--put session :capabilities (plist-get result :agentCapabilities))
            (arc-acp--open-session session)))))))
 
+(defun arc-acp--kill-buffers (session)
+  "Kill the buffers `jsonrpc.el' made for SESSION's agent.
+The stderr buffer stays when SESSION has `failed', for diagnosis."
+  (when-let* ((conn (arc-acp--get session :conn))
+              (proc (arc-acp--get session :process)))
+    ;; The events buffer goes last: killing the others still logs to it.
+    (dolist (buffer (list (process-buffer proc)
+                          (unless (eq (arc-session-status session) 'failed)
+                            (process-get proc 'jsonrpc-stderr))
+                          (get-buffer (format "*%s events*" (jsonrpc-name conn)))))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
 (defun arc-acp--shutdown (session)
   "Handle SESSION's agent process being gone.
 An exit we did not ask for fails the session; the queue is kept, so the
@@ -186,7 +204,8 @@ answered, so the requests are dropped without a reply."
                                        (process-exit-status proc)))
       (arc-session-set-status session 'failed)))
   (setf (arc-session-permissions session) nil)
-  (arc-acp--put session :held nil))
+  (arc-acp--put session :held nil)
+  (arc-acp--kill-buffers session))
 
 ;;;; Prompts and cancelling
 
@@ -201,6 +220,9 @@ answered, so the requests are dropped without a reply."
      ;; A turn can run for as long as the agent likes.
      :timeout nil
      :success-fn (lambda (result)
+                   ;; The turn is over, so a request still held will never
+                   ;; be answered in time.
+                   (arc-acp--cancel-held session)
                    (arc-session-turn-ended session (plist-get result :stopReason)))
      :error-fn (lambda (err)
                  (unless (eql (plist-get err :code) -1)
@@ -213,18 +235,30 @@ answered, so the requests are dropped without a reply."
   (when (arc-acp--live-p session)
     (jsonrpc-connection-send (arc-acp--get session :conn) :id id :result result)))
 
+(defun arc-acp--cancel-held (session)
+  "Reply `cancelled' to every permission request SESSION's agent still waits on."
+  (dolist (id (arc-acp--get session :held))
+    (arc-acp--reply session id '(:outcome (:outcome "cancelled"))))
+  (arc-acp--put session :held nil))
+
 (cl-defmethod arc-backend-cancel ((_backend arc-acp-backend) session)
   ;; The agent waits on each held request, and will not read the cancel
   ;; until they are answered.
-  (dolist (id (arc-acp--get session :held))
-    (arc-acp--reply session id '(:outcome (:outcome "cancelled"))))
-  (arc-acp--put session :held nil)
+  (arc-acp--cancel-held session)
   (when (and (arc-acp--live-p session) (arc-session-backend-id session))
     (jsonrpc-notify (arc-acp--get session :conn) "session/cancel"
                     (list :sessionId (arc-session-backend-id session)))))
 
 (cl-defmethod arc-backend-stop ((_backend arc-acp-backend) session)
-  (arc-acp--kill session))
+  ;; A live agent's buffers are killed by `arc-acp--shutdown', once the
+  ;; process sentinel has logged its last line.  A dead one has no sentinel
+  ;; left to run, so its buffers, the stderr buffer a failure kept
+  ;; included, go here.
+  (let ((live (arc-acp--live-p session)))
+    (arc-acp--kill session)
+    (unless live
+      (setf (arc-session-status session) 'done)
+      (arc-acp--kill-buffers session))))
 
 ;;;; Permissions
 

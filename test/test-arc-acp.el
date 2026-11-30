@@ -69,7 +69,8 @@ SPEC is (VAR SCENARIO).  The agent is stopped afterwards."
 
 (defun aac--permission-line (id option-id kind &optional second)
   "Return a raw JSON request line asking permission, with request ID.
-The options are OPTION-ID of KIND and, when SECOND, a deny option."
+The options are OPTION-ID of KIND and, when SECOND, a last option \"no\".
+SECOND is that option's kind, or t for `reject_once'."
   (json-serialize
    `(:jsonrpc "2.0" :id ,id :method "session/request_permission"
               :params (:sessionId "fake-1"
@@ -78,7 +79,12 @@ The options are OPTION-ID of KIND and, when SECOND, a deny option."
                                   (list (list :optionId option-id :name "x" :kind kind))
                                   (when second
                                     (list (list :optionId "no" :name "n"
-                                                :kind "reject_once"))))))))
+                                                :kind (if (stringp second) second "reject_once")))))))))
+
+(defun aac--buffers-of (session)
+  "Return the names of live buffers whose name contains SESSION's id."
+  (cl-remove-if-not (lambda (n) (string-search (arc-session-id session) n))
+                    (mapcar #'buffer-name (buffer-list))))
 
 (defun aac--prompt (session &optional text)
   "Send TEXT to SESSION once it is idle."
@@ -188,13 +194,13 @@ The options are OPTION-ID of KIND and, when SECOND, a deny option."
 
 (ert-deftest aac-answer-falls-back-when-no-option-has-the-kind ()
   (aac--with-session (s `(:turns (((:raw ,(aac--permission-line 901 "first" "weird" t))
-                                   (:raw ,(aac--permission-line 902 "first" "weird" t))
+                                   (:raw ,(aac--permission-line 902 "first" "weird" "other"))
                                    (:raw ,(aac--permission-line 903 "only" "weird"))
                                    (:sleep 30)))))
     (aac--prompt s)
     (arc-test-wait-until (lambda () (= 3 (length (arc-session-permissions s)))))
     (arc-session-answer s 'always)      ; no allow_always: the first
-    (arc-session-answer s 'deny)        ; no reject_once: the last
+    (arc-session-answer s 'deny)        ; no reject_once at all: the last
     (arc-session-answer s 'deny)        ; a single option is both
     (arc-test-wait-until (lambda () (= 3 (length (aac--replies)))))
     (should (equal (mapcar (lambda (r) (plist-get (plist-get (plist-get r :result)
@@ -239,6 +245,21 @@ The options are OPTION-ID of KIND and, when SECOND, a deny option."
     (should (member "session/cancel" (aac--methods)))
     (should (equal (plist-get (car (last (arc-test-fake-log aac--log))) :method)
                    "session/cancel"))))
+
+;; The agent ends its turn with a request unanswered.  The request must not
+;; stay pending in an idle session, and the agent gets exactly one reply.
+(ert-deftest aac-a-request-left-over-at-turn-end-is-cancelled ()
+  (aac--with-session (s `(:turns (((:raw ,(aac--permission-line 901 "ok" "allow_once"))
+                                   (:stop "cancelled")))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (aac--replies)))
+    (aac--wait-status s 'idle)
+    (should-not (arc-session-permissions s))
+    (should (eq (plist-get (car (aac--entries s 'permission)) :answer) 'cancelled))
+    (accept-process-output nil 0.3)
+    (should (equal (mapcar (lambda (r) (plist-get r :id)) (aac--replies)) '(901)))
+    (should (equal (plist-get (car (aac--replies)) :result)
+                   '(:outcome (:outcome "cancelled"))))))
 
 (ert-deftest aac-a-prompt-before-the-session-exists-is-queued ()
   (aac--with-session (s '(:turns nil))
@@ -294,6 +315,25 @@ The options are OPTION-ID of KIND and, when SECOND, a deny option."
       (arc-test-wait-until (lambda () (not (process-live-p proc))))
       (accept-process-output nil 0.2)
       (should (eq (arc-session-status s) 'done))
-      (should-not (aac--entries s 'notice)))))
+      (should-not (aac--entries s 'notice))
+      (arc-test-wait-until (lambda () (not (aac--buffers-of s)))))))
+
+(ert-deftest aac-a-dead-agent-keeps-only-its-stderr-buffer ()
+  (aac--with-session (s '(:turns (((:exit 3)))))
+    (aac--prompt s)
+    (aac--wait-status s 'failed)
+    (arc-test-wait-until
+     (lambda () (equal (aac--buffers-of s)
+                       (list (format " *arc-acp %s stderr*" (arc-session-id s))))))
+    (arc-session-end s)
+    (should-not (aac--buffers-of s))))
+
+(ert-deftest aac-a-failed-spawn-leaves-no-buffer ()
+  (let ((s (arc-session-create
+            (make-arc-acp-backend :name "none" :command '("/nonexistent/agent"))
+            "/tmp" "t")))
+    (arc-backend-start (arc-session-backend s) s)
+    (should (eq (arc-session-status s) 'failed))
+    (should-not (aac--buffers-of s))))
 
 ;;; test-arc-acp.el ends here
