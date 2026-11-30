@@ -127,5 +127,47 @@ ON-NOTIFY is called with (METHOD PARAMS) for each notification."
         (should-not (plist-member reply :method))
         (should (eq (plist-get (plist-get reply :result) :ok) t))))))
 
+(defun arf--prompt-conn (steps notify)
+  "Connection to a fake agent whose one turn is STEPS; NOTIFY gets (METHOD PARAMS)."
+  (arf--connection (arc-test-fake-agent
+                    (arf--scenario `(:turns (,steps))) (make-temp-file "arf-log"))
+                   notify))
+
+(ert-deftest arf-a-split-step-through-a-real-process-arrives-once-and-decodes ()
+  (arf--with-conns
+    (let* ((texts nil)
+           (conn (arf--prompt-conn
+                  '((:split (:sessionUpdate "agent_message_chunk"
+                             :content (:type "text" :text "a—b")))
+                    (:stop "end_turn"))
+                  (lambda (_m p)
+                    (push (plist-get (plist-get (plist-get p :update) :content) :text) texts)))))
+      (jsonrpc-request conn "session/prompt" '(:sessionId "fake-1") :timeout 10)
+      (should (equal texts '("a—b"))))))
+
+(ert-deftest arf-a-raw-junk-step-through-a-real-process-is-a-notice ()
+  (arf--with-conns
+    (let* ((junk nil) (seen nil)
+           (arc-acp-connection-junk-function (lambda (_c line) (push line junk)))
+           (conn (arf--prompt-conn
+                  '((:raw "not json")
+                    (:update (:sessionUpdate "agent_message_chunk"))
+                    (:stop "end_turn"))
+                  (lambda (m _p) (push m seen))))
+           (res (jsonrpc-request conn "session/prompt" '(:sessionId "fake-1") :timeout 10)))
+      (should (equal junk '("not json")))
+      (should (equal seen '(session/update)))
+      (should (equal (plist-get res :stopReason) "end_turn")))))
+
+(ert-deftest arf-a-nil-result-reply-goes-out-as-null ()
+  (arf--with-conns
+    (let* ((conn (arf--idle)) (sent nil))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (_p s) (push s sent))))
+        (jsonrpc-connection-send conn :id 7 :result nil)
+        (jsonrpc-connection-send conn :id 8 :method "m" :params nil))
+      (should (string-match-p "\"result\":null" (cadr sent)))
+      (should-not (string-match-p "null" (car sent))))))
+
 (provide 'test-arc-acp-connection)
 ;;; test-arc-acp-connection.el ends here

@@ -12,8 +12,10 @@
 ;; the parent class and replaces only the two framing points: the
 ;; process filter that reads, and `jsonrpc-connection-send' that writes.
 ;;
-;; Reading.  The process is binary, so a chunk can end anywhere,
-;; including inside a multibyte character.  The filter therefore keeps
+;; Reading.  The process must be binary, so a chunk can end anywhere,
+;; including inside a multibyte character.  The parent's initializer
+;; sets binary coding; the :after method here sets it again so this file
+;; does not depend on that detail of the jsonrpc.el version in use.  The filter therefore keeps
 ;; unconsumed BYTES in a unibyte slot, cuts complete lines on 0x0A, and
 ;; decodes each whole line as UTF-8 only then.  A line that is not JSON
 ;; is not an error: agents print banners and log lines on stdout, and
@@ -51,7 +53,8 @@ Created like `jsonrpc-process-connection': :name, :process,
 
 (cl-defmethod initialize-instance :after ((conn arc-acp-connection) _slots)
   ;; The parent installs `jsonrpc--process-filter' (Content-Length framing).
-  (set-process-filter (jsonrpc--process conn) #'arc-acp-connection--filter))
+  (set-process-filter (jsonrpc--process conn) #'arc-acp-connection--filter)
+  (set-process-coding-system (jsonrpc--process conn) 'binary 'binary))
 
 (defun arc-acp-connection--dispatch-line (conn line)
   "Parse the UTF-8 byte string LINE and hand it to CONN, or report it as junk."
@@ -101,9 +104,12 @@ Created like `jsonrpc-process-connection': :name, :process,
                                         (t (error "[arc-acp] invalid method %s" method)))))))
     (when (plist-member args :params) (setq msg (append msg (list :params params))))
     (when error (setq msg (append msg (list :error error))))
-    (when result-supplied-p (setq msg (append msg (list :result result))))
+    ;; `json-serialize' writes nil as {}; a null result (fs/write_text_file
+    ;; for one) must go out as null.
+    (when result-supplied-p
+      (setq msg (append msg (list :result (or result :null)))))
     (process-send-string (jsonrpc--process conn)
-                         (concat (json-serialize msg :false-object :json-false)
+                         (concat (json-serialize msg :false-object :json-false :null-object :null)
                                  "\n"))))
 
 (provide 'arc-acp-connection)
