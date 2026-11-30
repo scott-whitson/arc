@@ -72,8 +72,10 @@
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
-EVENT is `created', `entry-added', `entry-updated', `status-changed' or
-`ended'.  ENTRY is the entry for the two entry events and nil otherwise.
+EVENT is `created', `entry-added', `entry-updated', `status-changed',
+`info-changed' or `ended'.  `info-changed' means a session's mode, commands
+or other display information changed and its status did not.  ENTRY is the
+entry for the two entry events and nil otherwise.
 This is the only way other code learns of session changes.")
 
 (defvar arc-session--registry (make-hash-table :test #'equal)
@@ -200,6 +202,11 @@ The entry is changed in place, so a reader holding it sees the update."
   "Return the newest entry of TYPE in SESSION, or nil."
   (cl-find type (reverse (arc-session-entries session))
            :key (lambda (e) (plist-get e :type))))
+
+(defun arc-session-info-changed (session)
+  "Run `info-changed' for SESSION: its display information changed.
+The status did not, so nothing is saved."
+  (arc-session--run session 'info-changed))
 
 (defun arc-session-set-status (session status)
   "Set SESSION's STATUS, and run `status-changed' only if it differs."

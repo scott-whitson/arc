@@ -290,7 +290,7 @@ send the reader's point to the node start on every streamed chunk."
   (pcase event
     ('entry-added (arc-chat--add entry))
     ('entry-updated (arc-chat--redraw entry))
-    ((or 'status-changed 'ended) (force-mode-line-update))))
+    ((or 'status-changed 'info-changed 'ended) (force-mode-line-update))))
 
 (defun arc-chat--make-subscriber (buffer session)
   "Return the hook function that feeds BUFFER with events of SESSION."

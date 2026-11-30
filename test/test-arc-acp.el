@@ -231,6 +231,19 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (plist-get (arc-session-state s) :mode))
     (should (equal (arc-backend-mode (arc-session-backend s) s) "plan"))))
 
+(ert-deftest aac-a-mode-update-runs-info-changed-and-does-not-save ()
+  (let* ((seen nil) (saves 0)
+         (arc-session-events-functions
+          (list (lambda (_s event _entry) (push event seen))
+                #'arc-session--persist))
+         (s (arc-session-create (make-arc-test-backend) "/tmp" "t")))
+    (setf (arc-session-status s) 'idle)
+    (setq seen nil)
+    (cl-letf (((symbol-function 'arc-session-save) (lambda (_s) (cl-incf saves))))
+      (arc-acp--update s '(:sessionUpdate "current_mode_update" :currentModeId "plan")))
+    (should (equal seen '(info-changed)))
+    (should (= saves 0))))
+
 (ert-deftest aac-permission-allow-replies-with-the-allow-option ()
   (aac--with-session (s `(:turns (((:request "session/request_permission"
                                              (:sessionId "fake-1"

@@ -526,9 +526,7 @@ which is where a reader expects it."
     ("available_commands_update" (arc-acp--put session :commands update))
     ("current_mode_update"
      (arc-acp--put session :mode update)
-     ;; The model has no mode event.  `status-changed' with the status
-     ;; unchanged makes the chat buffer redraw its header.
-     (arc-session--run session 'status-changed))))
+     (arc-session-info-changed session))))
 
 (defun arc-acp--notification (session method params)
   "Handle the agent's notification METHOD with PARAMS for SESSION."
