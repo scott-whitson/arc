@@ -47,9 +47,14 @@
 ;; session registered from the store has none, and one being replayed has
 ;; had them cleared.  Saving then would overwrite the transcript with less
 ;; than it holds, so `arc-session-save' leaves the file alone.
+;;
+;; While STALE, `arc-session-save' appends instead: APPENDED is how many
+;; of ENTRIES are already in the file, so each is written once.  It is nil
+;; while ENTRIES are a replay in progress, which are not the session's own
+;; and must not be appended.
 (cl-defstruct (arc-session (:constructor arc-session--make))
   id backend backend-id project title status entries queue permissions state created
-  stale)
+  stale appended)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -320,6 +325,14 @@ first.  `diff' leaves the conflict pending."
   "Return the path of SESSION's transcript."
   (expand-file-name (concat (arc-session-id session) ".md") arc-session-directory))
 
+(defun arc-session--entry-text (entry)
+  "Return ENTRY as transcript markdown, or the empty string if it has none."
+  (or (pcase (plist-get entry :type)
+        ('user (format "## You\n\n%s\n\n" (plist-get entry :text)))
+        ('agent (format "## Agent\n\n%s\n\n" (plist-get entry :text)))
+        ('tool (format "- Tool: %s\n\n" (or (plist-get entry :title) "untitled"))))
+      ""))
+
 (defun arc-session--transcript (session)
   "Return SESSION's transcript as markdown.
 Thoughts are left out: they are the agent's scratch work, and would
@@ -329,13 +342,19 @@ drown the answers in search results.  A tool call is listed by title."
            (arc-session-title session) (arc-session-project session)
            (arc-backend-name (arc-session-backend session))
            (format-time-string "%F %R" (arc-session-created session)))
-   (mapconcat
-    (lambda (entry)
-      (pcase (plist-get entry :type)
-        ('user (format "## You\n\n%s\n\n" (plist-get entry :text)))
-        ('agent (format "## Agent\n\n%s\n\n" (plist-get entry :text)))
-        ('tool (format "- Tool: %s\n\n" (or (plist-get entry :title) "untitled")))))
-    (arc-session-entries session) "")))
+   (mapconcat #'arc-session--entry-text (arc-session-entries session) "")))
+
+(defun arc-session--append-transcript (session)
+  "Append SESSION's entries not yet in its transcript file to it.
+Used while the session is stale: the file holds the earlier conversation,
+which memory does not, so it is added to and never rewritten."
+  (let* ((entries (arc-session-entries session))
+         (new (nthcdr (arc-session-appended session) entries))
+         (coding-system-for-write 'utf-8-unix))
+    (when new
+      (write-region (mapconcat #'arc-session--entry-text new "") nil
+                    (arc-session-file session) t 'silent)
+      (setf (arc-session-appended session) (length entries)))))
 
 (defun arc-session--write-transcript (session)
   "Write SESSION's transcript whole, so a crash never leaves half of one.
@@ -356,7 +375,7 @@ directory is atomic."
   "Upsert SESSION's row and rewrite its transcript.
 `created' is kept on an update; everything else is current.  The
 transcript is not rewritten while the session is `stale': the file then
-holds more than memory does."
+holds more than memory does, so only the session's new entries are added."
   (sqlite-execute
    (arc-db)
    (format "INSERT INTO sessions (id, backend, backend_id, project, title, status, created, updated)
@@ -374,8 +393,11 @@ ON CONFLICT (id) DO UPDATE SET backend = excluded.backend,
            (arc--sql-quote (arc-session-title session))
            (arc--sql-quote (arc-session-status session))
            (arc-session-created session) (float-time)))
-  (unless (arc-session-stale session)
-    (arc-session--write-transcript session)))
+  (cond ((not (arc-session-stale session))
+         (arc-session--write-transcript session))
+        ((and (arc-session-appended session)
+              (file-exists-p (arc-session-file session)))
+         (arc-session--append-transcript session))))
 
 (defun arc-session--persist (session event _entry)
   "Hook function: save SESSION when EVENT leaves it at rest.
@@ -403,7 +425,7 @@ FROM sessions;"))
           (let ((session (arc-session--make
                           :id id :backend (funcall arc-session-backend-resolver backend)
                           :backend-id backend-id :project project :title title
-                          :status 'done :created created :stale t)))
+                          :status 'done :created created :stale t :appended 0)))
             (puthash id session arc-session--registry)
             (arc-session--run session 'created))
         (error (message "arc-session: skipping stored session %s: %s"

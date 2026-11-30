@@ -229,6 +229,46 @@ Return (SESSION . LOG-FILE); the session came from `arc-session-load-stored'."
             (should (string-match-p "hello agent" (ass--file-text s))))
         (ass--cleanup s)))))
 
+(ert-deftest ass-a-junk-line-during-an-empty-replay-keeps-the-session-stale ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession t)))))
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (arc-session-add-entry s '(:type notice :text "junk"))
+            (should (arc-session-stale s))
+            (arc-session-save s)
+            (should (string-match-p "hello agent" (ass--file-text s))))
+        (ass--cleanup s)))))
+
+(ert-deftest ass-a-stale-session-appends-its-new-turns-once ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession t)
+                               :turns (((:update (:sessionUpdate "agent_message_chunk"
+                                                  :content (:type "text" :text "fresh answer"))))))))) 
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (arc-session-send s "fresh question")
+            (arc-test-wait-until (lambda () (and (eq 'idle (arc-session-status s))
+                                                 (arc-session-last-entry s 'agent))))
+            (arc-session-save s)        ; a second save must not repeat it
+            (let ((text (ass--file-text s)))
+              (should (string-match-p "hello agent" text))
+              (should (= 1 (with-temp-buffer
+                             (insert text) (goto-char (point-min))
+                             (how-many "fresh question"))))
+              (should (= 1 (with-temp-buffer
+                             (insert text) (goto-char (point-min))
+                             (how-many "fresh answer"))))))
+        (ass--cleanup s)))))
+
 (ert-deftest ass-the-pane-survives-a-failed-load-and-retries ()
   (ass--with-store
     (save-window-excursion

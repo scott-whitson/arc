@@ -228,7 +228,8 @@ live."
     ;; Stale until the replay is whole: a save before then would replace
     ;; the stored transcript with the part replayed so far.
     (setf (arc-session-entries session) nil
-          (arc-session-stale session) t)
+          (arc-session-stale session) t
+          (arc-session-appended session) nil)
     (jsonrpc-async-request
      (arc-acp--get session :conn) "session/load"
      (list :sessionId (arc-session-backend-id session)
@@ -238,11 +239,16 @@ live."
      :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
      :error-fn (arc-acp--startup-error session "session/load")
      :success-fn (lambda (_result)
-                   ;; A replay that produced nothing is no proof the
-                   ;; stored transcript is empty: a save now would empty
-                   ;; it, so the session stays stale.
-                   (when (arc-session-entries session)
-                     (setf (arc-session-stale session) nil))
+                   ;; A replay that produced no conversation, notices
+                   ;; aside, is no proof the stored transcript is empty:
+                   ;; a rewrite would empty it.  The session stays stale,
+                   ;; and what it adds from now on is appended.
+                   (if (cl-some (lambda (e) (memq (plist-get e :type)
+                                                  '(user agent thought tool plan)))
+                                (arc-session-entries session))
+                       (setf (arc-session-stale session) nil)
+                     (setf (arc-session-appended session)
+                           (length (arc-session-entries session))))
                    (arc-session-turn-ended session nil)))))
 
 (cl-defmethod arc-backend-resume ((backend arc-acp-backend) session)
@@ -410,28 +416,39 @@ dispatcher cannot put a reply off."
 The reply is sent when `arc-acp-fs-write' calls back, which may be after
 the person answers.  A refused path is an error reply, like any other."
   (condition-case err
-      (arc-acp-fs-write
-       session (plist-put (copy-sequence params) :path
-                          (arc-acp-fs-resolve session (plist-get params :path)))
-       (lambda (error)
-         (if error
-             (arc-acp--reply-error session id error)
-           (arc-acp--reply session id nil))))
+      (progn
+        (arc-acp-fs-check params t)
+        (arc-acp-fs-write
+         session (plist-put (copy-sequence params) :path
+                            (arc-acp-fs-resolve session (plist-get params :path)))
+         (lambda (error)
+           (if error
+               (arc-acp--reply-error session id error)
+             ;; The schema's WriteTextFileResponse is an object, and an
+             ;; empty hash table is how `json-serialize' writes {}.
+             (arc-acp--reply session id (make-hash-table))))))
     (jsonrpc-error
      (arc-acp--reply-error session id
                            (list :code (alist-get 'jsonrpc-error-code (cdr err))
-                                 :message (alist-get 'jsonrpc-error-message (cdr err)))))))
+                                 :message (alist-get 'jsonrpc-error-message (cdr err)))))
+    ;; An error escaping would leave the agent waiting for ever.
+    (error (arc-acp--reply-error session id (list :code -32603
+                                                  :message (error-message-string err))))))
 
 (defun arc-acp--request (conn method params)
   "Serve the agent's request METHOD with PARAMS on CONN, or refuse it.
 `fs/read_text_file' is answered at once; a `jsonrpc-error' signalled here
 is sent back as the error reply.  `fs/write_text_file' never gets here: see
 `arc-acp-connection-receive'.  Nothing else is a client method."
+  ;; Emacs 30 passes METHOD as a keyword and Emacs 31 as a plain symbol.
   (let ((session (gethash conn arc-acp--sessions)))
-    (if (and session (equal method "fs/read_text_file"))
-        (arc-acp-fs-read
-         (plist-put (copy-sequence params) :path
-                    (arc-acp-fs-resolve session (plist-get params :path))))
+    (if (and session (equal (string-remove-prefix ":" (if (symbolp method) (symbol-name method) method))
+                            "fs/read_text_file"))
+        (progn
+          (arc-acp-fs-check params)
+          (arc-acp-fs-read
+           (plist-put (copy-sequence params) :path
+                      (arc-acp-fs-resolve session (plist-get params :path)))))
       (jsonrpc-error :code -32601 :message (format "Method not supported: %s" method)))))
 
 ;;;; Updates
