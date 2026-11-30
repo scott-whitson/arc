@@ -68,9 +68,9 @@ loaded yet.  A mode that is not installed is skipped, as `fboundp' finds.")
   "Return the major mode to fontify a fence tagged LANG, or nil.
 LANG comes from agent text, so it is not trusted to name any function.
 A mode named in `arc-chat--lang-modes' is allowed.  Any other must be
-derived from `prog-mode', `conf-mode' or `text-mode'.  A bound symbol is a minor mode (`server-mode' and
-`display-time-mode' would act on the whole session), and modes such as
-`dired-mode' need a real buffer."
+derived from `prog-mode', `conf-mode' or `text-mode'.  A bound symbol is
+a minor mode (`server-mode' and `display-time-mode' would act on the whole
+session), and modes such as `dired-mode' need a real buffer."
   (when (string-match-p "\\`[[:alnum:]_+-]+\\'" lang)
     (let* ((listed (cdr (assoc lang arc-chat--lang-modes)))
            (mode (or listed (intern-soft (concat lang "-mode")))))
