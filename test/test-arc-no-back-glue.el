@@ -126,6 +126,11 @@ the old answer buffer or its status header."
           (when (equal (file-name-nondirectory file) "arc-scope.el")
             (setq text (replace-regexp-in-string
                         "arc-ask-normalize-scope" "" text t t)))
+          ;; The session buffer's own header line has nothing to do with the
+          ;; deleted answer buffer's status header.
+          (when (equal (file-name-nondirectory file) "arc-chat.el")
+            (setq text (replace-regexp-in-string
+                        "header[- ]line" "" text t t)))
           (dolist (name stale)
             (when (string-match-p (regexp-quote name) text)
               (push (format "%s: %s" (file-relative-name file anb-root) name)
