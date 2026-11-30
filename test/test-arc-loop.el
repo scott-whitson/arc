@@ -809,5 +809,30 @@ whole output."
                base '(:objective (0.5) :folds (0 0 0 2 2))))
       (should (arc-loop-no-regression-p base base)))))
 
+(ert-deftest alo-an-unreadable-header-fails-closed ()
+  (should (string-prefix-p
+           "unparsed header:"
+           (arc-loop-proposal-refusal
+            (concat "diff --git \"a/arc-source-\\303\\251.el\" \"b/arc-source-\\303\\251.el\"\n"
+                    "--- \"a/arc-source-\\303\\251.el\"\n+++ \"b/arc-source-\\303\\251.el\"\n"
+                    "@@ -1 +1 @@\n-a\n+b\n")))))
+
+(ert-deftest alo-a-redefined-test-needs-you ()
+  (should (equal "test/test-x.el"
+                 (alo-snapshot-case "(ert-deftest ademo-one () (should t))\n"
+                                    (concat "(ert-deftest ademo-one () (should t))\n"
+                                            "(ert-deftest ademo-one () (should nil))\n"))))
+  (should-not (alo-snapshot-case "(ert-deftest ademo-one () (should t))\n"
+                                 (concat "(ert-deftest ademo-one () (should t))\n"
+                                         "(ert-deftest ademo-two () (should nil))\n"))))
+
+(ert-deftest alo-a-plus-plus-plus-line-in-a-hunk-is-a-change ()
+  (should (equal "symbol arc-eval--objective"
+                 (arc-loop-proposal-refusal
+                  (alo-hdr "arc-search.el" "-a\n+++ (arc-eval--objective)\n"))))
+  (should (equal "symbol arc-eval--objective"
+                 (arc-loop-proposal-refusal
+                  (alo-hdr "arc-search.el" "--- (arc-eval--objective)\n+b\n")))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here

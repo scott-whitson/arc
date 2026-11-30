@@ -229,14 +229,19 @@ a patch to the first was refused as though it touched the second.  What the
 guardrail is for is a candidate that ALTERS the grader, and an alteration is
 on one of these lines -- as is a call added to one, which is the case the
 cheap first refusal is really for."
-  (mapconcat #'identity
-             (seq-filter (lambda (line)
-                           (or (and (string-prefix-p "+" line)
-                                    (not (string-prefix-p "+++ " line)))
-                               (and (string-prefix-p "-" line)
-                                    (not (string-prefix-p "--- " line)))))
-                         (split-string diff "\n"))
-             "\n"))
+  (let ((in-header t) changes)
+    ;; `---' and `+++' are headers only between a `diff --git' line (or the
+    ;; start) and that file's first `@@'.  In a hunk they are content, so an
+    ;; added line "+++ (arc-eval--objective)" is a change like any other.
+    (dolist (line (split-string diff "\n"))
+      (cond
+       ((string-prefix-p "diff --git " line) (setq in-header t))
+       ((string-prefix-p "@@" line) (setq in-header nil))
+       ((and in-header (or (string-prefix-p "+++ " line)
+                           (string-prefix-p "--- " line))))
+       ((or (string-prefix-p "+" line) (string-prefix-p "-" line))
+        (push line changes))))
+    (mapconcat #'identity (nreverse changes) "\n")))
 
 (defun arc-loop--forbidden-hit (candidate)
   "Return a description of the first guardrail CANDIDATE violates, or nil.
@@ -283,11 +288,14 @@ this is enforced rather than trusted."
   "Glob patterns for the files that decide what retrieval returns.
 A proposal that changes one of these is scored against the baseline.")
 
+(defconst arc-loop--header-regexp "\\`diff --git a/\\(.+?\\) b/\\(.+\\)\\'"
+  "Matches a plain `diff --git' preamble.")
+
 (defun arc-loop-proposal-files (diff)
   "Return the distinct files DIFF names, in order, from its `diff --git' lines."
   (let (files)
     (dolist (line (split-string diff "\n"))
-      (when (string-match "\\`diff --git a/\\(.+?\\) b/\\(.+\\)\\'" line)
+      (when (string-match arc-loop--header-regexp line)
         (dolist (f (list (match-string 1 line) (match-string 2 line)))
           (cl-pushnew f files :test #'equal))))
     (nreverse files)))
@@ -305,6 +313,13 @@ Checks, in order: an empty diff, a forbidden file (added, changed or
 deleted), and a grader symbol on a changed line."
   (let ((files (arc-loop-proposal-files diff)))
     (cond
+     ;; Fail closed: a header this file cannot parse could name a forbidden
+     ;; file, and git quotes paths holding unusual bytes.
+     ((cl-loop for line in (split-string diff "\n")
+               when (and (string-prefix-p "diff --git " line)
+                         (or (string-search "\"" line)
+                             (not (string-match arc-loop--header-regexp line))))
+               return (format "unparsed header: %s" line)))
      ((or (null files) (string-blank-p diff)) "empty diff")
      ((cl-loop for f in files
                when (member f arc-loop-forbidden-targets) return (format "file %s" f)))
@@ -339,6 +354,18 @@ Return an alist of (FILE . SNAPSHOT)."
                                (insert-file-contents-literally path)
                                (buffer-string))))))
 
+(defun arc-loop--redefines-p (old new)
+  "Non-nil when a form in NEW, absent from OLD, defines a name OLD defines.
+A second `ert-deftest' of the same name replaces the first when loaded."
+  (let* ((kinds '(ert-deftest defun defmacro defvar defconst defcustom cl-defun))
+        (key (lambda (f) (and (consp f) (memq (car f) kinds) (consp (cdr f))
+                              (cons (car f) (cadr f))))))
+    (cl-some (lambda (f)
+               (and (not (member f old))
+                    (funcall key f)
+                    (cl-some (lambda (o) (equal (funcall key o) (funcall key f))) old)))
+             new)))
+
 (defun arc-loop-changes-existing-tests-p (before dir)
   "Return the first file in BEFORE whose old content DIR does not preserve.
 BEFORE comes from `arc-loop-test-snapshot'.  An `.el' file keeps its old
@@ -351,7 +378,8 @@ byte-identical.  A file that is gone or does not read counts as changed."
                        (if (string-suffix-p ".el" f)
                            (let ((new (arc-loop--test-forms path)))
                              (and (listp old) (listp new)
-                                  (cl-every (lambda (form) (member form new)) old)))
+                                  (cl-every (lambda (form) (member form new)) old)
+                                  (not (arc-loop--redefines-p old new))))
                          (equal old (with-temp-buffer
                                       (insert-file-contents-literally path)
                                       (buffer-string)))))
