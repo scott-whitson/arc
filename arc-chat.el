@@ -24,7 +24,8 @@
 ;;
 ;; Permission keys (`y', `a', `n') sit in a `keymap' text property on the
 ;; permission entry, so they are active only there and typing the same
-;; letters in the prompt inserts them.
+;; letters in the prompt inserts them.  A conflict entry (an agent's write
+;; over unsaved edits) has `k', `t' and `d' the same way.
 ;;
 ;; The subscriber runs unprotected inside the session's own transitions, so
 ;; a drawing error here must not escape: it is reported with `message' and
@@ -178,6 +179,24 @@ starts at the first hunk and the entry's path is put in its place."
                           'face 'warning
                           'keymap arc-chat--permission-map)))))
 
+(defvar arc-chat--conflict-map
+  (define-keymap
+    "k" #'arc-chat-conflict-keep
+    "t" #'arc-chat-conflict-take
+    "d" #'arc-chat-conflict-diff)
+  "Keys of a pending conflict entry, attached to its text.")
+
+(defun arc-chat--insert-conflict (entry)
+  "Insert conflict ENTRY, with key hints only while it is unanswered."
+  (let ((answer (plist-get entry :answer))
+        (path (or (plist-get entry :path) "")))
+    (if answer
+        (insert (propertize (format "✓ %s  (%s)" path answer) 'face 'shadow))
+      (insert (propertize (format "? the agent wants to write %s, which has unsaved edits  [k]eep mine [t]ake theirs [d]iff"
+                                  path)
+                          'face 'warning
+                          'keymap arc-chat--conflict-map)))))
+
 (defun arc-chat--insert-plan (entry)
   "Insert plan ENTRY as a list of its items."
   (insert "Plan")
@@ -211,7 +230,7 @@ whole and later updates of the entry can draw it properly."
       ('tool (arc-chat--insert-tool entry))
       ('plan (arc-chat--insert-plan entry))
       ('permission (arc-chat--insert-permission entry))
-      ('conflict (insert (format "%s conflict" (or (plist-get entry :path) ""))))
+      ('conflict (arc-chat--insert-conflict entry))
       (_ (insert (format "%S" entry))))))
 
 (defun arc-chat--seal (from)
@@ -337,6 +356,16 @@ send the reader's point to the node start on every streamed chunk."
 (defun arc-chat-allow () "Allow the requested action once." (interactive) (arc-chat--answer 'allow))
 (defun arc-chat-always () "Allow the requested action from now on." (interactive) (arc-chat--answer 'always))
 (defun arc-chat-deny () "Deny the requested action." (interactive) (arc-chat--answer 'deny))
+
+(defun arc-chat--resolve (choice)
+  "Resolve the conflict at point with CHOICE."
+  (if-let* ((id (get-text-property (point) 'arc-entry-id)))
+      (arc-session-resolve-conflict arc-chat--session id choice)
+    (user-error "Not on a conflict")))
+
+(defun arc-chat-conflict-keep () "Keep the unsaved edits; the agent's write is refused." (interactive) (arc-chat--resolve 'keep))
+(defun arc-chat-conflict-take () "Replace the buffer with the agent's text, and save it." (interactive) (arc-chat--resolve 'take))
+(defun arc-chat-conflict-diff () "Show the buffer against the agent's text; the conflict stays open." (interactive) (arc-chat--resolve 'diff))
 
 (defvar-keymap arc-chat-mode-map
   :doc "Keys of the session buffer."

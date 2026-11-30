@@ -280,7 +280,39 @@ a cancel already cleared them, this does nothing."
                         (plist-get request :request) choice)
     (if-let* ((next (car (arc-session-permissions session))))
         (arc-session--show-permission session next)
-      (arc-session-set-status session 'working))))
+      (arc-session--settle session))))
+
+;;;; Conflicts
+
+;; A conflict is an agent's write to a file whose buffer has unsaved
+;; edits.  Its entry (:type conflict :path :incoming :answer :resolve) is
+;; kept here only as far as the backend needs: the person picks, and the
+;; entry's own `:resolve' function, set by whoever raised it, does the
+;; rest.  A conflict makes the session `needs-you' just as a permission
+;; does, so both are counted before the session goes back to `working'.
+
+(defun arc-session-pending-conflicts (session)
+  "Return SESSION's `conflict' entries nobody has answered yet."
+  (cl-remove-if-not (lambda (e) (and (eq (plist-get e :type) 'conflict)
+                                     (null (plist-get e :answer))))
+                    (arc-session-entries session)))
+
+(defun arc-session--settle (session)
+  "Set SESSION `working' unless a permission or a conflict still waits."
+  (unless (or (arc-session-permissions session)
+              (arc-session-pending-conflicts session))
+    (arc-session-set-status session 'working)))
+
+(defun arc-session-resolve-conflict (session entry-id choice)
+  "Resolve SESSION's conflict ENTRY-ID with CHOICE: `keep', `take' or `diff'.
+Does nothing for an entry already answered, as when a cancel got there
+first.  `diff' leaves the conflict pending."
+  (when-let* ((entry (arc-session--entry session entry-id))
+              ((eq (plist-get entry :type) 'conflict))
+              ((null (plist-get entry :answer))))
+    (funcall (plist-get entry :resolve) choice)
+    (unless (eq choice 'diff)
+      (arc-session--settle session))))
 
 ;;;; Persistence
 

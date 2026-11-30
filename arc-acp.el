@@ -15,8 +15,9 @@
 ;; stopped the agent ourselves, so its exit is not a failure),
 ;; `:capabilities', `:commands' and `:mode'.
 ;;
-;; A permission request is the one place an agent waits on us, so its
-;; reply is held until the person answers.  `jsonrpc.el' always replies to
+;; A permission request, and a file write that would overwrite unsaved
+;; edits (see `arc-acp-fs'), are the places an agent waits on the person,
+;; so their replies are held until the person answers.  `jsonrpc.el' always replies to
 ;; a request with whatever its dispatcher returns, so a reply cannot be
 ;; put off from there.  An :around method on `arc-acp-connection-receive'
 ;; takes that one request before the dispatcher sees it.
@@ -31,6 +32,7 @@
 (require 'arc-config)
 (require 'arc-session)
 (require 'arc-acp-connection)
+(require 'arc-acp-fs)
 
 (defvar arc-version)                    ; arc.el, which loads this file's callers
 
@@ -236,7 +238,11 @@ live."
      :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
      :error-fn (arc-acp--startup-error session "session/load")
      :success-fn (lambda (_result)
-                   (setf (arc-session-stale session) nil)
+                   ;; A replay that produced nothing is no proof the
+                   ;; stored transcript is empty: a save now would empty
+                   ;; it, so the session stays stale.
+                   (when (arc-session-entries session)
+                     (setf (arc-session-stale session) nil))
                    (arc-session-turn-ended session nil)))))
 
 (cl-defmethod arc-backend-resume ((backend arc-acp-backend) session)
@@ -261,7 +267,8 @@ The stderr buffer stays when SESSION has `failed', for diagnosis."
   "Handle SESSION's agent process being gone.
 An exit we did not ask for fails the session; the queue is kept, so the
 prompts waiting are not lost.  A permission request can no longer be
-answered, so the requests are dropped without a reply."
+answered, so the requests are dropped without a reply.  A write waiting
+on the person is marked `cancelled', and its reply goes nowhere."
   (let ((proc (arc-acp--get session :process)))
     (unless (arc-acp--get session :ended)
       (arc-acp--notice session (format "The agent exited with exit status %s."
@@ -269,6 +276,7 @@ answered, so the requests are dropped without a reply."
       (arc-session-set-status session 'failed)))
   (setf (arc-session-permissions session) nil)
   (arc-acp--put session :held nil)
+  (arc-acp--cancel-conflicts session)
   (arc-acp--kill-buffers session))
 
 ;;;; Prompts and cancelling
@@ -287,6 +295,7 @@ answered, so the requests are dropped without a reply."
                    ;; The turn is over, so a request still held will never
                    ;; be answered in time.
                    (arc-acp--cancel-held session)
+                   (arc-acp--cancel-conflicts session)
                    (arc-session-turn-ended session (plist-get result :stopReason)))
      :error-fn (lambda (err)
                  (unless (eql (plist-get err :code) -1)
@@ -299,16 +308,29 @@ answered, so the requests are dropped without a reply."
   (when (arc-acp--live-p session)
     (jsonrpc-connection-send (arc-acp--get session :conn) :id id :result result)))
 
+(defun arc-acp--reply-error (session id error)
+  "Reply to the agent's request ID on SESSION with ERROR, a (:code :message) plist."
+  (when (arc-acp--live-p session)
+    (jsonrpc-connection-send (arc-acp--get session :conn) :id id :error error)))
+
 (defun arc-acp--cancel-held (session)
   "Reply `cancelled' to every permission request SESSION's agent still waits on."
   (dolist (id (arc-acp--get session :held))
     (arc-acp--reply session id '(:outcome (:outcome "cancelled"))))
   (arc-acp--put session :held nil))
 
+(defun arc-acp--cancel-conflicts (session)
+  "Settle every write of SESSION still waiting on the person as `cancelled'.
+Each replies to the agent while the connection lives, and touches neither
+disk nor buffer."
+  (dolist (entry (arc-session-pending-conflicts session))
+    (funcall (plist-get entry :resolve) 'cancelled)))
+
 (cl-defmethod arc-backend-cancel ((_backend arc-acp-backend) session)
   ;; The agent waits on each held request, and will not read the cancel
   ;; until they are answered.
   (arc-acp--cancel-held session)
+  (arc-acp--cancel-conflicts session)
   (when (and (arc-acp--live-p session) (arc-session-backend-id session))
     (jsonrpc-notify (arc-acp--get session :conn) "session/cancel"
                     (list :sessionId (arc-session-backend-id session)))))
@@ -341,14 +363,19 @@ answered, so the requests are dropped without a reply."
 ;;;; Permissions
 
 (cl-defmethod arc-acp-connection-receive :around ((conn arc-acp-connection) message)
-  "Take `session/request_permission' out of MESSAGE's usual dispatch.
-Its reply must wait for the person, which the dispatcher cannot do."
+  "Take the requests whose reply may wait for the person out of MESSAGE's dispatch.
+These are `session/request_permission' and `fs/write_text_file'; the
+dispatcher cannot put a reply off."
   (let ((session (gethash conn arc-acp--sessions))
-        (id (plist-get message :id)))
-    (if (and session id
-             (equal (plist-get message :method) "session/request_permission"))
-        (arc-acp--hold-permission session id (plist-get message :params))
-      (cl-call-next-method))))
+        (id (plist-get message :id))
+        (method (plist-get message :method)))
+    (cond
+     ((not (and session id)) (cl-call-next-method))
+     ((equal method "session/request_permission")
+      (arc-acp--hold-permission session id (plist-get message :params)))
+     ((equal method "fs/write_text_file")
+      (arc-acp--write session id (plist-get message :params)))
+     (t (cl-call-next-method)))))
 
 (defun arc-acp--hold-permission (session id params)
   "Hold the agent's permission request ID with PARAMS, and show it on SESSION."
@@ -378,11 +405,34 @@ Its reply must wait for the person, which the dispatcher cannot do."
 
 ;;;; Agent requests
 
-(defun arc-acp--request (_conn method _params)
-  "Refuse the agent's request METHOD.
-The file system methods are advertised at `initialize' but not served
-yet; nothing else is a client method."
-  (jsonrpc-error :code -32601 :message (format "Method not supported: %s" method)))
+(defun arc-acp--write (session id params)
+  "Serve the agent's `fs/write_text_file' request ID with PARAMS for SESSION.
+The reply is sent when `arc-acp-fs-write' calls back, which may be after
+the person answers.  A refused path is an error reply, like any other."
+  (condition-case err
+      (arc-acp-fs-write
+       session (plist-put (copy-sequence params) :path
+                          (arc-acp-fs-resolve session (plist-get params :path)))
+       (lambda (error)
+         (if error
+             (arc-acp--reply-error session id error)
+           (arc-acp--reply session id nil))))
+    (jsonrpc-error
+     (arc-acp--reply-error session id
+                           (list :code (alist-get 'jsonrpc-error-code (cdr err))
+                                 :message (alist-get 'jsonrpc-error-message (cdr err)))))))
+
+(defun arc-acp--request (conn method params)
+  "Serve the agent's request METHOD with PARAMS on CONN, or refuse it.
+`fs/read_text_file' is answered at once; a `jsonrpc-error' signalled here
+is sent back as the error reply.  `fs/write_text_file' never gets here: see
+`arc-acp-connection-receive'.  Nothing else is a client method."
+  (let ((session (gethash conn arc-acp--sessions)))
+    (if (and session (equal method "fs/read_text_file"))
+        (arc-acp-fs-read
+         (plist-put (copy-sequence params) :path
+                    (arc-acp-fs-resolve session (plist-get params :path))))
+      (jsonrpc-error :code -32601 :message (format "Method not supported: %s" method)))))
 
 ;;;; Updates
 

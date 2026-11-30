@@ -1,0 +1,340 @@
+;;; test-arc-acp-fs.el --- agents read and write through Emacs buffers -*- lexical-binding: t; -*-
+(require 'ert)
+(defvar aaf-root (expand-file-name ".." (file-name-directory
+                                         (or load-file-name buffer-file-name))))
+(add-to-list 'load-path aaf-root)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
+(require 'cl-lib)
+(require 'arc-acp)
+(require 'arc-acp-fs)
+(require 'arc-chat)
+(require 'arc-test-helpers)
+
+(defvar aaf--dir nil "Scratch project directory of the running test.")
+
+(defmacro aaf--with-dir (&rest body)
+  "Run BODY with `aaf--dir' a scratch directory, deleted afterwards.
+Buffers visiting files in it are killed first."
+  (declare (indent 0))
+  `(let ((aaf--dir (file-name-as-directory (make-temp-file "aaf" t)))
+         (arc-session-events-functions nil))
+     (unwind-protect (progn ,@body)
+       (dolist (b (buffer-list))
+         (when (and (buffer-file-name b)
+                    (string-prefix-p aaf--dir (buffer-file-name b)))
+           (with-current-buffer b (set-buffer-modified-p nil))
+           (kill-buffer b)))
+       (delete-directory aaf--dir t))))
+
+(defun aaf--file (name text)
+  "Write TEXT to NAME in the scratch directory and return its path."
+  (let ((path (expand-file-name name aaf--dir)))
+    (with-temp-file path (insert text))
+    path))
+
+(defun aaf--disk (path)
+  (with-temp-buffer (insert-file-contents path) (buffer-string)))
+
+(defun aaf--session ()
+  (arc-session-create (make-arc-test-backend) aaf--dir "t"))
+
+(defun aaf--write (session path content)
+  "Write CONTENT to PATH for SESSION; return a cons cell, its car the reply once given.
+The car is (ERROR) when the reply came, so a nil error is told from no reply."
+  (let ((cell (list nil)))
+    (arc-acp-fs-write session (list :path path :content content)
+                      (lambda (err) (setcar cell (list err))))
+    cell))
+
+(defun aaf--conflict (session)
+  (arc-session-last-entry session 'conflict))
+
+(ert-deftest aaf-read-prefers-the-live-buffer ()
+  (aaf--with-dir
+    (let ((path (aaf--file "a.txt" "on disk\n")))
+      (with-current-buffer (find-file-noselect path)
+        (insert "unsaved "))
+      (should (equal "unsaved on disk\n"
+                     (plist-get (arc-acp-fs-read (list :path path)) :content))))))
+
+(ert-deftest aaf-read-honours-line-and-limit ()
+  (aaf--with-dir
+    (let ((path (aaf--file "a.txt" "one\ntwo\nthree\nfour\n")))
+      (should (equal "two\nthree\n"
+                     (plist-get (arc-acp-fs-read (list :path path :line 2 :limit 2))
+                                :content)))
+      (should (equal "three\nfour\n"
+                     (plist-get (arc-acp-fs-read (list :path path :line 3)) :content)))
+      (should (equal "one\n"
+                     (plist-get (arc-acp-fs-read (list :path path :limit 1)) :content))))))
+
+(ert-deftest aaf-read-of-a-missing-file-is-an-error-naming-it ()
+  (aaf--with-dir
+    (let* ((path (expand-file-name "nope.txt" aaf--dir))
+           (err (should-error (arc-acp-fs-read (list :path path)) :type 'jsonrpc-error)))
+      (should (eql -32002 (alist-get 'jsonrpc-error-code (cdr err))))
+      (should (string-match-p (regexp-quote path)
+                              (alist-get 'jsonrpc-error-message (cdr err)))))))
+
+(ert-deftest aaf-write-without-a-buffer-writes-disk ()
+  (aaf--with-dir
+    (let* ((path (expand-file-name "new/dir/a.txt" aaf--dir))
+           (reply (aaf--write (aaf--session) path "hello\n")))
+      (should (equal '(nil) (car reply)))
+      (should (equal "hello\n" (aaf--disk path))))))
+
+(ert-deftest aaf-write-into-an-unmodified-buffer-saves-it ()
+  (aaf--with-dir
+    (let* ((path (aaf--file "a.txt" "old\n"))
+           (buffer (find-file-noselect path))
+           (reply (aaf--write (aaf--session) path "new\n")))
+      (should (equal '(nil) (car reply)))
+      (should (equal "new\n" (aaf--disk path)))
+      (should (equal "new\n" (with-current-buffer buffer (buffer-string))))
+      (should-not (buffer-modified-p buffer)))))
+
+(defun aaf--unsaved (name)
+  "Return the path of a file NAME on disk \"disk\\n\" whose buffer has unsaved edits."
+  (let ((path (aaf--file name "disk\n")))
+    (with-current-buffer (find-file-noselect path)
+      (insert "mine "))
+    path))
+
+(ert-deftest aaf-write-into-unsaved-edits-asks ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session))
+           (reply (aaf--write s path "theirs\n")))
+      (should-not (car reply))
+      (should (eq 'needs-you (arc-session-status s)))
+      (should (equal path (plist-get (aaf--conflict s) :path)))
+      (should (equal "theirs\n" (plist-get (aaf--conflict s) :incoming)))
+      (should (equal "disk\n" (aaf--disk path)))
+      (should (equal "mine disk\n" (with-current-buffer (find-buffer-visiting path)
+                                     (buffer-string)))))))
+
+(ert-deftest aaf-keep-mine-replies-with-an-error-and-writes-nothing ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session))
+           (reply (aaf--write s path "theirs\n")))
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep)
+      (let ((err (car (car reply))))
+        (should (eql -32001 (plist-get err :code)))
+        (should (string-match-p (regexp-quote (format "the user kept their unsaved edits to %s; nothing was written" path))
+                                (plist-get err :message))))
+      (should (equal "disk\n" (aaf--disk path)))
+      (should (buffer-modified-p (find-buffer-visiting path)))
+      (should (eq 'keep (plist-get (aaf--conflict s) :answer)))
+      (should (eq 'working (arc-session-status s))))))
+
+(ert-deftest aaf-take-theirs-replaces-and-saves ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session))
+           (reply (aaf--write s path "theirs\n")))
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
+      (should (equal '(nil) (car reply)))
+      (should (equal "theirs\n" (aaf--disk path)))
+      (should-not (buffer-modified-p (find-buffer-visiting path)))
+      (should (eq 'take (plist-get (aaf--conflict s) :answer))))))
+
+(ert-deftest aaf-diff-keeps-waiting ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session))
+           (reply (aaf--write s path "theirs\n")))
+      (save-window-excursion
+        (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'diff)
+        (should (get-buffer "*Diff*"))
+        (arc-test-wait-until (lambda () (not (get-buffer-process "*Diff*"))))
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer "*Diff*")))
+      (should-not (car reply))
+      (should-not (plist-get (aaf--conflict s) :answer))
+      (should (eq 'needs-you (arc-session-status s))))))
+
+(ert-deftest aaf-two-writes-to-one-buffer-are-two-conflicts ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session)))
+      (aaf--write s path "one\n")
+      (aaf--write s path "two\n")
+      (let ((ids (mapcar (lambda (e) (plist-get e :id))
+                         (cl-remove-if-not (lambda (e) (eq 'conflict (plist-get e :type)))
+                                           (arc-session-entries s)))))
+        (should (= 2 (length ids)))
+        (arc-session-resolve-conflict s (car ids) 'keep)
+        (should (eq 'needs-you (arc-session-status s)))
+        (arc-session-resolve-conflict s (cadr ids) 'keep)
+        (should (eq 'working (arc-session-status s)))))))
+
+(ert-deftest aaf-a-pending-permission-keeps-needs-you-past-a-conflict ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session)))
+      (arc-session-request-permission s '(:request (:id 1) :title "run" :options nil))
+      (aaf--write s path "theirs\n")
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep)
+      (should (eq 'needs-you (arc-session-status s)))
+      (should (arc-session-permissions s))
+      (arc-session-answer s 'allow)
+      (should (eq 'working (arc-session-status s))))))
+
+(ert-deftest aaf-a-permission-answer-leaves-a-pending-conflict-needs-you ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session)))
+      (arc-session-request-permission s '(:request (:id 1) :title "run" :options nil))
+      (aaf--write s path "theirs\n")
+      (arc-session-answer s 'allow)
+      (should (eq 'needs-you (arc-session-status s)))
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep)
+      (should (eq 'working (arc-session-status s))))))
+
+;;;; Paths from the agent
+
+(ert-deftest aaf-relative-paths-resolve-against-the-project ()
+  (aaf--with-dir
+    (let ((s (aaf--session)))
+      (aaf--file "a.txt" "x\n")
+      (should (equal (expand-file-name "a.txt" aaf--dir)
+                     (arc-acp-fs-resolve s "a.txt")))
+      (should (equal "/etc/passwd" (arc-acp-fs-resolve s "/etc/passwd"))))))
+
+(ert-deftest aaf-a-relative-path-may-not-escape-the-project ()
+  (aaf--with-dir
+    (let* ((s (aaf--session))
+           (err (should-error (arc-acp-fs-resolve s "../outside.txt") :type 'jsonrpc-error)))
+      (should (eql -32002 (alist-get 'jsonrpc-error-code (cdr err))))
+      (should (string-match-p (regexp-quote "../outside.txt")
+                              (alist-get 'jsonrpc-error-message (cdr err)))))))
+
+;;;; Through the fake agent
+
+(defvar aaf--log nil)
+
+(defun aaf--agent-session (scenario)
+  "Start a session on the fake agent running SCENARIO, and return it."
+  (let* ((file (make-temp-file "aaf-scn"))
+         (_ (with-temp-file file (prin1 scenario (current-buffer))))
+         (backend (make-arc-acp-backend
+                   :name "fake" :command (arc-test-fake-agent file aaf--log)))
+         (s (arc-session-create backend aaf--dir "t")))
+    (arc-backend-start backend s)
+    (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+    s))
+
+(defun aaf--stop (s)
+  (when-let* ((p (plist-get (arc-session-state s) :process)))
+    (set-process-sentinel p #'ignore)
+    (delete-process p)))
+
+(defun aaf--replies ()
+  (cl-remove-if (lambda (m) (plist-get m :method)) (arc-test-fake-log aaf--log)))
+
+(ert-deftest aaf-end-to-end-through-the-fake ()
+  (aaf--with-dir
+    (let* ((aaf--log (make-temp-file "aaf-log"))
+           (path (aaf--unsaved "a.txt"))
+           (process-environment (cons (concat "FAKE_ACP_FILE=" path) process-environment))
+           (s (aaf--agent-session
+               '(:turns (((:request "fs/write_text_file"
+                                    (:sessionId "fake-1" :path "FILE" :content "theirs\n"))))))))
+      (unwind-protect
+          (progn
+            (arc-session-send s "go")
+            (arc-test-wait-until (lambda () (eq 'needs-you (arc-session-status s))))
+            (should (null (aaf--replies)))
+            (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (let ((reply (car (aaf--replies))))
+              (should (plist-member reply :result))
+              (should-not (plist-get reply :result))
+              (should-not (plist-get reply :error)))
+            (should (equal "theirs\n" (aaf--disk path))))
+        (aaf--stop s)))))
+
+(ert-deftest aaf-keep-mine-reaches-the-agent-as-an-error ()
+  (aaf--with-dir
+    (let* ((aaf--log (make-temp-file "aaf-log"))
+           (path (aaf--unsaved "a.txt"))
+           (process-environment (cons (concat "FAKE_ACP_FILE=" path) process-environment))
+           (s (aaf--agent-session
+               '(:turns (((:request "fs/write_text_file"
+                                    (:sessionId "fake-1" :path "FILE" :content "theirs\n"))))))))
+      (unwind-protect
+          (progn
+            (arc-session-send s "go")
+            (arc-test-wait-until (lambda () (eq 'needs-you (arc-session-status s))))
+            (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (should (eql -32001 (plist-get (plist-get (car (aaf--replies)) :error) :code)))
+            (should (equal "disk\n" (aaf--disk path))))
+        (aaf--stop s)))))
+
+(ert-deftest aaf-a-cancel-with-a-write-waiting-touches-nothing ()
+  (aaf--with-dir
+    (let* ((aaf--log (make-temp-file "aaf-log"))
+           (path (aaf--unsaved "a.txt"))
+           (process-environment (cons (concat "FAKE_ACP_FILE=" path) process-environment))
+           (s (aaf--agent-session
+               '(:turns (((:request "fs/write_text_file"
+                                    (:sessionId "fake-1" :path "FILE" :content "theirs\n"))))))))
+      (unwind-protect
+          (progn
+            (arc-session-send s "go")
+            (arc-test-wait-until (lambda () (eq 'needs-you (arc-session-status s))))
+            (arc-session-cancel s)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (should (eq 'cancelled (plist-get (aaf--conflict s) :answer)))
+            (should (eql -32001 (plist-get (plist-get (car (aaf--replies)) :error) :code)))
+            (should (equal "disk\n" (aaf--disk path)))
+            (should (buffer-modified-p (find-buffer-visiting path))))
+        (aaf--stop s)))))
+
+(ert-deftest aaf-a-dead-agent-cancels-a-waiting-write ()
+  (aaf--with-dir
+    (let* ((aaf--log (make-temp-file "aaf-log"))
+           (path (aaf--unsaved "a.txt"))
+           (process-environment (cons (concat "FAKE_ACP_FILE=" path) process-environment))
+           (s (aaf--agent-session
+               '(:turns (((:request "fs/write_text_file"
+                                    (:sessionId "fake-1" :path "FILE" :content "theirs\n"))))))))
+      (unwind-protect
+          (progn
+            (arc-session-send s "go")
+            (arc-test-wait-until (lambda () (eq 'needs-you (arc-session-status s))))
+            (delete-process (plist-get (arc-session-state s) :process))
+            (arc-test-wait-until (lambda () (eq 'failed (arc-session-status s))))
+            (should (eq 'cancelled (plist-get (aaf--conflict s) :answer)))
+            (should (equal "disk\n" (aaf--disk path))))
+        (aaf--stop s)))))
+
+;;;; The chat keys
+
+(ert-deftest aaf-the-chat-entry-carries-k-t-and-d ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (s (aaf--session))
+           (chat (arc-chat-open s)))
+      (unwind-protect
+          (progn
+            (aaf--write s path "theirs\n")
+            (with-current-buffer chat
+              (goto-char (point-min))
+              (let* ((pos (text-property-any (point-min) (point-max) 'arc-entry-id
+                                             (plist-get (aaf--conflict s) :id)))
+                     (map (get-text-property pos 'keymap)))
+                (should (eq #'arc-chat-conflict-keep (lookup-key map "k")))
+                (should (eq #'arc-chat-conflict-take (lookup-key map "t")))
+                (should (eq #'arc-chat-conflict-diff (lookup-key map "d")))
+                (goto-char pos)
+                (arc-chat-conflict-take)))
+            (should (equal "theirs\n" (aaf--disk path)))
+            (with-current-buffer chat
+              (should-not (get-text-property
+                           (text-property-any (point-min) (point-max) 'arc-entry-id
+                                              (plist-get (aaf--conflict s) :id))
+                           'keymap))))
+        (kill-buffer chat)))))

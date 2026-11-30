@@ -214,6 +214,21 @@ Return (SESSION . LOG-FILE); the session came from `arc-session-load-stored'."
               (should (string-match-p "replayed answer" text))))
         (ass--cleanup s)))))
 
+(ert-deftest ass-an-empty-replay-keeps-the-transcript ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession t) :load-updates nil))))
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            ;; Nothing was replayed, so memory holds less than the file.
+            (should (arc-session-stale s))
+            (arc-session-save s)
+            (should (string-match-p "hello agent" (ass--file-text s))))
+        (ass--cleanup s)))))
+
 (ert-deftest ass-the-pane-survives-a-failed-load-and-retries ()
   (ass--with-store
     (save-window-excursion

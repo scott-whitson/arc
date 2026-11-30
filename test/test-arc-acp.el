@@ -293,9 +293,9 @@ SECOND is that option's kind, or t for `reject_once'."
       (should-not (string-match-p (make-string 201 ?x) text)))
     (aac--wait-status s 'idle)))
 
-(ert-deftest aac-file-requests-are-refused-for-now ()
-  (aac--with-session (s '(:turns (((:request "fs/read_text_file"
-                                             (:sessionId "fake-1" :path "/x"))))))
+(ert-deftest aac-an-unknown-client-method-is-refused ()
+  (aac--with-session (s '(:turns (((:request "terminal/create"
+                                             (:sessionId "fake-1" :command "ls"))))))
     (aac--prompt s)
     (aac--wait-status s 'idle)
     (should (equal (plist-get (plist-get (car (aac--replies)) :error) :code) -32601))))
