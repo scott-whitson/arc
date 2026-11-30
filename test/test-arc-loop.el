@@ -700,5 +700,16 @@ whole output."
           (should-not (file-exists-p (plist-get prep :driver))))
       (delete-directory arc-loop-scratch-directory t))))
 
+(ert-deftest alo-run-batch-cleans-up-when-interrupted ()
+  (let* ((arc-loop-scratch-directory (make-temp-file "alo-scratch" t))
+         (cache (expand-file-name "cache.eld" arc-loop-scratch-directory)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'arc-loop--run-sync)
+                   (lambda (&rest _) (signal 'quit nil))))
+          (should-error (arc-loop--run-batch arc-loop-scratch-directory cache '(ignore))
+                        :type 'quit)
+          (should-not (directory-files arc-loop-scratch-directory nil "\\`driver-")))
+      (delete-directory arc-loop-scratch-directory t))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here

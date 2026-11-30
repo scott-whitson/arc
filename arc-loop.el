@@ -785,10 +785,18 @@ driver and result files are deleted."
 (defun arc-loop--run-batch (root cache-file apply-form &optional sandboxed)
   "Score APPLY-FORM's candidate in a batch process loading arc from ROOT.
 Synchronous; see `arc-loop--batch-prepare' and `arc-loop--batch-finish'."
-  (let* ((prep (arc-loop--batch-prepare root cache-file apply-form sandboxed))
-         (r (arc-loop--run-sync (plist-get prep :command)
-                                (plist-get prep :environment))))
-    (arc-loop--batch-finish prep (car r) (cdr r))))
+  (let ((prep (arc-loop--batch-prepare root cache-file apply-form sandboxed))
+        done)
+    (unwind-protect
+        (let ((r (arc-loop--run-sync (plist-get prep :command)
+                                     (plist-get prep :environment))))
+          (setq done t)
+          (arc-loop--batch-finish prep (car r) (cdr r)))
+      ;; C-g or a signal during the run skips `arc-loop--batch-finish', which
+      ;; would leave the driver and result files behind.
+      (unless done
+        (ignore-errors (delete-file (plist-get prep :driver)))
+        (ignore-errors (delete-file (plist-get prep :result)))))))
 
 ;;; The journal --------------------------------------------------------------
 
