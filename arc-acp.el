@@ -263,6 +263,14 @@ live."
 The stderr buffer stays when SESSION has `failed', for diagnosis."
   (when-let* ((conn (arc-acp--get session :conn))
               (proc (arc-acp--get session :process)))
+    ;; A kept stderr buffer forwards each line later written to it into
+    ;; the events buffer, which would make that buffer again once killed
+    ;; (jsonrpc.el 1.0.25, Emacs 30).  Cutting the forwarding hook, which
+    ;; is buffer-local, leaves the stderr text itself intact.
+    (when-let* ((stderr (process-get proc 'jsonrpc-stderr))
+                ((buffer-live-p stderr)))
+      (with-current-buffer stderr
+        (kill-local-variable 'after-change-functions)))
     ;; The events buffer goes last: killing the others still logs to it.
     (dolist (buffer (list (process-buffer proc)
                           (unless (eq (arc-session-status session) 'failed)
