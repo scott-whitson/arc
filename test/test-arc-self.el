@@ -404,7 +404,8 @@ Return the final verdict."
         (should (eq 'idle (arc-session-status session)))
         (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
           (funcall (plist-get p :act) 'diff))
-        (with-current-buffer (format "*arc proposal %s*" (plist-get p :id))
+        (with-current-buffer (format "*arc proposal %s/%s*"
+                                    (arc-session-id session) (plist-get p :id))
           (unwind-protect
               (progn
                 (should (derived-mode-p 'diff-mode))
@@ -499,6 +500,97 @@ Return the final verdict."
         (funcall (cdar calls) '(:status "accepted"))
         (should-error (funcall (plist-get (cadr (ase--proposals session)) :act) 'approve)
                       :type 'user-error)))))
+
+(ert-deftest ase-back-to-back-turns-take-one-candidate-at-a-time ()
+  "Two turns ending with no wait between them must not run git at once."
+  (ase--with-self
+    (let ((orig (symbol-function 'arc-loop--start)) (live 0) (most 0))
+      (cl-letf (((symbol-function 'arc-loop--start)
+                 (lambda (name command callback &optional env)
+                   (if (not (equal (car command) "git"))
+                       (funcall orig name command callback env)
+                     (setq most (max most (cl-incf live)))
+                     (funcall orig name command
+                              (lambda (exit out) (cl-decf live) (funcall callback exit out))
+                              env)))))
+        (let ((session (ase--self-session)))
+          (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 2))
+          (ase--turn session)
+          (ase--turn session)
+          (let ((p (ase--final-proposal session)))
+            (accept-process-output nil 1)
+            (should (= 1 most))
+            (should (= 1 (length (ase--proposals session))))
+            (should (string-search "() 2)" (plist-get p :diff)))
+            (should-not (arc-session-last-entry session 'notice))))))))
+
+(ert-deftest ase-a-failed-take-adds-a-notice ()
+  (ase--with-self
+    (let* ((dir (expand-file-name "self-not-a-repo" arc-self-worktree-directory))
+           (session (progn (make-directory dir) (ase--self-session dir))))
+      (should (arc-self-session-p session))
+      (ase--turn session)
+      (let ((notice (arc-test-wait-until
+                     (lambda () (arc-session-last-entry session 'notice)) 10)))
+        (should (string-match-p "not gated: git add failed" (plist-get notice :text))))
+      (should-not (ase--proposals session)))))
+
+(ert-deftest ase-stderr-is-never-a-proposal ()
+  (ase--with-self
+    (let ((orig (symbol-function 'arc-loop--start)))
+      (cl-letf (((symbol-function 'arc-loop--start)
+                 (lambda (name command callback &optional env)
+                   (if (member "diff" command)
+                       (progn (funcall callback 0 "warning: something\n") nil)
+                     (funcall orig name command callback env)))))
+        (let ((session (ase--self-session)))
+          (ase--turn session)
+          (let ((notice (arc-test-wait-until
+                         (lambda () (arc-session-last-entry session 'notice)) 10)))
+            (should (string-match-p "printed no diff: warning: something"
+                                    (plist-get notice :text))))
+          (should-not (ase--proposals session)))))))
+
+(ert-deftest ase-the-candidate-ignores-the-users-diff-config ()
+  (ase--with-self
+    (ase--with-held-gates calls
+      (let ((process-environment
+             (append '("GIT_CONFIG_COUNT=3"
+                       "GIT_CONFIG_KEY_0=diff.noprefix" "GIT_CONFIG_VALUE_0=true"
+                       "GIT_CONFIG_KEY_1=color.diff" "GIT_CONFIG_VALUE_1=always"
+                       "GIT_CONFIG_KEY_2=diff.mnemonicPrefix" "GIT_CONFIG_VALUE_2=true")
+                     process-environment))
+            (session (ase--self-session)))
+        (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 2))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () calls) 10)
+        (should (string-prefix-p "diff --git a/arc-demo.el b/arc-demo.el\n" (caar calls)))
+        (should (equal '("arc-demo.el") (plist-get (car (ase--proposals session)) :files)))))))
+
+(ert-deftest ase-resuming-or-the-pane-installs-the-gate ()
+  "A session resumed after a restart is gated even if arc-self.el never loaded."
+  (arc-test-with-temp-db
+    (let ((arc-session--registry (make-hash-table :test #'equal))
+          (arc-session-directory (make-temp-file "ase-sessions" t))
+          (arc-sessions--loaded t))
+      (unwind-protect
+          (dolist (entry-point
+                   (list (lambda ()
+                           (arc-session--resume
+                            (arc-session-create (make-arc-test-backend)
+                                                arc-session-directory "plain")))
+                         (lambda ()
+                           (cl-letf (((symbol-function 'display-buffer-in-side-window)
+                                      #'ignore))
+                             (arc-sessions))
+                           (kill-buffer arc-sessions--buffer-name))))
+            ;; The state of an Emacs that never loaded arc-self.el.
+            (unload-feature 'arc-self t)
+            (remove-hook 'arc-session-events-functions #'arc-self--on-event)
+            (funcall entry-point)
+            (should (memq 'arc-self--on-event arc-session-events-functions)))
+        (require 'arc-self)
+        (delete-directory arc-session-directory t)))))
 
 (provide 'test-arc-self)
 ;;; test-arc-self.el ends here

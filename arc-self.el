@@ -17,7 +17,7 @@
 ;; resumed after a restart is still one.
 ;;
 ;; Each time such a session goes idle, its worktree's changes are the
-;; candidate: `git add -A' (so new files count), then
+;; candidate, taken one at a time per session: `git add -A' (so new files count), then
 ;; `git diff --cached --no-renames HEAD'.  A non-empty diff that differs
 ;; from the last one gated goes to `arc-loop-gate-proposal', and a
 ;; `proposal' entry in the session shows its verdict as the gate runs.  One
@@ -103,9 +103,18 @@ With prefix argument ASK-BACKEND, choose the backend."
 ;;;; Candidates and their gate
 
 (defvar arc-self--gates (make-hash-table :test #'equal)
-  "Session id to (:running BOOL :pending DIFF :last DIFF).
+  "Session id to (:running BOOL :pending DIFF :last DIFF :taking BOOL :again BOOL).
 :last is the diff most recently gated, and :pending the newest diff
-waiting for the running gate to finish.")
+waiting for the running gate to finish.  :taking is set while git takes
+the candidate, and :again when a turn ended meanwhile, so the takes of
+one worktree never overlap and the newest state is always taken last.")
+
+(defun arc-self--state (session)
+  "Return SESSION's gate state, which callers change with `plist-put'."
+  (let ((id (arc-session-id session)))
+    (or (gethash id arc-self--gates)
+        (puthash id (list :running nil :pending nil :last nil :taking nil :again nil)
+                 arc-self--gates))))
 
 (defun arc-self--on-event (session event _entry)
   "Take SESSION's candidate when EVENT leaves a self-improvement session idle."
@@ -116,42 +125,71 @@ waiting for the running gate to finish.")
 
 (add-hook 'arc-session-events-functions #'arc-self--on-event)
 
-;; ponytail: git's stderr shares the output buffer with the diff.  `git
-;; diff' prints nothing there in practice; a warning would make the patch
-;; fail to apply, which the gate reports.  Split stderr if that ever shows.
 (defun arc-self--take-candidate (session)
-  "Stage SESSION's worktree, diff it against HEAD, and offer the diff."
-  (let ((wt (arc-session-project session)))
-    (arc-loop--start
-     "self-add" (list "git" "-C" wt "add" "-A")
-     (lambda (exit output)
-       (if (not (zerop exit))
-           (message "arc-self: git add failed in %s: %s" wt (string-trim output))
-         (arc-loop--start
-          "self-diff" (list "git" "-C" wt "diff" "--cached" "--no-renames" "HEAD")
-          (lambda (exit diff)
-            (if (zerop exit)
-                (arc-self--offer session diff)
-              (message "arc-self: git diff failed in %s: %s" wt (string-trim diff))))))))))
+  "Stage SESSION's worktree, diff it against HEAD, and offer the diff.
+While a take runs, only note that another is wanted."
+  (let ((state (arc-self--state session)))
+    (if (plist-get state :taking)
+        (plist-put state :again t)
+      (plist-put state :taking t)
+      (arc-self--git
+       session '("add" "-A")
+       (lambda (_)
+         ;; The flags pin the output against a user's diff config, because
+         ;; the guardrails read its headers.
+         (arc-self--git
+          session '("diff" "--cached" "--no-renames" "--no-color" "--no-ext-diff"
+                    "--src-prefix=a/" "--dst-prefix=b/" "HEAD")
+          (lambda (diff)
+            ;; stderr shares the output, so anything but a diff is a failure.
+            (if (or (string-empty-p diff) (string-prefix-p "diff --git " diff))
+                (arc-self--taken session diff)
+              (arc-self--failed session (format "git diff printed no diff: %s"
+                                                (string-trim diff)))))))))))
+
+(defun arc-self--git (session args callback)
+  "Run git ARGS in SESSION's worktree; call CALLBACK with its output on success."
+  (arc-loop--start
+   "self-git" (append (list "git" "-C" (arc-session-project session)) args)
+   (lambda (exit output)
+     (if (zerop exit)
+         (funcall callback output)
+       (arc-self--failed session (format "git %s failed: %s" (car args)
+                                         (string-trim output)))))))
+
+(defun arc-self--failed (session text)
+  "Tell SESSION that this turn was not gated, because of TEXT."
+  (arc-session-add-entry
+   session (list :type 'notice :text (concat "This turn's changes were not gated: " text)))
+  (arc-self--taken session nil))
+
+(defun arc-self--taken (session diff)
+  "End SESSION's take with DIFF, nil on failure, and take again if wanted."
+  (let ((state (arc-self--state session)))
+    (plist-put state :taking nil)
+    (when diff (arc-self--offer session diff))
+    (when (plist-get state :again)
+      (plist-put state :again nil)
+      (arc-self--take-candidate session))))
 
 (defun arc-self--offer (session diff)
   "Gate DIFF for SESSION now, or keep it pending while a gate runs.
 The newest turn wins: an empty diff, or one equal to the last gated,
 clears what was pending."
-  (let* ((id (arc-session-id session))
-         (gate (gethash id arc-self--gates)))
-    (cond ((or (string-empty-p diff) (equal diff (plist-get gate :last)))
-           (when gate (puthash id (plist-put gate :pending nil) arc-self--gates)))
-          ((plist-get gate :running)
-           (puthash id (plist-put gate :pending diff) arc-self--gates))
+  (let ((state (arc-self--state session)))
+    (cond ((or (string-empty-p diff) (equal diff (plist-get state :last)))
+           (plist-put state :pending nil))
+          ((plist-get state :running) (plist-put state :pending diff))
           (t (arc-self--gate session diff)))))
 
 (defun arc-self--gate (session diff)
   "Add a proposal entry for DIFF to SESSION and gate it."
-  (let ((previous (arc-session-last-entry session 'proposal))
+  (let ((state (arc-self--state session))
+        (previous (arc-session-last-entry session 'proposal))
         entry-id)
-    (puthash (arc-session-id session) (list :running t :pending nil :last diff)
-             arc-self--gates)
+    (plist-put state :running t)
+    (plist-put state :pending nil)
+    (plist-put state :last diff)
     (when previous
       (arc-session-update-entry session (plist-get previous :id) '(:superseded t)))
     (setq entry-id
@@ -172,11 +210,10 @@ clears what was pending."
 
 (defun arc-self--gate-done (session)
   "Mark SESSION's gate finished, and gate the pending diff if there is one."
-  (let* ((id (arc-session-id session))
-         (gate (gethash id arc-self--gates))
-         (pending (plist-get gate :pending)))
-    (puthash id (list :running nil :pending nil :last (plist-get gate :last))
-             arc-self--gates)
+  (let* ((state (arc-self--state session))
+         (pending (plist-get state :pending)))
+    (plist-put state :running nil)
+    (plist-put state :pending nil)
     (when pending (arc-self--gate session pending))))
 
 ;;;; Acting on a proposal
@@ -196,7 +233,9 @@ clears what was pending."
 
 (defun arc-self--show-diff (session entry)
   "Show ENTRY's diff read-only, with SESSION's worktree as the directory."
-  (with-current-buffer (get-buffer-create (format "*arc proposal %s*" (plist-get entry :id)))
+  (with-current-buffer (get-buffer-create
+                        (format "*arc proposal %s/%s*"
+                                (arc-session-id session) (plist-get entry :id)))
     (let ((inhibit-read-only t))
       (erase-buffer)
       (insert (plist-get entry :diff)))

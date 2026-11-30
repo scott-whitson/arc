@@ -226,6 +226,10 @@ newest session; inside a project `needs-you' comes first, then newest."
 
 (defun arc-session--resume (session)
   "Resume SESSION, or fail it with a notice when its backend cannot start."
+  ;; A resumed session on ARC itself must be gated, and the gate's hook is
+  ;; installed when arc-self.el loads.  Required here, not at top level,
+  ;; because arc-self.el requires this file.
+  (require 'arc-self)
   (condition-case err
       (arc-backend-resume (arc-session-backend session) session)
     (error (arc-session-add-entry
@@ -263,6 +267,7 @@ newest session; inside a project `needs-you' comes first, then newest."
   (if-let* ((window (get-buffer-window arc-sessions--buffer-name)))
       (delete-window window)
     (let ((buffer (get-buffer-create arc-sessions--buffer-name)))
+      (require 'arc-self)              ; see `arc-session--resume'
       ;; A failure is reported and the pane drawn anyway; `--loaded' stays
       ;; nil so the next call tries again.
       (unless arc-sessions--loaded
