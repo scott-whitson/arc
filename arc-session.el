@@ -136,12 +136,14 @@ Return nil when BACKEND cannot, so the session cancels and requeues."
   (run-hook-with-args 'arc-session-events-functions session event entry))
 
 (defun arc-session-create (backend project title)
-  "Make, register and announce a session on BACKEND for PROJECT named TITLE."
+  "Make, register and announce a session on BACKEND for PROJECT named TITLE.
+PROJECT is made absolute here, once: it goes to the agent as its working
+directory, which ACP requires to be an absolute path."
   (let* ((now (float-time))
          (session (arc-session--make
                    :id (format "s%d%d" (floor (* now 1000))
                                (cl-incf arc-session--counter))
-                   :backend backend :project project :title title
+                   :backend backend :project (expand-file-name project) :title title
                    :status 'starting :created now)))
     (puthash (arc-session-id session) session arc-session--registry)
     (arc-session--run session 'created)
