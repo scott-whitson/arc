@@ -14,7 +14,7 @@ The change it asks for is a docstring edit in `arc-chat.el`. That file is not a 
 
    The checkout is now first on `load-path`, and it shadows the nix-pinned copy. The load lasts until Emacs restarts.
 
-2. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc")`. It returns `~/projects/arc/arc.el`.
+2. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc")`. It returns `/home/scott/projects/arc/arc.el`.
 
 3. Confirm the checkout is clean. Run `git -C ~/projects/arc status --short`. The output is empty.
 
@@ -32,7 +32,9 @@ The change it asks for is a docstring edit in `arc-chat.el`. That file is not a 
    In arc-chat.el, change the docstring of arc-chat-cancel to say "Cancel the agent's current turn." Change nothing else, and do not run the tests.
    ```
 
-9. Answer each permission prompt in the chat buffer with `y`. Repeat until the turn ends and the session status returns to `idle`.
+9. Answer each permission request on its own line. A request appears in the transcript as a line that starts with `?` and ends with `[y]es [n]o [a]lways`. The keys work only with point on that line, so typing `y` in the prompt inserts a `y` and the turn keeps waiting. Move point up onto the line, with `C-p` or with `C-r [y]es RET`, and press `y`. Then press `M->` to go back to the prompt. Repeat until the turn ends and the session status returns to `idle`.
+
+   Do not press `a` in this test. An "always" answer may make the agent write a settings file into the worktree, and the gate then refuses every proposal as outside the gated tree.
 
 10. Watch the gate. A `proposal to ARC` entry appears and shows `gating (static)…`, then `gating (test)…`. The full suite takes a few minutes.
 
@@ -58,7 +60,7 @@ The change it asks for is a docstring edit in `arc-chat.el`. That file is not a 
 
 Step 1 lasts until Emacs restarts. The dotfiles change that keeps the checkout first on `load-path` is uncommitted and keeps the nix pin as a fallback.
 
-1. Review it. Run `git -C ~/dotfiles diff -- home/scott/default.nix home/scott/emacs/personal.el`.
+1. Review it. Run `git -C ~/dotfiles diff -- home/scott/default.nix home/scott/emacs/personal.el`. The diff also contains unrelated uncommitted mu4e work: about 24 comment lines and one bookmark. Review only the hunks that touch arc.
 
 2. Commit or set aside any unrelated uncommitted dotfiles work. `nixos-rebuild switch` activates everything in the tree, not only this change.
 
@@ -74,7 +76,10 @@ Pick the second test from these deliberately.
 - A proposal that changes an existing test. It is `needs-you`, so it waits for `a` before `A`.
 - A reload failure, which reverts the commit and marks the journal row `apply-failed`.
 
-Two limits are known and parked:
+One limit is known and parked:
 
-- `emacsclient` to the `arc` daemon has no timeout. A hung daemon leaves `A` refused until the daemon restarts.
-- Worktrees under `~/.cache/arc/self/` are not cleaned up. Remove one by hand with `git worktree remove PATH`.
+- Worktrees under `~/.cache/arc/self/` are not cleaned up. Remove one by hand with `git -C ~/projects/arc worktree remove PATH`.
+
+The reload in the `arc` daemon runs `emacsclient` with `--timeout=120`. A daemon that does not answer in 120 seconds fails the apply, and the commit is reverted.
+
+If the checkout moves between the gate and `A`, for example because another self session's proposal was applied, `A` changes nothing. A notice says "The checkout moved since this proposal was gated; end another turn to gate it again", and the next turn that ends gates the same diff again.
