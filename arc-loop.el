@@ -653,7 +653,7 @@ Interrupting it is C-g; a hung gate is a candidate worth discarding."
 
 ;;; The score gate -----------------------------------------------------------
 
-(defun arc-loop--cache-file (class candidate &optional baseline-p)
+(defun arc-loop--cache-file (class candidate &optional baseline-p code)
   "Return the arm cache file for CLASS and CANDIDATE.
 Keyed by the eval set hash and the corpus generation, which are the same
 two facts the journal records per trial: the cache key and the
@@ -669,7 +669,11 @@ changing the arms.  A class B candidate changes them, so it gets its own --
 and the BASELINE-P run needs a third, because the baseline's arms are the
 ones the candidate is measured against and they are built from the
 baseline's settings.  Building both under one key would score the candidate
-against its own arms and call the result a comparison."
+against its own arms and call the result a comparison.
+
+CODE, when non-nil, is a hash of the baseline's retrieval code; see
+`arc-loop--retrieval-hash'.  The proposal gate passes it so that an
+applied retrieval change invalidates the baseline arms."
   (arc-loop--ensure-scratch-directory)
   (let ((key (mapconcat #'identity
                         (delq nil (list (arc-loop--eval-set-hash)
@@ -681,9 +685,20 @@ against its own arms and call the result a comparison."
                                         (unless (equal class "a")
                                           (if baseline-p
                                               "baseline"
-                                            (secure-hash 'sha1 (format "%S" candidate))))))
+                                            (secure-hash 'sha1 (format "%S" candidate))))
+                                        code))
                         "-")))
     (expand-file-name (concat (secure-hash 'sha1 key) ".eld") arc-loop-scratch-directory)))
+
+(defun arc-loop--retrieval-hash (root)
+  "Hash the root-level files of ROOT that match `arc-loop-retrieval-files'."
+  (with-temp-buffer
+    (dolist (f (directory-files root nil "\\.el\\'"))
+      (when (arc-loop-retrieval-p (list f))
+        (insert f "\0")
+        (insert-file-contents-literally (expand-file-name f root))
+        (goto-char (point-max))))
+    (secure-hash 'sha1 (current-buffer))))
 
 (defun arc-loop--cache-entries (cache)
   "The arm entries in CACHE, which is the stored plist.
@@ -1181,7 +1196,8 @@ message and the caller would wait for a final verdict forever."
 (defun arc-loop--gate-verdict (state status)
   "The verdict plist for STATE with STATUS."
   (append (list :status status)
-          (cl-loop for k in '(:stage :files :retrieval :static :test :before :after :note)
+          (cl-loop for k in '(:stage :files :retrieval :head :static :test :before :after
+                                     :note)
                    append (list k (plist-get state k)))))
 
 (defun arc-loop--gate-report (state stage)
@@ -1232,15 +1248,27 @@ because the caller must still get exactly one final verdict."
   "Gate DIFF, a whole-worktree proposal, against the live checkout REPO.
 Call CALLBACK with a verdict plist when each stage begins, with :status
 \"gating\" and :stage, and once at the end with the final :status and the
-journal row's :journal.  Return nil at once: every gate runs in a process."
-  (let ((files (arc-loop-proposal-files diff)))
-    (arc-loop--gate-step
-     (list :repo repo :diff diff :callback callback
-           :files files :retrieval (and (arc-loop-retrieval-p files) t)
-           :stage nil :static nil :test nil :before nil :after nil :note nil
-           :scratch nil :changed-test nil :scored nil
-           :eval-set-hash nil :corpus-generation nil)
-     #'arc-loop--gate-prepare))
+journal row's :journal.  The verdict's :head is REPO's HEAD when the gate
+began, so an apply can tell that the checkout moved since.  Return nil at
+once: every gate runs in a process."
+  (let* ((files (arc-loop-proposal-files diff))
+         (state (list :repo repo :diff diff :callback callback
+                      :files files :retrieval (and (arc-loop-retrieval-p files) t)
+                      :head nil :stage nil :static nil :test nil :before nil :after nil
+                      :note nil :scratch nil :changed-test nil :scored nil
+                      :eval-set-hash nil :corpus-generation nil)))
+    ;; HEAD is read before the scratch copy, so a commit in between makes
+    ;; the recorded HEAD older than the gated code, and the apply refuses.
+    (arc-loop--start
+     "gate-head" (list "git" "-C" repo "rev-parse" "HEAD")
+     (lambda (exit output)
+       (arc-loop--gate-step
+        state (lambda (state)
+                (if (zerop exit)
+                    (arc-loop--gate-prepare (plist-put state :head (string-trim output)))
+                  (arc-loop--gate-end state "crashed"
+                                      (format "git rev-parse HEAD failed: %s"
+                                              (string-trim output)))))))))
   nil)
 
 (defun arc-loop--gate-prepare (state)
@@ -1323,8 +1351,9 @@ A precondition that signals is `crashed', through `arc-loop--gate-step'."
   (plist-put state :corpus-generation (arc-loop--corpus-generation))
   (plist-put state :scored t)
   (arc-loop--gate-batch (arc-loop--gate-report state "score") (plist-get state :repo)
-                        (arc-loop--cache-file "b" nil :baseline) nil
-                        #'arc-loop--gate-baseline-done))
+                        (arc-loop--cache-file "b" nil :baseline
+                                              (arc-loop--retrieval-hash (plist-get state :repo)))
+                        nil #'arc-loop--gate-baseline-done))
 
 (defun arc-loop--gate-baseline-done (state base)
   "Given the baseline's result BASE, score the candidate in its sandbox."

@@ -26,16 +26,9 @@
 ;; proposal never changes the session's status, so the person can keep
 ;; talking to the agent while it is gated.
 ;;
-;; Three Emacs parts carry this file:
-;;
-;; - git runs as a process, through `arc-loop--start', which wraps
-;;   `make-process' and calls back from the sentinel.  Nothing here waits
-;;   on a process, so Emacs stays responsive while git and the gates run.
-;; - `load' evaluates a file's top-level forms in the running Emacs.
-;;   Loading a changed file redefines its functions in place, which is how
-;;   an applied proposal takes effect without a restart.
-;; - `unload-feature' removes a feature's definitions and hooks.  It is the
-;;   way back when a file an applied proposal added must go again.
+;; Nothing here waits on a process: git, the gates and emacsclient run
+;; through `arc-loop--start'.  An applied proposal takes effect by `load',
+;; and a file it deletes goes again by `unload-feature'.
 
 ;;; Code:
 
@@ -43,8 +36,6 @@
 (require 'subr-x)
 (require 'xdg)
 (require 'server)
-(require 'arc-config)
-(require 'arc-session)
 (require 'arc-sessions)
 (require 'arc-loop)
 
@@ -59,8 +50,9 @@
   :type 'directory
   :group 'arc)
 
-(defcustom arc-self-daemon-command '("emacsclient" "-s" "arc" "--eval")
-  "The command that evaluates a form in the `arc' daemon; the form is appended."
+(defcustom arc-self-daemon-command '("emacsclient" "-s" "arc" "--timeout=120" "--eval")
+  "The command that evaluates a form in the `arc' daemon; the form is appended.
+The timeout makes a hung daemon a failed reload, which reverts the commit."
   :type '(repeat string)
   :group 'arc)
 
@@ -120,10 +112,9 @@ one worktree never overlap and the newest state is always taken last.
 (defun arc-self--state (session)
   "Return SESSION's gate state, which callers change with `plist-put'."
   (let ((id (arc-session-id session)))
+    ;; `plist-put' appends a missing key in place, so one key is enough.
     (or (gethash id arc-self--gates)
-        (puthash id (list :running nil :pending nil :last nil :taking nil :again nil
-                         :applying nil)
-                 arc-self--gates))))
+        (puthash id (list :running nil) arc-self--gates))))
 
 (defun arc-self--on-event (session event _entry)
   "Take SESSION's candidate when EVENT leaves a self-improvement session idle."
@@ -228,15 +219,10 @@ clears what was pending."
      (lambda (verdict)
        (arc-session-update-entry session entry-id (list :verdict verdict))
        (unless (equal (plist-get verdict :status) "gating")
-         (arc-self--gate-done session))))))
-
-(defun arc-self--gate-done (session)
-  "Mark SESSION's gate finished, and gate the pending diff if there is one."
-  (let* ((state (arc-self--state session))
-         (pending (plist-get state :pending)))
-    (plist-put state :running nil)
-    (plist-put state :pending nil)
-    (when pending (arc-self--gate session pending))))
+         (let ((pending (plist-get state :pending)))
+           (plist-put state :running nil)
+           (plist-put state :pending nil)
+           (when pending (arc-self--gate session pending))))))))
 
 ;;;; Applying a proposal
 
@@ -269,7 +255,7 @@ A failed commit unapplies the patch, and a failed reload reverts the commit."
           ;; revert, and never over a commit or an edit made since.
           (lambda (sha text daemon)
             (let ((by-hand (lambda (why) (funcall fail (format "%s.  %s; revert %s by hand"
-                                                                 text why sha))))
+                                                               text why sha))))
                   (done (lambda (err)
                           (funcall fail (concat text ".  The commit was reverted"
                                                 (and err (format ", but the arc daemon did not \
@@ -314,41 +300,51 @@ reload the previous files (%s); restart the arc daemon" err)))))))
     (plist-put state :applying t)
     (setq patch (make-temp-file "arc-self-" nil ".patch" (plist-get entry :diff)))
     (arc-self--git
-     repo (append '("status" "--porcelain" "--") files)
-     (lambda (dirty)
-       (if (not (string-empty-p dirty))
-           (funcall finish nil nil (format "Not applied: %s has uncommitted changes to %s"
-                                           repo (string-join files ", ")))
+     repo '("rev-parse" "HEAD")
+     (lambda (head)
+       (if (not (equal (string-trim head) (plist-get (plist-get entry :verdict) :head)))
+           ;; The verdict holds only for the checkout it was gated on, so
+           ;; forgetting the gated diff makes the next idle turn gate it again.
+           (progn (plist-put state :last nil)
+                  (funcall finish nil nil "The checkout moved since this proposal was gated; \
+end another turn to gate it again"))
          (arc-self--git
-          repo (list "apply" "--index" patch)
-          (lambda (_)
-            (arc-self--git
-             repo (append (list "commit" "-q" "-m" msg "--")
-                          files)
-             (lambda (_)
-               (arc-self--git
-                repo '("rev-parse" "HEAD")
-                (lambda (out)
-                  (let* ((sha (string-trim out))
-                         (err (arc-self--reload files)))
-                    (if err
-                        (funcall undo sha err nil)
-                      (arc-self--reload-daemon
-                       files
-                       (lambda (err notice)
+          repo (append '("status" "--porcelain" "--") files)
+          (lambda (dirty)
+            (if (not (string-empty-p dirty))
+                (funcall finish nil nil (format "Not applied: %s has uncommitted changes to %s"
+                                                repo (string-join files ", ")))
+              (arc-self--git
+               repo (list "apply" "--index" patch)
+               (lambda (_)
+                 (arc-self--git
+                  repo (append (list "commit" "-q" "-m" msg "--")
+                               files)
+                  (lambda (_)
+                    (arc-self--git
+                     repo '("rev-parse" "HEAD")
+                     (lambda (out)
+                       (let* ((sha (string-trim out))
+                              (err (arc-self--reload files)))
                          (if err
-                             (funcall undo sha err t)
-                           (arc-session-update-entry session entry-id (list :applied sha))
-                           (funcall finish "applied" (concat "sha " sha)
-                                    (format "Applied as %s and reloaded: %s"
-                                            sha (string-join files ", ")))
-                           (when notice (arc-self--notice session notice))
-                           (arc-self--reset-worktree session entry sha)))))))
-                fail))
-             (lambda (err)
-               (arc-self--git repo (list "apply" "-R" "--index" patch)
-                              (lambda (_) (funcall fail err))
-                              (lambda (e) (funcall fail (format "%s; undoing the patch: %s" err e)))))))
+                             (funcall undo sha err nil)
+                           (arc-self--reload-daemon
+                            files
+                            (lambda (err notice)
+                              (if err
+                                  (funcall undo sha err t)
+                                (arc-session-update-entry session entry-id (list :applied sha))
+                                (funcall finish "applied" (concat "sha " sha)
+                                         (format "Applied as %s and reloaded: %s"
+                                                 sha (string-join files ", ")))
+                                (when notice (arc-self--notice session notice))
+                                (arc-self--reset-worktree session entry sha)))))))
+                     fail))
+                  (lambda (err)
+                    (arc-self--git repo (list "apply" "-R" "--index" patch)
+                                   (lambda (_) (funcall fail err))
+                                   (lambda (e) (funcall fail (format "%s; undoing the patch: %s" err e)))))))
+               fail)))
           fail)))
      fail)))
 

@@ -221,6 +221,9 @@ CALLS is every verdict the callback saw, oldest first."
 (provide 'arc-search)
 " n))
 
+(defvar ase--baseline-codes nil
+  "The CODE argument of each baseline cache file the score gate asked for, newest first.")
+
 (defmacro ase--with-scores (base cand &rest body)
   "Run BODY with the score batch answering BASE for the baseline and CAND."
   (declare (indent 2))
@@ -228,7 +231,8 @@ CALLS is every verdict the callback saw, oldest first."
          (arc-eval-set-file (expand-file-name "test/fixtures/eval-set-sample.eld" ase-root)))
      (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
                ((symbol-function 'arc-loop--cache-file)
-                (lambda (class _c &optional basep)
+                (lambda (class _c &optional basep code)
+                  (when basep (push code ase--baseline-codes))
                   (expand-file-name (format "cache-%s-%s.eld" class (if basep "base" "cand"))
                                     arc-loop-scratch-directory)))
                ((symbol-function 'arc-eval--better-p)
@@ -271,6 +275,23 @@ Return the final verdict."
       (should-not (equal "-" (plist-get row :eval-set-hash)))
       (should (ase--no-scratch-left))
       (should (equal "accepted" (plist-get (ase--score base base) :status))))))
+
+(ert-deftest ase-the-baseline-arms-are-keyed-by-the-live-retrieval-code ()
+  "Applying a retrieval change must not leave later proposals scored
+against arms cached from the code before it."
+  (ase--with-repo
+    (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 1))))
+    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5)))
+          (ase--baseline-codes nil))
+      (ase--score base base)
+      (ase--commit arc-self-repository '(("README.org" . "* demo, edited\n")))
+      (ase--score base base)
+      (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 3))))
+      (ase--score base base)
+      (pcase-let ((`(,third ,second ,first) ase--baseline-codes))
+        (should (stringp first))
+        (should (equal first second))
+        (should-not (equal second third))))))
 
 (ert-deftest ase-a-retrieval-proposal-the-offline-fusion-disagrees-with-is-gated-out ()
   (ase--with-repo
@@ -508,12 +529,14 @@ Return the final verdict."
                       :type 'user-error)))))
 
 (ert-deftest ase-back-to-back-turns-take-one-candidate-at-a-time ()
-  "Two turns ending with no wait between them must not run git at once."
+  "Two turns ending with no wait between them must not run git at once
+in the worktree."
   (ase--with-self
-    (let ((orig (symbol-function 'arc-loop--start)) (live 0) (most 0))
+    (let ((orig (symbol-function 'arc-loop--start)) (live 0) (most 0)
+          (wt (expand-file-name "self-test" arc-self-worktree-directory)))
       (cl-letf (((symbol-function 'arc-loop--start)
                  (lambda (name command callback &optional env)
-                   (if (not (equal (car command) "git"))
+                   (if (not (equal (list "git" "-C" wt) (seq-take command 3)))
                        (funcall orig name command callback env)
                      (setq most (max most (cl-incf live)))
                      (funcall orig name command
@@ -885,6 +908,46 @@ RUNNING is what `server-running-p' returns."
                                        (insert-file-contents (expand-file-name "arc-demo.el" wt))
                                        (buffer-string))))
       (should (string-match-p "worktree has newer changes" (ase--notices session))))))
+
+(ert-deftest ase-apply-refuses-after-the-checkout-moved-and-the-next-turn-regates ()
+  "Two sessions with disjoint changes: applying the first moves HEAD, so
+the second's verdict no longer covers the checkout."
+  (ase--with-self
+    (let* ((wt1 (expand-file-name "self-one" arc-self-worktree-directory))
+           (wt2 (expand-file-name "self-two" arc-self-worktree-directory))
+           (_ (progn (ase--git arc-self-repository "worktree" "add" "-q" "--detach" wt1 "HEAD")
+                     (ase--git arc-self-repository "worktree" "add" "-q" "--detach" wt2 "HEAD")))
+           (s1 (arc-session-create (make-arc-test-backend) wt1 "self: one"))
+           (s2 (arc-session-create (make-arc-test-backend) wt2 "self: two")))
+      (ase--write wt1 "arc-demo.el" (ase--demo-returning 2))
+      (ase--write wt2 "arc-new.el"
+                  ";;; arc-new.el --- new -*- lexical-binding: t; -*-\n(provide 'arc-new)\n")
+      (ase--turn s1)
+      (ase--turn s2)
+      (let ((gated (string-trim (ase--git arc-self-repository "rev-parse" "HEAD"))))
+        (should (equal gated (plist-get (plist-get (ase--final-proposal s1) :verdict) :head)))
+        (should (equal gated (plist-get (plist-get (ase--final-proposal s2) :verdict) :head))))
+      (ase--apply s1)
+      (let ((head (ase--git arc-self-repository "rev-parse" "HEAD")))
+        (ase--apply s2)
+        (should (equal head (ase--git arc-self-repository "rev-parse" "HEAD")))
+        (should-not (file-exists-p (expand-file-name "arc-new.el" arc-self-repository)))
+        (should-not (plist-get (car (last (ase--proposals s2))) :applied))
+        (should (string-search "The checkout moved since this proposal was gated; \
+end another turn to gate it again" (ase--notices s2)))
+        (ase--turn s2)
+        (arc-test-wait-until (lambda () (= 2 (length (ase--proposals s2)))) 10)
+        (let ((fresh (ase--final-proposal s2)))
+          (should (equal (string-trim head) (plist-get (plist-get fresh :verdict) :head)))
+          (should (plist-get (car (ase--proposals s2)) :superseded))
+          (ase--apply s2)
+          (should (plist-get (car (last (ase--proposals s2))) :applied))
+          (should (file-exists-p (expand-file-name "arc-new.el" arc-self-repository))))))))
+
+(ert-deftest ase-the-daemon-reload-times-out ()
+  "A hung daemon must fail the reload, which reverts, rather than hold `A'."
+  (should (member "--timeout=120"
+                  (eval (car (get 'arc-self-daemon-command 'standard-value)) t))))
 
 (ert-deftest ase-a-failed-take-clears-taking-even-if-the-notice-signals ()
   (ase--with-self
