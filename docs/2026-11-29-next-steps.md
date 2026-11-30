@@ -17,6 +17,7 @@ and whistle meet. The evidence behind it is in
 | 6: per-host index, serving | Serving settled (llama.cpp on rafik); per-host plan not started | `046bc00`, `2a64959` |
 | 7: one registry in dotfiles | Not started | |
 | 8: deletions and structure | Not started | |
+| Sessions, steps 1 to 3 (agent sessions in ARC: ACP backend, chat buffer, sessions pane, file conflicts) | Done on branch `feat/sessions`, not yet merged. Steps 4 to 6 (self-improvement, the crew, removals) not started | `feat/sessions` |
 
 The phase sections below are the plan as written. Where a decision changed, the
 decision table and phase 6 say so; the rest of the text was not rewritten.

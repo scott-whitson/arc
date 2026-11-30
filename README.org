@@ -113,6 +113,136 @@ in-Emacs commands do not.
 There is deliberately no ~ask~ verb. A caller that wants prose already has its
 own model; arc's job here is retrieval.
 
+** Sessions
+
+A session is one conversation with a coding agent, run from Emacs. ARC starts
+the agent as a subprocess that speaks the Agent Client Protocol (ACP), shows the
+conversation in a buffer of its own, and keeps a transcript of it. Two agents
+are configured: ~pi-bolt --acp~ and ~claude-agent-acp~. Both must be on ~PATH~.
+
+~M-x arc-session-new~ starts a session in the current project, or in a
+directory you type when the buffer has none. It asks for a title and opens the
+chat buffer. A prefix argument (~C-u M-x arc-session-new~) asks which backend to
+use instead of taking the project's.
+
+~M-x arc-sessions~ shows a side pane on the left that lists every session,
+grouped by project. Run it again to hide the pane. A project with a session that
+needs your answer comes first, and inside a project so does that session, so the
+pane works as an inbox. The first mark on each row is the status:
+
+| Mark | Status    | Meaning                                              |
+|------+-----------+------------------------------------------------------|
+| ~…~  | starting  | the agent is starting; a prompt you send waits       |
+| ~○~  | idle      | the agent is waiting for your next prompt            |
+| ~●~  | working   | the agent is answering                               |
+| ~◐~  | needs-you | a permission request or a file conflict is open      |
+| ~✓~  | done      | ended, or loaded from storage; it has no agent       |
+| ~✗~  | failed    | the agent did not start, or died                     |
+
+Keys in the pane (the usual ~tabulated-list-mode~ keys apply as well):
+
+- ~c~ starts a new session, in the project of the row at point.
+- ~RET~ opens the session at point in the main window. On a ~done~ session it
+  resumes the agent first.
+- ~k~ ends the session at point, after you confirm.
+- ~g~ redraws the pane.
+
+Keys in a chat buffer. Type your prompt at the bottom, after the line
+that lists them:
+
+- ~C-c C-c~ sends the prompt. While the agent is busy the prompt is queued and
+  sent when it is free.
+- ~C-c C-s~ steers: it redirects the running turn with the prompt. An agent that
+  cannot take a steer has its turn cancelled, and the text is sent next.
+- ~C-c C-k~ cancels the running turn.
+- ~TAB~ on a tool call expands or collapses its output or diff.
+- ~y~, ~a~ and ~n~ on a permission request allow it once, allow it from now on,
+  or deny it. The keys work only on that line; typing them in the prompt inserts
+  the letters.
+- ~k~, ~t~ and ~d~ on a file conflict (below) keep your edits, take the agent's
+  text, or show a diff.
+
+*** Configuration
+
+Four settings in ~~/.config/arc/config.eld~ choose the agents. They are read as
+data, like the rest of that file, and their variables are
+~arc-session-backends~, ~arc-session-default-backend~,
+~arc-session-project-backends~ and ~arc-session-mcp-servers~.
+
+#+begin_src elisp
+(:session-backends (("pi" "pi-bolt" "--acp")
+                    ("claude" "claude-agent-acp"))
+ :session-default-backend "pi"
+ :session-project-backends (("~/projects/example" . "claude"))
+ :session-mcp-servers ((:name "arc" :command "arc" :args ("mcp")
+                        :env (("ARC_SOCKET" . "arc")))))
+#+end_src
+
+~:session-backends~ maps a name to the command that starts the agent: the
+program, then its arguments. ~:session-default-backend~ names the one a new
+session uses, and ~:session-project-backends~ overrides it for a project root,
+however the path is written. ~:session-mcp-servers~ lists the MCP servers each
+new or resumed session offers its agent. The default offers ARC's own search
+tools through ~arc mcp~, so ~arc~ must be on ~PATH~ for the agent to use them.
+The values above are the defaults, apart from the project entry.
+
+*** When an agent writes a file you have open
+
+An agent can write a file in two ways, and ARC handles both.
+
+Some agents ask Emacs to write for them (the ACP method ~fs/write_text_file~).
+ARC writes through the buffer that visits the file, so the buffer is not left
+stale. If that buffer has unsaved edits, or its file changed on disk since you
+visited it, ARC does not write. It adds a conflict entry to the chat, marks the
+session ~needs-you~, and holds the agent's request. ~k~ keeps your edits and
+tells the agent its write was refused, so it can adapt. ~t~ replaces the buffer
+with the agent's text and saves it. ~d~ shows your buffer against the agent's
+text and leaves the question open.
+
+Other agents, ~claude-agent-acp~ among them, write the file themselves. Emacs
+hears of it when the tool call completes. A buffer with no edits is reverted at
+once. A buffer with unsaved edits is not touched, because the disk already holds
+the agent's text. The chat shows a conflict entry, and ~k~ saves your buffer
+over the agent's version, ~t~ reverts the buffer to it, and ~d~ compares the
+two. Nothing waits on the answer, and the entry stays open if the turn is
+cancelled.
+
+*** Transcripts and resuming
+
+ARC writes each session as a markdown transcript, one file per session, in
+~arc-session-directory~ (default ~$XDG_DATA_HOME/arc/sessions~, usually
+~~/.local/share/arc/sessions~). It saves when a turn ends and when the session
+ends, together with a row in the database that the pane lists from.
+
+The ~sessions~ collection indexes that directory, so past conversations can be
+searched like any other source. It is not in ~arc-enabled-collections~ by
+default; add ~"sessions"~ to ~:enabled-collections~ to search it without naming
+it.
+
+*A transcript holds what you and the agent said, and what the agent printed.*
+If an agent echoed a token, a password or the contents of a secret file, it is
+in the transcript, and once indexed it is searchable and can reach a model that
+searches ARC. Keep the directory private, and do not enable the collection on a
+machine where that matters.
+
+~RET~ on a ~done~ session, including one loaded from the database after a
+restart, starts its agent again. If the agent offers ACP ~session/load~, ARC
+replays the stored conversation into the chat. Otherwise it stops the agent
+and opens the saved transcript read-only.
+
+*** Running the live-agent tests
+
+The suite never starts a real agent, apart from two opt-in tests. They each
+send one short prompt to ~pi-bolt~ or ~claude-agent-acp~, which makes a model
+call through the provider that agent is configured with. They run only when
+~ARC_LIVE_AGENTS=1~ is set and the agent is on ~PATH~, and are skipped
+otherwise:
+
+#+begin_src sh
+ARC_LIVE_AGENTS=1 emacs -Q -batch -L . -l test/test-arc-agents-live.el \
+  -f ert-run-tests-batch-and-exit
+#+end_src
+
 ** Models
 
 The retrieval engine does not require a chat model. The default embedding
