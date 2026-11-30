@@ -159,13 +159,17 @@ Without backend support the turn is cancelled and TEXT is queued first."
     (arc-session-cancel session))))
 
 (defun arc-session-turn-ended (session stop-reason)
-  "Record that SESSION's turn ended with STOP-REASON, then run the queue."
-  (when (equal stop-reason "refusal")
-    (arc-session-add-entry
-     session (list :type 'notice :text "The agent refused this request.")))
-  (arc-session-set-status session 'idle)
-  (when (arc-session-queue session)
-    (arc-session-send session (pop (arc-session-queue session)))))
+  "Record that SESSION's turn ended with STOP-REASON, then run the queue.
+Does nothing once the session is `done' or `failed': a backend's late
+callback, such as a prompt reply arriving after `arc-session-end', must
+not bring a finished session back to `idle' or send its queue."
+  (unless (memq (arc-session-status session) '(done failed))
+    (when (equal stop-reason "refusal")
+      (arc-session-add-entry
+       session (list :type 'notice :text "The agent refused this request.")))
+    (arc-session-set-status session 'idle)
+    (when (arc-session-queue session)
+      (arc-session-send session (pop (arc-session-queue session))))))
 
 (defun arc-session-cancel (session)
   "Cancel SESSION's turn, denying every pending permission request.
@@ -209,8 +213,9 @@ PLIST has `:request' (opaque, handed back to the backend), `:title' and
 (defun arc-session-answer (session choice)
   "Answer SESSION's head permission request with CHOICE.
 CHOICE is `allow', `always' or `deny'.  The next request is then shown,
-or the session goes back to `working'."
-  (let ((request (pop (arc-session-permissions session))))
+or the session goes back to `working'.  With no request pending, as when
+a cancel already cleared them, this does nothing."
+  (when-let* ((request (pop (arc-session-permissions session))))
     (arc-session-update-entry session (plist-get request :entry-id)
                               (list :answer choice))
     (arc-backend-answer (arc-session-backend session) session

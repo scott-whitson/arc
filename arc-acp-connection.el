@@ -56,6 +56,13 @@ Created like `jsonrpc-process-connection': :name, :process,
   (set-process-filter (jsonrpc--process conn) #'arc-acp-connection--filter)
   (set-process-coding-system (jsonrpc--process conn) 'binary 'binary))
 
+(cl-defgeneric arc-acp-connection-receive (conn message)
+  "Handle MESSAGE, a plist read from CONN.
+The default gives it to `jsonrpc-connection-receive', which replies to a
+request with whatever the request dispatcher returns.  A method on this
+generic can take a message first, such as a request whose reply must wait."
+  (jsonrpc-connection-receive conn message))
+
 (defun arc-acp-connection--dispatch-line (conn line)
   "Parse the UTF-8 byte string LINE and hand it to CONN, or report it as junk."
   (let* ((text (decode-coding-string line 'utf-8))
@@ -64,7 +71,7 @@ Created like `jsonrpc-process-connection': :name, :process,
                                      :null-object nil :false-object :json-false)
                 (error nil))))
     (cond ((string-blank-p text))
-          ((consp msg) (jsonrpc-connection-receive conn msg))
+          ((consp msg) (arc-acp-connection-receive conn msg))
           (t (funcall arc-acp-connection-junk-function conn text)))))
 
 (defun arc-acp-connection--filter (proc string)

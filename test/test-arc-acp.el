@@ -1,0 +1,299 @@
+;;; test-arc-acp.el --- the ACP session backend, against the fake agent -*- lexical-binding: t; -*-
+(require 'ert)
+(defvar aac-root (expand-file-name ".." (file-name-directory
+                                         (or load-file-name buffer-file-name))))
+(add-to-list 'load-path aac-root)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
+(require 'cl-lib)
+(require 'arc-acp)
+(require 'arc-test-helpers)
+
+(defvar aac--log nil "Log file of the running test's fake agent.")
+(defvar aac--sessions nil "Sessions started by the running test.")
+
+(defun aac--scenario (plist)
+  "Write PLIST to a temp file and return its name."
+  (let ((f (make-temp-file "aac-scenario")))
+    (with-temp-file f (prin1 plist (current-buffer)))
+    f))
+
+(defun aac--start (scenario)
+  "Start a session against the fake agent running SCENARIO, and return it."
+  (let* ((backend (make-arc-acp-backend
+                   :name "fake"
+                   :command (arc-test-fake-agent (aac--scenario scenario) aac--log)))
+         (session (arc-session-create backend "/tmp" "t")))
+    (push session aac--sessions)
+    (arc-backend-start backend session)
+    session))
+
+(defmacro aac--with-session (spec &rest body)
+  "Run BODY with the variable of SPEC bound to a session on the fake agent.
+SPEC is (VAR SCENARIO).  The agent is stopped afterwards."
+  (declare (indent 2))
+  `(let* ((aac--log (make-temp-file "aac-log"))
+          (aac--sessions nil)
+          (arc-session-events-functions nil)
+          (,(car spec) (aac--start ,(cadr spec))))
+     (unwind-protect (progn ,@body)
+       (dolist (s aac--sessions)
+         (ignore-errors
+           (when-let* ((p (plist-get (arc-session-state s) :process)))
+             (set-process-sentinel p #'ignore)
+             (delete-process p)))))))
+
+(defun aac--wait-status (session status)
+  "Wait until SESSION has STATUS."
+  (arc-test-wait-until (lambda () (eq (arc-session-status session) status))))
+
+(defun aac--methods ()
+  "Return the methods the fake agent has received, in order."
+  (delq nil (mapcar (lambda (m) (plist-get m :method)) (arc-test-fake-log aac--log))))
+
+(defun aac--replies ()
+  "Return the replies the fake agent has received from the client."
+  (cl-remove-if (lambda (m) (plist-get m :method)) (arc-test-fake-log aac--log)))
+
+(defun aac--entries (session type)
+  "Return SESSION's entries of TYPE."
+  (cl-remove-if-not (lambda (e) (eq (plist-get e :type) type))
+                    (arc-session-entries session)))
+
+(defun aac--update (kind &rest plist)
+  "Return a scenario step for a session/update of KIND with PLIST."
+  (list :update (append (list :sessionUpdate kind) plist)))
+
+(defun aac--chunk (kind text)
+  "Return a step sending a TEXT chunk of KIND."
+  (aac--update kind :content (list :type "text" :text text)))
+
+(defun aac--permission-line (id option-id kind &optional second)
+  "Return a raw JSON request line asking permission, with request ID.
+The options are OPTION-ID of KIND and, when SECOND, a deny option."
+  (json-serialize
+   `(:jsonrpc "2.0" :id ,id :method "session/request_permission"
+              :params (:sessionId "fake-1"
+                       :toolCall (:toolCallId ,(format "t%d" id) :title ,(format "run %d" id))
+                       :options ,(vconcat
+                                  (list (list :optionId option-id :name "x" :kind kind))
+                                  (when second
+                                    (list (list :optionId "no" :name "n"
+                                                :kind "reject_once"))))))))
+
+(defun aac--prompt (session &optional text)
+  "Send TEXT to SESSION once it is idle."
+  (aac--wait-status session 'idle)
+  (arc-session-send session (or text "go")))
+
+(ert-deftest aac-start-initializes-and-opens-a-session ()
+  (aac--with-session (s '(:turns nil))
+    (aac--wait-status s 'idle)
+    (should (equal (aac--methods) '("initialize" "session/new")))
+    (should (equal (plist-get (plist-get (nth 1 (arc-test-fake-log aac--log)) :params)
+                              :cwd)
+                   "/tmp"))
+    (should (equal (arc-session-backend-id s) "fake-1"))))
+
+(ert-deftest aac-initialize-sends-the-client-capabilities ()
+  (aac--with-session (s '(:capabilities (:loadSession t)))
+    (aac--wait-status s 'idle)
+    (let ((params (plist-get (car (arc-test-fake-log aac--log)) :params)))
+      (should (equal (plist-get params :protocolVersion) 1))
+      (should (equal (plist-get params :clientCapabilities)
+                     '(:fs (:readTextFile t :writeTextFile t) :terminal :json-false)))
+      (should (equal (plist-get (plist-get params :clientInfo) :name) "arc")))
+    (should (equal (arc-acp-capabilities s) '(:loadSession t)))))
+
+(ert-deftest aac-passes-the-mcp-servers ()
+  (aac--with-session (s '(:turns nil))
+    (aac--wait-status s 'idle)
+    (let ((servers (plist-get (plist-get (nth 1 (arc-test-fake-log aac--log)) :params)
+                              :mcpServers)))
+      (should (= 1 (length servers)))
+      (should (equal (aref servers 0)
+                     '(:name "arc" :command "arc" :args ["mcp"]
+                             :env [(:name "ARC_SOCKET" :value "arc")]))))))
+
+(ert-deftest aac-chunks-coalesce-into-one-agent-entry ()
+  (aac--with-session (s `(:turns ((,(aac--chunk "agent_message_chunk" "Hel")
+                                   ,(aac--chunk "agent_message_chunk" "lo, ")
+                                   ,(aac--chunk "agent_message_chunk" "world")))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (and (eq (arc-session-status s) 'idle)
+                                         (aac--entries s 'agent))))
+    (let ((agents (aac--entries s 'agent)))
+      (should (= 1 (length agents)))
+      (should (equal (plist-get (car agents) :text) "Hello, world")))))
+
+(ert-deftest aac-thought-and-agent-chunks-are-separate-entries ()
+  (aac--with-session (s `(:turns ((,(aac--chunk "agent_thought_chunk" "hm")
+                                   ,(aac--chunk "agent_message_chunk" "ok")))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (aac--entries s 'agent)))
+    (should (equal (plist-get (car (aac--entries s 'thought)) :text) "hm"))
+    (should (equal (plist-get (car (aac--entries s 'agent)) :text) "ok"))))
+
+(ert-deftest aac-a-tool-call-update-merges ()
+  (aac--with-session (s `(:turns ((,(aac--update "tool_call" :toolCallId "c1"
+                                                 :title "Read" :status "pending")
+                                   ,(aac--update "tool_call_update" :toolCallId "c1"
+                                                 :status "completed")))))
+    (aac--prompt s)
+    (aac--wait-status s 'working)
+    (aac--wait-status s 'idle)
+    (let ((tools (aac--entries s 'tool)))
+      (should (= 1 (length tools)))
+      (should (equal (plist-get (car tools) :status) "completed"))
+      (should (equal (plist-get (car tools) :title) "Read")))))
+
+(ert-deftest aac-a-plan-replaces-the-previous-plan ()
+  (aac--with-session (s `(:turns ((,(aac--update "plan" :entries [(:content "a")])
+                                   ,(aac--update "plan" :entries [(:content "b")])))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (aac--entries s 'plan)))
+    (aac--wait-status s 'idle)
+    (should (= 1 (length (aac--entries s 'plan))))
+    (should (equal (plist-get (car (aac--entries s 'plan)) :entries)
+                   [(:content "b")]))))
+
+(ert-deftest aac-commands-and-mode-go-to-the-state ()
+  (aac--with-session (s `(:turns ((,(aac--update "available_commands_update"
+                                                 :availableCommands [(:name "x")])
+                                   ,(aac--update "current_mode_update"
+                                                 :currentModeId "plan")
+                                   ,(aac--update "something_new" :x 1)))))
+    (aac--prompt s)
+    (aac--wait-status s 'working)
+    (aac--wait-status s 'idle)
+    (should (equal (plist-get (arc-session-state s) :commands)
+                   '(:sessionUpdate "available_commands_update"
+                                    :availableCommands [(:name "x")])))
+    (should (plist-get (arc-session-state s) :mode))))
+
+(ert-deftest aac-permission-allow-replies-with-the-allow-option ()
+  (aac--with-session (s `(:turns (((:request "session/request_permission"
+                                             (:sessionId "fake-1"
+                                              :toolCall (:toolCallId "t1" :title "Run ls")
+                                              :options [(:optionId "ok" :name "Allow"
+                                                         :kind "allow_once")
+                                                        (:optionId "no" :name "Deny"
+                                                         :kind "reject_once")]))))))
+    (aac--prompt s)
+    (aac--wait-status s 'needs-you)
+    (should (equal (plist-get (car (aac--entries s 'permission)) :title) "Run ls"))
+    (arc-session-answer s 'allow)
+    (aac--wait-status s 'idle)
+    (should (equal (plist-get (car (aac--replies)) :result)
+                   '(:outcome (:outcome "selected" :optionId "ok"))))))
+
+(ert-deftest aac-answer-falls-back-when-no-option-has-the-kind ()
+  (aac--with-session (s `(:turns (((:raw ,(aac--permission-line 901 "first" "weird" t))
+                                   (:raw ,(aac--permission-line 902 "first" "weird" t))
+                                   (:raw ,(aac--permission-line 903 "only" "weird"))
+                                   (:sleep 30)))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (= 3 (length (arc-session-permissions s)))))
+    (arc-session-answer s 'always)      ; no allow_always: the first
+    (arc-session-answer s 'deny)        ; no reject_once: the last
+    (arc-session-answer s 'deny)        ; a single option is both
+    (arc-test-wait-until (lambda () (= 3 (length (aac--replies)))))
+    (should (equal (mapcar (lambda (r) (plist-get (plist-get (plist-get r :result)
+                                                             :outcome)
+                                                  :optionId))
+                           (aac--replies))
+                   '("first" "no" "only")))))
+
+(ert-deftest aac-a-second-permission-waits-its-turn ()
+  (aac--with-session (s `(:turns (((:raw ,(aac--permission-line 901 "ok" "allow_once" t))
+                                   (:raw ,(aac--permission-line 902 "ok" "allow_once" t))
+                                   (:sleep 30)))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (= 2 (length (arc-session-permissions s)))))
+    (should (= 1 (length (aac--entries s 'permission))))
+    (should-not (aac--replies))
+    (arc-session-answer s 'allow)
+    (arc-test-wait-until (lambda () (= 1 (length (aac--replies)))))
+    (should (equal (plist-get (car (aac--replies)) :id) 901))
+    (should (= 2 (length (aac--entries s 'permission))))
+    (should (eq (arc-session-status s) 'needs-you))
+    (arc-session-answer s 'deny)
+    (arc-test-wait-until (lambda () (= 2 (length (aac--replies)))))
+    (should (equal (plist-get (cadr (aac--replies)) :id) 902))
+    (should (equal (plist-get (plist-get (plist-get (cadr (aac--replies)) :result)
+                                         :outcome)
+                              :optionId)
+                   "no"))
+    (should (eq (arc-session-status s) 'working))))
+
+(ert-deftest aac-cancel-sends-cancel-and-answers-permissions-cancelled ()
+  (aac--with-session (s `(:turns (((:raw ,(aac--permission-line 901 "ok" "allow_once"))
+                                   (:raw ,(aac--permission-line 902 "ok" "allow_once"))
+                                   (:sleep 30)))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (= 2 (length (arc-session-permissions s)))))
+    (arc-session-cancel s)
+    (aac--wait-status s 'idle)
+    (should (= 2 (length (aac--replies))))
+    (dolist (r (aac--replies))
+      (should (equal (plist-get r :result) '(:outcome (:outcome "cancelled")))))
+    (should (member "session/cancel" (aac--methods)))
+    (should (equal (plist-get (car (last (arc-test-fake-log aac--log))) :method)
+                   "session/cancel"))))
+
+(ert-deftest aac-a-prompt-before-the-session-exists-is-queued ()
+  (aac--with-session (s '(:turns nil))
+    (should (eq (arc-session-status s) 'starting))
+    (arc-session-send s "early")
+    (should (equal (arc-session-queue s) '("early")))
+    (arc-test-wait-until (lambda () (member "session/prompt" (aac--methods))))
+    (should (equal (aac--methods) '("initialize" "session/new" "session/prompt")))
+    (should (equal (plist-get (plist-get (nth 2 (arc-test-fake-log aac--log)) :params)
+                              :prompt)
+                   [(:type "text" :text "early")]))
+    (aac--wait-status s 'idle)
+    (should-not (arc-session-queue s))))
+
+(ert-deftest aac-a-dead-agent-fails-the-session ()
+  (aac--with-session (s '(:turns (((:exit 3)))))
+    (aac--prompt s "one")
+    (arc-session-send s "two")
+    (aac--wait-status s 'failed)
+    (should (cl-some (lambda (e) (string-match-p "exit status 3" (plist-get e :text)))
+                     (aac--entries s 'notice)))
+    (should (equal (arc-session-queue s) '("two")))))
+
+(ert-deftest aac-junk-on-stdout-becomes-a-truncated-notice ()
+  (aac--with-session (s `(:turns (((:raw ,(make-string 300 ?x))))))
+    (aac--prompt s)
+    (arc-test-wait-until (lambda () (aac--entries s 'notice)))
+    (let ((text (plist-get (car (aac--entries s 'notice)) :text)))
+      (should (string-match-p (make-string 200 ?x) text))
+      (should-not (string-match-p (make-string 201 ?x) text)))
+    (aac--wait-status s 'idle)))
+
+(ert-deftest aac-file-requests-are-refused-for-now ()
+  (aac--with-session (s '(:turns (((:request "fs/read_text_file"
+                                             (:sessionId "fake-1" :path "/x"))))))
+    (aac--prompt s)
+    (aac--wait-status s 'idle)
+    (should (equal (plist-get (plist-get (car (aac--replies)) :error) :code) -32601))))
+
+(ert-deftest aac-start-failure-fails-the-session-with-a-notice ()
+  (let* ((s (arc-session-create
+             (make-arc-acp-backend :name "none" :command '("false")) "/tmp" "t")))
+    (arc-backend-start (arc-session-backend s) s)
+    (aac--wait-status s 'failed)
+    (should (aac--entries s 'notice))))
+
+(ert-deftest aac-end-kills-the-process ()
+  (aac--with-session (s '(:turns nil))
+    (aac--wait-status s 'idle)
+    (let ((proc (plist-get (arc-session-state s) :process)))
+      (should (process-live-p proc))
+      (arc-session-end s)
+      (arc-test-wait-until (lambda () (not (process-live-p proc))))
+      (accept-process-output nil 0.2)
+      (should (eq (arc-session-status s) 'done))
+      (should-not (aac--entries s 'notice)))))
+
+;;; test-arc-acp.el ends here

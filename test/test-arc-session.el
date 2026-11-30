@@ -148,4 +148,23 @@
   (ases--with-session (b s)
     (should-error (arc-backend-resume b s) :type 'user-error)))
 
+(ert-deftest ases-answer-with-no-pending-request-does-nothing ()
+  (ases--with-session (b s)
+    (arc-session-set-status s 'working)
+    (let ((before (length ases--events)))
+      (arc-session-answer s 'allow)
+      (should-not (arc-test-backend-methods b 'answer))
+      (should (eq (arc-session-status s) 'working))
+      (should (= before (length ases--events))))))
+
+(ert-deftest ases-turn-ended-after-the-session-is-over-does-nothing ()
+  (dolist (over '(done failed))
+    (ases--with-session (b s)
+      (arc-session-set-status s over)
+      (setf (arc-session-queue s) '("later"))
+      (arc-session-turn-ended s "end_turn")
+      (should (eq (arc-session-status s) over))
+      (should (equal (arc-session-queue s) '("later")))
+      (should-not (arc-test-backend-methods b 'prompt)))))
+
 ;;; test-arc-session.el ends here

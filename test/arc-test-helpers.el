@@ -1,4 +1,5 @@
 ;;; arc-test-helpers.el --- shared test isolation helpers -*- lexical-binding: t; -*-
+(require 'ert)
 (require 'arc)
 (require 'arc-session)
 
@@ -43,6 +44,19 @@ test/fake-acp-agent.el for the scenario format."
             (while t (push (read (current-buffer)) msgs))
           (end-of-file nil))
         (nreverse msgs)))))
+
+(defun arc-test-wait-until (pred &optional seconds)
+  "Run process output until PRED returns non-nil, and return its value.
+Give up after SECONDS (default 5) by failing the running test, so a
+test waiting on an agent that never answers reports what it waited for
+instead of hanging."
+  (let ((deadline (+ (float-time) (or seconds 5)))
+        value)
+    (while (and (not (setq value (funcall pred)))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (or value (ert-fail (format "timed out after %ss waiting for %S"
+                                (or seconds 5) pred)))))
 
 ;;; A stub session backend.  Every `arc-backend-*' method records
 ;; (METHOD . ARGS) on `calls', newest first, so a test can assert what the

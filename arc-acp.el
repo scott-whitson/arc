@@ -1,0 +1,341 @@
+;;; arc-acp.el --- run coding agents for a session over ACP -*- lexical-binding: t; -*-
+;; Copyright (C) 2026 Scott Whitson
+;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Commentary:
+
+;; The ACP backend for `arc-session'.  ACP, the Agent Client Protocol, is
+;; how an editor drives a coding agent: the agent runs as a child process
+;; and the two exchange JSON-RPC over its stdin and stdout
+;; (see `arc-acp-connection').  This file turns that conversation into the
+;; session model's terms, and nothing in the session model knows ACP.
+;;
+;; Everything the backend keeps for a session is in the session's `state'
+;; plist: `:conn' and `:process' (the connection and the agent), `:held'
+;; (ids of permission requests whose reply is still owed), `:ended' (we
+;; stopped the agent ourselves, so its exit is not a failure),
+;; `:capabilities', `:commands' and `:mode'.
+;;
+;; A permission request is the one place an agent waits on us, so its
+;; reply is held until the person answers.  `jsonrpc.el' always replies to
+;; a request with whatever its dispatcher returns, so a reply cannot be
+;; put off from there.  An :around method on `arc-acp-connection-receive'
+;; takes that one request before the dispatcher sees it.
+;;
+;; All agent I/O is asynchronous.  Nothing here blocks Emacs waiting for
+;; the agent, so a slow or hung agent costs a status, never a frozen editor.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'jsonrpc)
+(require 'arc-config)
+(require 'arc-session)
+(require 'arc-acp-connection)
+
+(defvar arc-version)                    ; arc.el, which loads this file's callers
+
+(defcustom arc-session-mcp-servers
+  '((:name "arc" :command "arc" :args ("mcp") :env (("ARC_SOCKET" . "arc"))))
+  "MCP servers every new ACP session offers its agent.
+Each element is a plist (:name STRING :command STRING :args (STRING...)
+:env ((NAME . VALUE)...)).  The default gives the agent arc's own search
+tools; `arc' must be on PATH."
+  :type '(repeat (plist :key-type symbol :value-type sexp))
+  :group 'arc)
+
+(defconst arc-acp--startup-timeout 60
+  "Seconds `initialize' and `session/new' each get before the session fails.")
+
+(cl-defstruct arc-acp-backend
+  "An agent reached over ACP.
+NAME is its display name; COMMAND is the argument list `make-process' runs."
+  name command)
+
+(defvar arc-acp--sessions (make-hash-table :test #'eq :weakness 'key)
+  "The session each connection serves, so a callback given only a
+connection can find it.")
+
+;;;; State
+
+(defun arc-acp--get (session key)
+  "Return KEY from SESSION's backend state."
+  (plist-get (arc-session-state session) key))
+
+(defun arc-acp--put (session key value)
+  "Set KEY to VALUE in SESSION's backend state."
+  (setf (arc-session-state session)
+        (plist-put (arc-session-state session) key value)))
+
+(defun arc-acp-capabilities (session)
+  "Return the `agentCapabilities' plist SESSION's agent sent at `initialize'."
+  (arc-acp--get session :capabilities))
+
+(defun arc-acp--live-p (session)
+  "Return non-nil if SESSION's agent process is running."
+  (process-live-p (arc-acp--get session :process)))
+
+(defun arc-acp--notice (session text)
+  "Add a `notice' entry with TEXT to SESSION."
+  (arc-session-add-entry session (list :type 'notice :text text)))
+
+;;;; Starting
+
+(defun arc-acp--mcp-server (server)
+  "Return SERVER, a plist of `arc-session-mcp-servers', as ACP wants it."
+  (list :name (plist-get server :name)
+        :command (plist-get server :command)
+        :args (vconcat (plist-get server :args))
+        :env (vconcat (mapcar (lambda (kv) (list :name (car kv) :value (cdr kv)))
+                              (plist-get server :env)))))
+
+(defun arc-acp--fail (session reason)
+  "Fail SESSION for REASON, and stop its agent."
+  (arc-acp--notice session reason)
+  (arc-session-set-status session 'failed)
+  (arc-acp--kill session))
+
+(defun arc-acp--kill (session)
+  "Kill SESSION's agent, which its `:on-shutdown' then takes as intended."
+  (arc-acp--put session :ended t)
+  (when (arc-acp--live-p session)
+    (delete-process (arc-acp--get session :process))))
+
+(defun arc-acp--startup-error (session what)
+  "Return an error function failing SESSION when WHAT fails.
+A -1 code means the agent died, which `arc-acp--shutdown' reports."
+  (lambda (err)
+    (unless (eql (plist-get err :code) -1)
+      (arc-acp--fail session (format "The agent failed at %s: %s" what
+                                     (plist-get err :message))))))
+
+(defun arc-acp--startup-timeout-fn (session what)
+  "Return a function failing SESSION because WHAT timed out."
+  (lambda ()
+    (arc-acp--fail session (format "The agent did not answer %s within %d seconds."
+                                   what arc-acp--startup-timeout))))
+
+(defun arc-acp--open-session (session)
+  "Send `session/new' for SESSION, then free it for prompts."
+  (jsonrpc-async-request
+   (arc-acp--get session :conn) "session/new"
+   (list :cwd (arc-session-project session)
+         :mcpServers (vconcat (mapcar #'arc-acp--mcp-server arc-session-mcp-servers)))
+   :timeout arc-acp--startup-timeout
+   :timeout-fn (arc-acp--startup-timeout-fn session "session/new")
+   :error-fn (arc-acp--startup-error session "session/new")
+   :success-fn
+   (lambda (result)
+     (setf (arc-session-backend-id session) (plist-get result :sessionId))
+     ;; Nothing is running, so this is a turn end that sets `idle' and
+     ;; sends any prompt queued while the session was starting.
+     (arc-session-turn-ended session nil))))
+
+(cl-defmethod arc-backend-name ((backend arc-acp-backend))
+  (arc-acp-backend-name backend))
+
+(cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
+  (let* ((project (arc-session-project session))
+         (default-directory (if (file-directory-p project)
+                                (file-name-as-directory project)
+                              default-directory))
+         (proc (condition-case err
+                   (make-process
+                    :name (format "arc-acp %s" (arc-session-id session))
+                    :command (arc-acp-backend-command backend)
+                    :connection-type 'pipe :noquery t
+                    :stderr (generate-new-buffer
+                             (format "*arc-acp stderr %s*" (arc-session-id session))))
+                 (error (arc-acp--fail session (error-message-string err))
+                        nil))))
+    (when proc
+      (let ((conn (make-instance
+                   'arc-acp-connection
+                   :name (format "arc-acp %s" (arc-session-id session))
+                   :process proc
+                   :request-dispatcher #'arc-acp--request
+                   :notification-dispatcher
+                   (lambda (_conn method params)
+                     (arc-acp--notification session method params))
+                   :on-shutdown (lambda (_conn) (arc-acp--shutdown session)))))
+        (puthash conn session arc-acp--sessions)
+        (arc-acp--put session :conn conn)
+        (arc-acp--put session :process proc)
+        (jsonrpc-async-request
+         conn "initialize"
+         (list :protocolVersion 1
+               :clientCapabilities '(:fs (:readTextFile t :writeTextFile t)
+                                         :terminal :json-false)
+               :clientInfo (list :name "arc"
+                                 :version (or (bound-and-true-p arc-version) "unknown")))
+         :timeout arc-acp--startup-timeout
+         :timeout-fn (arc-acp--startup-timeout-fn session "initialize")
+         :error-fn (arc-acp--startup-error session "initialize")
+         :success-fn
+         (lambda (result)
+           (arc-acp--put session :capabilities (plist-get result :agentCapabilities))
+           (arc-acp--open-session session)))))))
+
+(defun arc-acp--shutdown (session)
+  "Handle SESSION's agent process being gone.
+An exit we did not ask for fails the session; the queue is kept, so the
+prompts waiting are not lost.  A permission request can no longer be
+answered, so the requests are dropped without a reply."
+  (let ((proc (arc-acp--get session :process)))
+    (unless (arc-acp--get session :ended)
+      (arc-acp--notice session (format "The agent exited with exit status %s."
+                                       (process-exit-status proc)))
+      (arc-session-set-status session 'failed)))
+  (setf (arc-session-permissions session) nil)
+  (arc-acp--put session :held nil))
+
+;;;; Prompts and cancelling
+
+(cl-defmethod arc-backend-prompt ((_backend arc-acp-backend) session text)
+  (if (not (arc-acp--live-p session))
+      (progn (arc-acp--notice session "The agent is not running.")
+             (arc-session-set-status session 'failed))
+    (jsonrpc-async-request
+     (arc-acp--get session :conn) "session/prompt"
+     (list :sessionId (arc-session-backend-id session)
+           :prompt (vector (list :type "text" :text text)))
+     ;; A turn can run for as long as the agent likes.
+     :timeout nil
+     :success-fn (lambda (result)
+                   (arc-session-turn-ended session (plist-get result :stopReason)))
+     :error-fn (lambda (err)
+                 (unless (eql (plist-get err :code) -1)
+                   (arc-acp--notice session (format "The prompt failed: %s"
+                                                    (plist-get err :message)))
+                   (arc-session-turn-ended session "error"))))))
+
+(defun arc-acp--reply (session id result)
+  "Reply to the agent's request ID on SESSION with RESULT."
+  (when (arc-acp--live-p session)
+    (jsonrpc-connection-send (arc-acp--get session :conn) :id id :result result)))
+
+(cl-defmethod arc-backend-cancel ((_backend arc-acp-backend) session)
+  ;; The agent waits on each held request, and will not read the cancel
+  ;; until they are answered.
+  (dolist (id (arc-acp--get session :held))
+    (arc-acp--reply session id '(:outcome (:outcome "cancelled"))))
+  (arc-acp--put session :held nil)
+  (when (and (arc-acp--live-p session) (arc-session-backend-id session))
+    (jsonrpc-notify (arc-acp--get session :conn) "session/cancel"
+                    (list :sessionId (arc-session-backend-id session)))))
+
+(cl-defmethod arc-backend-stop ((_backend arc-acp-backend) session)
+  (arc-acp--kill session))
+
+;;;; Permissions
+
+(cl-defmethod arc-acp-connection-receive :around ((conn arc-acp-connection) message)
+  "Take `session/request_permission' out of MESSAGE's usual dispatch.
+Its reply must wait for the person, which the dispatcher cannot do."
+  (let ((session (gethash conn arc-acp--sessions))
+        (id (plist-get message :id)))
+    (if (and session id
+             (equal (plist-get message :method) "session/request_permission"))
+        (arc-acp--hold-permission session id (plist-get message :params))
+      (cl-call-next-method))))
+
+(defun arc-acp--hold-permission (session id params)
+  "Hold the agent's permission request ID with PARAMS, and show it on SESSION."
+  (let ((options (append (plist-get params :options) nil)))
+    (arc-acp--put session :held (append (arc-acp--get session :held) (list id)))
+    (arc-session-request-permission
+     session (list :request (list :id id :options options)
+                   :title (plist-get (plist-get params :toolCall) :title)
+                   :options options))))
+
+(cl-defmethod arc-backend-answer ((_backend arc-acp-backend) session request choice)
+  (let* ((options (plist-get request :options))
+         (kind (pcase choice
+                 ('allow "allow_once") ('always "allow_always") (_ "reject_once")))
+         ;; An agent may not offer the kind asked for.  Fall back to the
+         ;; option nearest in spirit: the first allows, the last denies.
+         (option (or (cl-find kind options :test #'equal
+                              :key (lambda (o) (plist-get o :kind)))
+                     (if (eq choice 'deny) (car (last options)) (car options))))
+         (id (plist-get request :id)))
+    (arc-acp--put session :held (delq id (arc-acp--get session :held)))
+    (arc-acp--reply session id
+                    (if option
+                        (list :outcome (list :outcome "selected"
+                                             :optionId (plist-get option :optionId)))
+                      '(:outcome (:outcome "cancelled"))))))
+
+;;;; Agent requests
+
+(defun arc-acp--request (_conn method _params)
+  "Refuse the agent's request METHOD.
+The file system methods are advertised at `initialize' but not served
+yet; nothing else is a client method."
+  (jsonrpc-error :code -32601 :message (format "Method not supported: %s" method)))
+
+;;;; Updates
+
+(defun arc-acp--payload (update)
+  "Return UPDATE without its `:sessionUpdate' key, as an entry's fields."
+  (cl-loop for (key value) on update by #'cddr
+           unless (eq key :sessionUpdate) append (list key value)))
+
+(defun arc-acp--chunk (session type update)
+  "Add the text of UPDATE to SESSION as entry TYPE.
+A chunk extends the newest entry when that is of TYPE, and starts one
+otherwise.  After a tool call the text starts a new entry, below the call,
+which is where a reader expects it."
+  (when-let* ((text (plist-get (plist-get update :content) :text)))
+    (let ((last (car (last (arc-session-entries session)))))
+      (if (eq (plist-get last :type) type)
+          (arc-session-update-entry
+           session (plist-get last :id)
+           (list :text (concat (plist-get last :text) text)))
+        (arc-session-add-entry session (list :type type :text text))))))
+
+(defun arc-acp--tool-entry (session id)
+  "Return SESSION's `tool' entry whose `:toolCallId' is ID."
+  (cl-find-if (lambda (e) (and (eq (plist-get e :type) 'tool)
+                               (equal (plist-get e :toolCallId) id)))
+              (arc-session-entries session)))
+
+(defun arc-acp--update (session update)
+  "Apply the `session/update' UPDATE to SESSION."
+  (pcase (plist-get update :sessionUpdate)
+    ("agent_message_chunk" (arc-acp--chunk session 'agent update))
+    ("agent_thought_chunk" (arc-acp--chunk session 'thought update))
+    ("user_message_chunk" (arc-acp--chunk session 'user update))
+    ("tool_call"
+     (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update)))))
+    ("tool_call_update"
+     (if-let* ((entry (arc-acp--tool-entry session (plist-get update :toolCallId))))
+         (arc-session-update-entry session (plist-get entry :id)
+                                   (arc-acp--payload update))
+       ;; An update for a call we never saw is still worth showing.
+       (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update))))))
+    ("plan"
+     (if-let* ((entry (arc-session-last-entry session 'plan)))
+         (arc-session-update-entry session (plist-get entry :id)
+                                   (arc-acp--payload update))
+       (arc-session-add-entry session (cons :type (cons 'plan (arc-acp--payload update))))))
+    ("available_commands_update" (arc-acp--put session :commands update))
+    ("current_mode_update" (arc-acp--put session :mode update))))
+
+(defun arc-acp--notification (session method params)
+  "Handle the agent's notification METHOD with PARAMS for SESSION."
+  ;; Emacs 30 passes METHOD as a keyword and Emacs 31 as a plain symbol.
+  (when (equal (string-remove-prefix ":" (symbol-name method)) "session/update")
+    (arc-acp--update session (plist-get params :update))))
+
+;;;; Output that is not JSON
+
+(defun arc-acp--junk (conn line)
+  "Show LINE, which the agent printed on stdout and is not JSON, on CONN's session.
+It is cut to 200 characters: a banner is a hint, and a minified blob is not."
+  (when-let* ((session (gethash conn arc-acp--sessions)))
+    (arc-acp--notice session (format "Ignored non-JSON agent output: %s"
+                                     (substring line 0 (min 200 (length line)))))))
+
+(setq arc-acp-connection-junk-function #'arc-acp--junk)
+
+(provide 'arc-acp)
+;;; arc-acp.el ends here
