@@ -174,7 +174,8 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (equal (plist-get (arc-session-state s) :commands)
                    '(:sessionUpdate "available_commands_update"
                                     :availableCommands [(:name "x")])))
-    (should (plist-get (arc-session-state s) :mode))))
+    (should (plist-get (arc-session-state s) :mode))
+    (should (equal (arc-backend-mode (arc-session-backend s) s) "plan"))))
 
 (ert-deftest aac-permission-allow-replies-with-the-allow-option ()
   (aac--with-session (s `(:turns (((:request "session/request_permission"

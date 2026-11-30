@@ -43,6 +43,8 @@
 (defvar-local arc-chat--nodes nil "Hash table from entry id to its ewoc node.")
 (defvar-local arc-chat--open nil "Hash table of the ids of expanded entries.")
 (defvar-local arc-chat--prompt-start nil "Marker where the prompt text begins.")
+(defvar-local arc-chat--fence-cache nil
+  "Hash table from (LANG . CODE) to fontified text of closed code blocks.")
 (defvar-local arc-chat--subscriber nil "This buffer's function on the events hook.")
 
 (defconst arc-chat--lang-modes
@@ -52,27 +54,47 @@
 
 ;;;; Drawing
 
+(defun arc-chat--lang-mode (lang)
+  "Return the major mode to fontify a fence tagged LANG, or nil.
+LANG comes from agent text, so it is not trusted to name any function.
+Only a major mode derived from `prog-mode', `conf-mode' or `text-mode'
+is allowed.  A bound symbol is a minor mode (`server-mode' and
+`display-time-mode' would act on the whole session), and modes such as
+`dired-mode' need a real buffer."
+  (when (string-match-p "\\`[[:alnum:]_+-]+\\'" lang)
+    (let ((mode (or (cdr (assoc lang arc-chat--lang-modes))
+                    (intern-soft (concat lang "-mode")))))
+      (and mode (fboundp mode) (not (boundp mode))
+           (provided-mode-derived-p mode '(prog-mode conf-mode text-mode))
+           mode))))
+
 (defun arc-chat--fontify (code lang)
   "Return CODE fontified with the major mode for fence language LANG.
-Return CODE unchanged when LANG names no mode."
-  (let ((mode (or (cdr (assoc lang arc-chat--lang-modes))
-                  (intern-soft (concat lang "-mode")))))
-    (if (not (and (string-match-p "\\`[[:alnum:]_+-]+\\'" lang)
-                  (fboundp mode)))
-        code
-      (with-temp-buffer
-        (insert code)
-        ;; Mode hooks are for editing; they would start checkers and
-        ;; completion in a buffer that lives for one call.
-        (delay-mode-hooks (funcall mode))
-        (font-lock-mode 1)
-        (font-lock-ensure)
-        (buffer-string)))))
+Return CODE unchanged when LANG names no allowed mode or fontifying fails."
+  (if-let* ((mode (arc-chat--lang-mode lang)))
+      (condition-case nil
+          (with-temp-buffer
+            (insert code)
+            ;; `delay-mode-hooks' keeps the major mode's own hook from
+            ;; running in a buffer that lives for one call.
+            (delay-mode-hooks (funcall mode))
+            (font-lock-ensure)
+            (buffer-string))
+        (error code))
+    code))
+
+(defun arc-chat--fontify-closed (code lang)
+  "Return `arc-chat--fontify' of CODE and LANG, cached for this buffer.
+A reply streams in as many updates and each redraws the whole entry, so
+a block that is already closed must not be fontified again."
+  (let ((key (cons lang code)))
+    (or (gethash key arc-chat--fence-cache)
+        (puthash key (arc-chat--fontify code lang) arc-chat--fence-cache))))
 
 (defun arc-chat--insert-text (text)
   "Insert TEXT, fontifying each fenced code block.
 A fence that is not closed yet, as in a reply still streaming, runs to
-the end of TEXT."
+the end of TEXT and is not cached."
   (let ((text (string-trim-right text))
         (pos 0))
     (while (string-match (rx bol "```" (group (* (not (any "\n")))) "\n") text pos)
@@ -81,9 +103,12 @@ the end of TEXT."
              (lang (string-trim (match-string 1 text)))
              (code-start (match-end 0))
              (close (string-match (rx bol "```" (* blank) eol) text code-start))
-             (after (if close (min (length text) (1+ (match-end 0))) (length text))))
+             (after (if close (min (length text) (1+ (match-end 0))) (length text)))
+             (code (substring text code-start close)))
         (insert (substring text pos fence-start))
-        (insert (arc-chat--fontify (substring text code-start close) lang))
+        (insert (if close
+                    (arc-chat--fontify-closed code lang)
+                  (arc-chat--fontify code lang)))
         (setq pos after)))
     (insert (substring text pos))))
 
@@ -156,14 +181,28 @@ starts at the first hunk and the entry's path is put in its place."
 (defun arc-chat--insert-plan (entry)
   "Insert plan ENTRY as a list of its items."
   (insert "Plan")
-  (dolist (item (plist-get entry :items))
+  ;; The ACP backend stores the plan's list under `:entries', a vector.
+  (dolist (item (append (or (plist-get entry :entries) (plist-get entry :items)) nil))
     (insert (format "\n  [%s] %s" (or (plist-get item :status) "pending")
                     (or (plist-get item :content) "")))))
 
 (defun arc-chat--print (entry)
-  "Print ENTRY at point; the ewoc pretty-printer."
-  (let ((start (point))
-        (text (or (plist-get entry :text) "")))
+  "Print ENTRY at point; the ewoc pretty-printer.
+An error while drawing leaves a one-line stand-in, so the node is always
+whole and later updates of the entry can draw it properly."
+  (let ((start (point)))
+    (condition-case err
+        (arc-chat--draw entry)
+      (error
+       (delete-region start (point))
+       (insert (propertize (format "[could not draw this entry: %s]"
+                                   (error-message-string err))
+                           'face 'error))))
+    (put-text-property start (point) 'arc-entry-id (plist-get entry :id))))
+
+(defun arc-chat--draw (entry)
+  "Insert the text of ENTRY at point, by type."
+  (let ((text (or (plist-get entry :text) "")))
     (pcase (plist-get entry :type)
       ('user (insert (propertize (string-trim-right text) 'face 'bold)))
       ('agent (arc-chat--insert-text text))
@@ -173,8 +212,7 @@ starts at the first hunk and the entry's path is put in its place."
       ('plan (arc-chat--insert-plan entry))
       ('permission (arc-chat--insert-permission entry))
       ('conflict (insert (format "%s conflict" (or (plist-get entry :path) ""))))
-      (_ (insert (format "%S" entry))))
-    (put-text-property start (point) 'arc-entry-id (plist-get entry :id))))
+      (_ (insert (format "%S" entry))))))
 
 (defun arc-chat--seal (from)
   "Make the transcript from FROM up to the prompt `read-only'.
@@ -189,10 +227,13 @@ The newlines the ewoc adds between nodes are part of the range."
 ;;;; Header
 
 (defun arc-chat--header ()
-  "Return the header line: backend, then status."
-  (let ((s arc-chat--session))
-    (format " %s · %s" (arc-backend-name (arc-session-backend s))
-            (arc-session-status s))))
+  "Return the header line: backend, status and, when it has one, mode."
+  (let* ((s arc-chat--session)
+         (backend (arc-session-backend s)))
+    (string-join (delq nil (list (arc-backend-name backend)
+                                 (symbol-name (arc-session-status s))
+                                 (arc-backend-mode backend s)))
+                 " · ")))
 
 ;;;; Events
 
@@ -203,12 +244,25 @@ The newlines the ewoc adds between nodes are part of the range."
     (puthash (plist-get entry :id) node arc-chat--nodes)
     (arc-chat--seal (ewoc-location node))))
 
+(defun arc-chat--node-end (start)
+  "Return the end of the entry text that begins at START."
+  (or (next-single-property-change start 'arc-entry-id nil arc-chat--prompt-start)
+      arc-chat--prompt-start))
+
 (defun arc-chat--redraw (entry)
-  "Redraw only the node of ENTRY."
+  "Redraw only the node of ENTRY, keeping point's offset inside it.
+`ewoc-invalidate' deletes and reinserts the text, which would otherwise
+send the reader's point to the node start on every streamed chunk."
   (when-let* ((node (gethash (plist-get entry :id) arc-chat--nodes)))
-    (let ((inhibit-read-only t))
+    (let* ((inhibit-read-only t)
+           (start (ewoc-location node))
+           (end (arc-chat--node-end start))
+           (offset (and (<= start (point) end) (- (point) start))))
       (ewoc-invalidate arc-chat--ewoc node)
-      (arc-chat--seal (ewoc-location node)))))
+      (arc-chat--seal (ewoc-location node))
+      (when offset
+        (goto-char (min (+ (ewoc-location node) offset)
+                        (arc-chat--node-end (ewoc-location node))))))))
 
 (defun arc-chat--handle (event entry)
   "Update this buffer for session EVENT and ENTRY."
@@ -314,6 +368,7 @@ The newlines the ewoc adds between nodes are part of the range."
         (setq arc-chat--session session
               arc-chat--nodes (make-hash-table)
               arc-chat--open (make-hash-table)
+              arc-chat--fence-cache (make-hash-table :test #'equal)
               arc-chat--ewoc (ewoc-create
                               #'arc-chat--print nil
                               "─── prompt: C-c C-c send, C-c C-s steer, C-c C-k cancel ───\n"))

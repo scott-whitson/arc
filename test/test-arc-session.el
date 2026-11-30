@@ -28,6 +28,10 @@
   "Return the texts prompted to backend B, oldest first."
   (mapcar #'cadr (arc-test-backend-methods b 'prompt)))
 
+(ert-deftest ases-a-backend-without-modes-reports-none ()
+  (ases--with-session (b s)
+    (should-not (arc-backend-mode b s))))
+
 (ert-deftest ases-create-runs-the-created-event ()
   (ases--with-session (b s)
     (should (equal (ases--names) '(created)))

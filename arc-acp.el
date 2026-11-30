@@ -133,6 +133,9 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
 (cl-defmethod arc-backend-name ((backend arc-acp-backend))
   (arc-acp-backend-name backend))
 
+(cl-defmethod arc-backend-mode ((_backend arc-acp-backend) session)
+  (plist-get (arc-acp--get session :mode) :currentModeId))
+
 (cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
   (let* ((project (arc-session-project session))
          (default-directory (if (file-directory-p project)
@@ -352,7 +355,11 @@ which is where a reader expects it."
                                    (arc-acp--payload update))
        (arc-session-add-entry session (cons :type (cons 'plan (arc-acp--payload update))))))
     ("available_commands_update" (arc-acp--put session :commands update))
-    ("current_mode_update" (arc-acp--put session :mode update))))
+    ("current_mode_update"
+     (arc-acp--put session :mode update)
+     ;; The model has no mode event.  `status-changed' with the status
+     ;; unchanged makes the chat buffer redraw its header.
+     (arc-session--run session 'status-changed))))
 
 (defun arc-acp--notification (session method params)
   "Handle the agent's notification METHOD with PARAMS for SESSION."

@@ -63,6 +63,10 @@ This is the only way other code learns of session changes.")
   "Answer REQUEST, opaque to the model, with CHOICE: allow, always or deny.")
 (cl-defgeneric arc-backend-stop (backend session)
   "Shut down SESSION's agent.")
+(cl-defgeneric arc-backend-mode (backend session)
+  "Return SESSION's current agent mode as a string, or nil when it has none."
+  (ignore backend session)
+  nil)
 (cl-defgeneric arc-backend-resume (backend session)
   "Reattach SESSION to an agent that already ran it."
   (ignore session)
