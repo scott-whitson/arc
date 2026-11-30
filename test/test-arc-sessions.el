@@ -69,5 +69,120 @@
       (when (buffer-live-p buf) (kill-buffer buf))
       (delete-directory dir t))))
 
+;;; The sessions pane
+
+(defmacro asp-with-sessions (specs &rest body)
+  "Run BODY with fresh sessions made from SPECS, each (VAR PROJECT STATUS CREATED).
+`arc-session-events-functions' is empty, so the pane is not subscribed."
+  (declare (indent 1))
+  `(let ((arc-session--registry (make-hash-table :test #'equal))
+         (arc-session-events-functions nil)
+         (backend (make-arc-test-backend)))
+     (let ,(mapcar (lambda (spec)
+                     `(,(nth 0 spec)
+                       (let ((s (arc-session-create backend ,(nth 1 spec)
+                                                    ,(symbol-name (nth 0 spec)))))
+                         (setf (arc-session-status s) ',(nth 2 spec)
+                               (arc-session-created s) ,(nth 3 spec))
+                         s)))
+                   specs)
+       ,@body)))
+
+(defun asp-ids ()
+  "Return the pane's row ids with sessions shown by title."
+  (mapcar (lambda (row) (if (arc-session-p (car row))
+                            (arc-session-title (car row))
+                          (car row)))
+          (arc-sessions--rows)))
+
+(ert-deftest asp-rows-put-needs-you-first ()
+  (asp-with-sessions ((a "/p/" idle 1.0) (b "/p/" needs-you 0.5)
+                      (c "/p/" working 2.0) (d "/q/" idle 9.0)
+                      (e "/r/" needs-you 0.1))
+    (should (equal (asp-ids) '("/p/" "b" "c" "a" "/r/" "e" "/q/" "d")))))
+
+(ert-deftest asp-rows-group-by-project ()
+  (asp-with-sessions ((a "/p/" idle 1.0) (b "/q/" idle 2.0) (c "/p" done 3.0))
+    (should (equal (asp-ids) '("/p/" "c" "a" "/q/" "b")))
+    (let ((row (car (cdr (arc-sessions--rows)))))
+      (should (equal (aref (cadr row) 0) "✓"))
+      (should (equal (aref (cadr row) 2) "test")))))
+
+(ert-deftest asp-a-status-change-refreshes-the-pane ()
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (unwind-protect
+        (save-window-excursion
+          (arc-sessions)
+          (with-current-buffer arc-sessions--buffer-name
+            (should (string-match-p "○" (buffer-string))))
+          (arc-session-set-status a 'needs-you)
+          (arc-session-set-status a 'working)
+          (arc-session-set-status a 'needs-you)
+          ;; Batch Emacs is never idle, so run the pending timer by hand.
+          ;; Three events must have armed exactly one.
+          (should (timerp arc-sessions--timer))
+          (should (= 1 (cl-count #'arc-sessions--refresh timer-idle-list
+                                 :key #'timer--function)))
+          (timer-event-handler arc-sessions--timer)
+          (should-not arc-sessions--timer)
+          (with-current-buffer arc-sessions--buffer-name
+            (should (string-match-p "◐" (buffer-string))))
+          (with-current-buffer arc-sessions--buffer-name
+            (should-not (string-match-p "○" (buffer-string)))))
+      (when (get-buffer arc-sessions--buffer-name)
+        (kill-buffer arc-sessions--buffer-name))
+      (should-not (memq 'arc-sessions--on-event arc-session-events-functions)))))
+
+(ert-deftest asp-a-hook-error-does-not-propagate ()
+  (cl-letf (((symbol-function 'run-with-idle-timer)
+             (lambda (&rest _) (error "boom"))))
+    (let ((arc-sessions--timer nil))
+      (arc-sessions--on-event nil 'created nil))))
+
+(ert-deftest asp-ret-opens-the-session-buffer ()
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (let (chat)
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (arc-sessions)
+            (with-current-buffer arc-sessions--buffer-name
+              (goto-char (point-min))
+              (arc-sessions-open)   ; on the heading: nothing happens
+              (forward-line 1)
+              (should (eq (tabulated-list-get-id) a))
+              (arc-sessions-open))
+            (setq chat (arc-chat-buffer a))
+            (should chat)
+            (should (eq (window-buffer (selected-window)) chat))
+            (should-not (window-parameter (selected-window) 'window-side)))
+        (when (get-buffer arc-sessions--buffer-name)
+          (kill-buffer arc-sessions--buffer-name))
+        (when (buffer-live-p chat) (kill-buffer chat))))))
+
+(ert-deftest asp-running-it-again-hides-the-pane ()
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (save-window-excursion
+      (arc-sessions)
+      (should (get-buffer-window arc-sessions--buffer-name))
+      (arc-sessions)
+      (should-not (get-buffer-window arc-sessions--buffer-name)))
+    (kill-buffer arc-sessions--buffer-name)))
+
+(ert-deftest asn-a-missing-project-directory-is-refused ()
+  (let ((arc-session--registry (make-hash-table :test #'equal))
+        (arc-session-backends '(("pi" "p")))
+        (arc-session-default-backend "pi")
+        (gone (expand-file-name "asn-no-such-dir/" temporary-file-directory)))
+    (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+              ((symbol-function 'read-directory-name) (lambda (&rest _) gone))
+              ((symbol-function 'read-string)
+               (lambda (_prompt default &rest _) default)))
+      (should (string-match-p "asn-no-such-dir"
+                              (error-message-string
+                               (should-error (arc-session-new)
+                                             :type 'user-error))))
+      (should-not (arc-session-all)))))
+
 (provide 'test-arc-sessions)
 ;;; test-arc-sessions.el ends here
