@@ -18,5 +18,30 @@ cleans up unconditionally, regardless of how BODY exits."
        (arc-close-db)
        (delete-directory arc-db-directory t))))
 
+(defconst arc-test--dir (file-name-directory (or load-file-name buffer-file-name))
+  "Directory holding the test helpers and the fake agent.")
+
+(defun arc-test-fake-agent (scenario-file log-file)
+  "Return the command list that runs the fake ACP agent on SCENARIO-FILE.
+The agent appends each message it receives to LOG-FILE; see
+test/fake-acp-agent.el for the scenario format."
+  (list (expand-file-name invocation-name invocation-directory)
+        "-Q" "-batch"
+        "-l" (expand-file-name "fake-acp-agent.el"
+                               arc-test--dir)
+        scenario-file log-file))
+
+(defun arc-test-fake-log (log-file)
+  "Return the message plists the fake agent logged to LOG-FILE, in order."
+  (when (file-exists-p log-file)
+    (with-temp-buffer
+      (insert-file-contents log-file)
+      (goto-char (point-min))
+      (let (msgs)
+        (condition-case nil
+            (while t (push (read (current-buffer)) msgs))
+          (end-of-file nil))
+        (nreverse msgs)))))
+
 (provide 'arc-test-helpers)
 ;;; arc-test-helpers.el ends here
