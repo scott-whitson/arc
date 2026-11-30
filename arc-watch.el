@@ -114,7 +114,7 @@ planned question here, so the two cannot disagree."
         (best nil)
         (best-length -1))
     (dolist (cell arc-collection-directory-alist)
-      (let* ((dir (file-name-as-directory (expand-file-name (cdr cell))))
+      (let* ((dir (file-name-as-directory (expand-file-name (arc-collection-resolve-directory (cdr cell)))))
              (len (length dir)))
         (when (and (> len best-length) (string-prefix-p dir path))
           (setq best (car cell) best-length len))))

@@ -86,7 +86,6 @@
 (require 'cl-lib)
 (require 'llm)
 (require 'arc-db)
-(require 'arc-session)
 (require 'arc-source-file)
 (require 'arc-source-org)
 (require 'arc-source-nixopt)
@@ -426,7 +425,7 @@ see)."
                        ".pi/agent/npm/node_modules/pi-intercom/skills" (getenv "HOME")))
     ("pi-subagents" . ,(expand-file-name
                         ".pi/agent/npm/node_modules/pi-subagents/skills" (getenv "HOME")))
-    ("sessions"    . ,arc-session-directory)
+    ("sessions"    . arc-session-directory)
     ("mail"        . ,(expand-file-name ".mail" (getenv "HOME"))))
   "Map a collection name to the directory it indexes.
 Derived from $HOME -- never hardcode an absolute home path here.
@@ -463,18 +462,29 @@ sessions/ and sessions-archive/.  Those are excluded by the collection's
 own ignore file; see the comment there for why, and for what to do if
 you disagree.
 
-`sessions' is the directory `arc-session-directory' defaults to: the
-transcripts `arc-session-save' writes.  It is planned but, like every
-collection, enabled only through `arc-enabled-collections'.
+`sessions' names the variable `arc-session-directory' rather than its
+value, so a later change of that setting is followed; see
+`arc-collection-directory'.  It holds the transcripts `arc-session-save'
+writes.  It is planned but, like every collection, enabled only through
+`arc-enabled-collections'.  Those are verbatim session transcripts, which
+can contain secrets an agent printed, and enabling the collection makes
+them searchable by every agent through `arc mcp'.
 
 `mail' is configured but deliberately absent from `arc-index-plan'.
 Indexing mail should be something the operator turns on, not something
 that happens because a default changed."
-  :type '(alist :key-type string :value-type directory) :group 'arc)
+  :type '(alist :key-type string :value-type (choice directory variable))
+  :group 'arc)
+
+(defun arc-collection-resolve-directory (value)
+  "Return VALUE, an entry of `arc-collection-directory-alist', as a directory.
+A symbol names a variable and is read now, not when the alist was built."
+  (if (and value (symbolp value)) (symbol-value value) value))
 
 (defun arc-collection-directory (name)
   "Return the directory NAME indexes, or signal if it is not configured."
-  (or (alist-get name arc-collection-directory-alist nil nil #'equal)
+  (or (arc-collection-resolve-directory
+       (alist-get name arc-collection-directory-alist nil nil #'equal))
       (error "arc: no directory configured for collection %S" name)))
 
 (defcustom arc-index-plan
@@ -1489,7 +1499,8 @@ source with chunks when read; FLOOR-P is non-nil when
 `arc-freshness-unindexed-probe-max' stopped the reading early, so
 CONFIRMED is a lower bound.  Return nil when NAME has no configured,
 existing directory -- there is then nothing to compare against."
-  (let ((dir (alist-get name arc-collection-directory-alist nil nil #'equal)))
+  (let ((dir (arc-collection-resolve-directory
+              (alist-get name arc-collection-directory-alist nil nil #'equal))))
     (when (and (memq chunker '(file org)) dir (file-directory-p dir))
       (let ((confirmed 0) (probed 0) (floor nil))
         (catch 'done

@@ -41,11 +41,15 @@
 (require 'cl-lib)
 (require 'arc-config)
 (require 'arc-db)
-(require 'xdg)
 (require 'subr-x)
 
+;; STALE is non-nil while ENTRIES do not hold the whole conversation: a
+;; session registered from the store has none, and one being replayed has
+;; had them cleared.  Saving then would overwrite the transcript with less
+;; than it holds, so `arc-session-save' leaves the file alone.
 (cl-defstruct (arc-session (:constructor arc-session--make))
-  id backend backend-id project title status entries queue permissions state created)
+  id backend backend-id project title status entries queue permissions state created
+  stale)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -78,12 +82,6 @@ speak ACP on its standard input and output."
   "Name, in `arc-session-backends', of the agent a new session uses.
 `arc-session-project-backends' overrides it per project."
   :type 'string
-  :group 'arc)
-
-(defcustom arc-session-directory (expand-file-name "arc/sessions" (xdg-data-home))
-  "Directory holding one markdown transcript per session, named ID.md.
-It is created on the first save.  The `sessions' collection indexes it."
-  :type 'directory
   :group 'arc)
 
 (defvar arc-session-backend-resolver nil
@@ -320,11 +318,13 @@ directory is atomic."
       (condition-case err
           (progn (write-region (arc-session--transcript session) nil tmp nil 'silent)
                  (rename-file tmp file t))
-        (error (delete-file tmp) (signal (car err) (cdr err)))))))
+        (error (ignore-errors (delete-file tmp)) (signal (car err) (cdr err)))))))
 
 (defun arc-session-save (session)
   "Upsert SESSION's row and rewrite its transcript.
-`created' is kept on an update; everything else is current."
+`created' is kept on an update; everything else is current.  The
+transcript is not rewritten while the session is `stale': the file then
+holds more than memory does."
   (sqlite-execute
    (arc-db)
    (format "INSERT INTO sessions (id, backend, backend_id, project, title, status, created, updated)
@@ -342,7 +342,8 @@ ON CONFLICT (id) DO UPDATE SET backend = excluded.backend,
            (arc--sql-quote (arc-session-title session))
            (arc--sql-quote (arc-session-status session))
            (arc-session-created session) (float-time)))
-  (arc-session--write-transcript session))
+  (unless (arc-session-stale session)
+    (arc-session--write-transcript session)))
 
 (defun arc-session--persist (session event _entry)
   "Hook function: save SESSION when EVENT leaves it at rest.
@@ -370,7 +371,7 @@ FROM sessions;"))
           (let ((session (arc-session--make
                           :id id :backend (funcall arc-session-backend-resolver backend)
                           :backend-id backend-id :project project :title title
-                          :status 'done :created created)))
+                          :status 'done :created created :stale t)))
             (puthash id session arc-session--registry)
             (arc-session--run session 'created))
         (error (message "arc-session: skipping stored session %s: %s"

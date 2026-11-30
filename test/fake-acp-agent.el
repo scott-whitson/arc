@@ -9,7 +9,9 @@
 ;; SCENARIO is a file holding one plist:
 ;;
 ;;   (:capabilities (:loadSession t)   ; initialize result agentCapabilities
-;;    :turns (STEPS ...))              ; one list of steps per session/prompt
+;;    :turns (STEPS ...)               ; one list of steps per session/prompt
+;;    :load-updates (UPDATE ...)       ; sent before session/load is answered
+;;    :load-exit CODE)                 ; exit on session/load instead of answering
 ;;
 ;; A step is one of
 ;;   (:update PARAMS-UPDATE)       session/update notification
@@ -80,7 +82,14 @@
       (fake-acp--send `(:id ,id :result
                             (:protocolVersion 1 :agentCapabilities
                                               ,(plist-get fake-acp--scenario :capabilities)))))
-     ((member method '("session/new" "session/load"))
+     ((and (equal method "session/load") (plist-get fake-acp--scenario :load-exit))
+      (kill-emacs (plist-get fake-acp--scenario :load-exit)))
+     ((equal method "session/load")
+      (dolist (update (plist-get fake-acp--scenario :load-updates))
+        (fake-acp--send `(:method "session/update"
+                                  :params (:sessionId "fake-1" :update ,update))))
+      (fake-acp--send `(:id ,id :result nil)))
+     ((equal method "session/new")
       (fake-acp--send `(:id ,id :result (:sessionId "fake-1"))))
      ((equal method "session/prompt")
       (setq fake-acp--cancelled nil)

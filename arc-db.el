@@ -9,6 +9,7 @@
 
 (require 'sqlite)
 (require 'cl-lib)
+(require 'xdg)
 (require 'json)
 (require 'seq)
 
@@ -43,6 +44,14 @@
 			       (file-name-concat
 				user-emacs-directory "arc"))
   "Directory for arc database."
+  :type 'directory
+  :group 'arc)
+
+(defcustom arc-session-directory (expand-file-name "arc/sessions" (xdg-data-home))
+  "Directory holding one markdown transcript per session, named ID.md.
+It is created on the first save.  The `sessions' collection indexes it.
+It is defined here, beside the other storage locations, so the index can
+name it without loading the session layer."
   :type 'directory
   :group 'arc)
 

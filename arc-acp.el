@@ -223,7 +223,10 @@ live."
         (arc-acp--kill session)
         (arc-session-set-status session 'done)
         (arc-acp--show-transcript session))
-    (setf (arc-session-entries session) nil)
+    ;; Stale until the replay is whole: a save before then would replace
+    ;; the stored transcript with the part replayed so far.
+    (setf (arc-session-entries session) nil
+          (arc-session-stale session) t)
     (jsonrpc-async-request
      (arc-acp--get session :conn) "session/load"
      (list :sessionId (arc-session-backend-id session)
@@ -232,7 +235,9 @@ live."
      :timeout arc-acp--startup-timeout
      :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
      :error-fn (arc-acp--startup-error session "session/load")
-     :success-fn (lambda (_result) (arc-session-turn-ended session nil)))))
+     :success-fn (lambda (_result)
+                   (setf (arc-session-stale session) nil)
+                   (arc-session-turn-ended session nil)))))
 
 (cl-defmethod arc-backend-resume ((backend arc-acp-backend) session)
   ;; `starting' makes a prompt sent meanwhile wait in the queue.

@@ -260,9 +260,14 @@ newest session; inside a project `needs-you' comes first, then newest."
   (if-let* ((window (get-buffer-window arc-sessions--buffer-name)))
       (delete-window window)
     (let ((buffer (get-buffer-create arc-sessions--buffer-name)))
+      ;; A failure is reported and the pane drawn anyway; `--loaded' stays
+      ;; nil so the next call tries again.
       (unless arc-sessions--loaded
-        (setq arc-sessions--loaded t)
-        (arc-session-load-stored))
+        (condition-case err
+            (progn (arc-session-load-stored)
+                   (setq arc-sessions--loaded t))
+          (error (message "arc-sessions: could not load stored sessions: %s"
+                          (error-message-string err)))))
       (with-current-buffer buffer
         (unless (derived-mode-p 'arc-sessions-mode) (arc-sessions-mode))
         (tabulated-list-print t))

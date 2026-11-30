@@ -65,7 +65,8 @@ and all three are planned rather than configured and forgotten."
 (ert-deftest acl-no-collection-hardcodes-a-home-path ()
   "This repo is public; every path derives from $HOME."
   (dolist (cell arc-collection-directory-alist)
-    (should (string-prefix-p (expand-file-name "~") (cdr cell)))))
+    (should (string-prefix-p (expand-file-name "~")
+                     (arc-collection-resolve-directory (cdr cell))))))
 
 (ert-deftest acl-scope-presets-name-only-planned-collections ()
   "A preset naming a collection outside `arc-index-plan' matches nothing

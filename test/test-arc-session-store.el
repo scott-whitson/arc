@@ -121,6 +121,113 @@ Return (SESSION . LOG-FILE)."
           (when-let* ((b (get-file-buffer (arc-session-file s)))) (kill-buffer b))
           (arc-session-end s))))))
 
+;;; Resume with the save hook on.  The earlier resume tests run without it,
+;; which is how a resume emptying the transcript went unseen.
+
+(defun ass--stored-and-reloaded (backend scenario-plist)
+  "Save a session on BACKEND, forget it, and reload it from the store.
+BACKEND's command is replaced to run the fake agent on SCENARIO-PLIST.
+Return (SESSION . LOG-FILE); the session came from `arc-session-load-stored'."
+  (let* ((log (make-temp-file "ass-log"))
+         (scenario (make-temp-file "ass-scn"))
+         (s (ass--session backend)))
+    (with-temp-file scenario (prin1 scenario-plist (current-buffer)))
+    (when (arc-acp-backend-p backend)
+      (setf (arc-acp-backend-command backend)
+            (or (plist-get scenario-plist :command)
+                (arc-test-fake-agent scenario log))))
+    (arc-session-save s)
+    (clrhash arc-session--registry)
+    (let ((arc-session-backend-resolver (lambda (_name) backend)))
+      (arc-session-load-stored))
+    (cons (arc-session-get (arc-session-id s)) log)))
+
+(defun ass--file-text (session)
+  (with-temp-buffer (insert-file-contents (arc-session-file session)) (buffer-string)))
+
+(defmacro ass--with-persisting-store (&rest body)
+  (declare (indent 0))
+  `(ass--with-store
+     (save-window-excursion
+       (let ((arc-session-events-functions (list #'arc-session--persist)))
+         ,@body))))
+
+(defun ass--cleanup (s)
+  (when-let* ((b (get-file-buffer (arc-session-file s)))) (kill-buffer b))
+  (ignore-errors (arc-session-end s)))
+
+(ert-deftest ass-resume-without-loadsession-keeps-the-transcript ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession :json-false)))))
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (get-file-buffer (arc-session-file s))))
+            (should (string-match-p "hello agent" (ass--file-text s))))
+        (ass--cleanup s)))))
+
+(ert-deftest ass-a-failed-session-load-keeps-the-transcript ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession t) :load-exit 3))))
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (eq 'failed (arc-session-status s))))
+            (should (string-match-p "hello agent" (ass--file-text s)))
+            (should (equal '("failed") (car (sqlite-select (arc-db) "SELECT status FROM sessions;")))))
+        (ass--cleanup s)))))
+
+(ert-deftest ass-a-spawn-failure-on-resume-keeps-the-transcript ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:command ("/nonexistent/agent")))))
+      (unwind-protect
+          (progn
+            (arc-backend-resume (arc-session-backend s) s)
+            (should (eq 'failed (arc-session-status s)))
+            (should (string-match-p "hello agent" (ass--file-text s))))
+        (ass--cleanup s)))))
+
+(ert-deftest ass-a-replay-rebuilds-and-rewrites-the-transcript ()
+  (ass--with-persisting-store
+    (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
+                             (make-arc-acp-backend :name "fake")
+                             '(:capabilities (:loadSession t)
+                               :load-updates
+                               ((:sessionUpdate "user_message_chunk"
+                                 :content (:type "text" :text "replayed question"))
+                                (:sessionUpdate "agent_message_chunk"
+                                 :content (:type "text" :text "replayed answer")))))))
+      (unwind-protect
+          (progn
+            (should (arc-session-stale s))
+            (arc-backend-resume (arc-session-backend s) s)
+            (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
+            (should-not (arc-session-stale s))
+            (let ((text (ass--file-text s)))
+              (should (string-match-p "replayed question" text))
+              (should (string-match-p "replayed answer" text))))
+        (ass--cleanup s)))))
+
+(ert-deftest ass-the-pane-survives-a-failed-load-and-retries ()
+  (ass--with-store
+    (save-window-excursion
+      (let ((arc-sessions--loaded nil))
+        (unwind-protect
+            (progn
+              (cl-letf (((symbol-function 'arc-session-load-stored)
+                         (lambda () (error "database is locked"))))
+                (arc-sessions))
+              (should (get-buffer arc-sessions--buffer-name))
+              (should-not arc-sessions--loaded))
+          (when (get-buffer arc-sessions--buffer-name)
+            (kill-buffer arc-sessions--buffer-name)))))))
+
 (ert-deftest ass-opening-a-done-session-resumes-it-or-fails-it-with-a-notice ()
   "The stub backend cannot resume, so RET leaves the session failed, saying why."
   (ass--with-store
@@ -134,10 +241,25 @@ Return (SESSION . LOG-FILE)."
                                 (plist-get (arc-session-last-entry s 'notice) :text)))
         (when-let* ((b (arc-chat-buffer s))) (kill-buffer b))))))
 
+(ert-deftest aidx-the-sessions-directory-is-read-when-used ()
+  (let ((other (make-temp-file "ass-other" t)))
+    (unwind-protect
+        (let ((arc-session-directory other))
+          (should (equal other (arc-collection-directory "sessions"))))
+      (delete-directory other t))))
+
+(ert-deftest aidx-loading-the-index-does-not-load-the-session-layer ()
+  (with-temp-buffer
+    (call-process (expand-file-name invocation-name invocation-directory) nil t nil
+                  "-Q" "-batch" "-L" ass-root
+                  "--eval" "(progn (require 'package) (package-initialize))"
+                  "--eval" "(require 'arc-index)"
+                  "--eval" "(princ (if (featurep 'arc-session) \"loaded\" \"clean\"))")
+    (should (equal "clean" (car (last (split-string (buffer-string) "\n" t)))))))
+
 (ert-deftest aidx-the-sessions-collection-is-planned-but-not-enabled ()
   (should (equal 'file (alist-get "sessions" arc-index-plan nil nil #'equal)))
-  (should (equal arc-session-directory
-                 (alist-get "sessions" arc-collection-directory-alist nil nil #'equal)))
+  (should (equal arc-session-directory (arc-collection-directory "sessions")))
   (should-not (member "sessions" arc-enabled-collections)))
 
 (provide 'test-arc-session-store)
