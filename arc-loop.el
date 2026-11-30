@@ -412,9 +412,27 @@ different package than CI builds."
     (list :status (if (and (zerop status) (not (string-match-p "Warning:" out))) "pass" "fail")
           :output out)))
 
+(defconst arc-loop-failures-limit 10
+  "Failing tests recorded from a suite run before the list is cut.
+A note is read by whoever decides what to do next; ten names say whether this
+is one mistake or a broken tree, and the hundredth name does not.")
+
+(defun arc-loop--test-failures (output)
+  "Return the FAILED lines of a `test/run.sh' OUTPUT, at most the limit.
+Its own function so it can be tested without running a suite.  The gate used
+to read its suite output only through `arc-loop--tail', which keeps the last
+few thousand characters, so a suite that failed early was exactly the case
+that went unrecorded: `test-arc-search-consult' failed thirty lines from the
+end of a 52-suite run, the journal kept only the summary line, and the reason
+had to be reproduced by hand."
+  (seq-take (seq-filter (lambda (line) (string-match-p "\\`[ \t]*FAILED" line))
+                        (split-string (or output "") "\n"))
+            arc-loop-failures-limit))
+
 (defun arc-loop--test-gate (scratch)
-  "Run the package's own suite inside SCRATCH.  Return :status and :summary.
-Sandboxed, with the network -- see `arc-loop--sandbox'.
+  "Run the package's own suite inside SCRATCH.
+Return :status, :summary, :failures and :output.  Sandboxed, with the network
+-- see `arc-loop--sandbox'.
 `test/run.sh' rather than a reimplementation: it already byte-compiles
 everything, runs every suite, and fails when a suite opens the operator's
 real database.  Reusing it means the gate and CI cannot drift apart.
@@ -424,6 +442,11 @@ Interrupting it is C-g; a hung gate is a candidate worth discarding."
                       (list (executable-find "bash")
                             (expand-file-name "test/run.sh" scratch))))
          (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd)))
+         ;; The failing names are taken from the WHOLE output while :output
+         ;; stays a tail: a suite that fails early is otherwise discarded
+         ;; along with the text that names it.
+         (failures (arc-loop--test-failures
+                    (with-current-buffer buf (buffer-string))))
          (out (arc-loop--tail buf 4000))
          (summary (car (last (seq-filter (lambda (line)
                                            (string-match-p "arc test summary" line))
@@ -431,6 +454,7 @@ Interrupting it is C-g; a hung gate is a candidate worth discarding."
     (kill-buffer buf)
     (list :status (if (zerop status) "pass" "fail")
           :summary (or summary (format "no summary line; exit %s" status))
+          :failures failures
           :output out)))
 
 ;;; The score gate -----------------------------------------------------------
@@ -828,7 +852,14 @@ accepted CODE candidate has no installer yet, and its note says so."
         (let ((g (arc-loop--test-gate scratch)))
           (setq test (plist-get g :status))
           (unless (equal test "pass")
-            (setq status "gated-out" note (plist-get g :summary))
+            ;; The summary says a suite failed; the names say which, which is
+            ;; the difference between a note somebody can act on and one they
+            ;; have to reproduce.
+            (setq status "gated-out"
+                  note (if (plist-get g :failures)
+                           (format "%s\n%s" (plist-get g :summary)
+                                   (string-join (plist-get g :failures) "\n"))
+                         (plist-get g :summary)))
             (cl-return-from gate))))
       (let* ((base-cache (arc-loop--cache-file class candidate :baseline))
              (cand-cache (arc-loop--cache-file class candidate))

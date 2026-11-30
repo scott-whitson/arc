@@ -568,5 +568,30 @@ operator's configuration file only through an explicit bind and ARC_CONFIG."
       (should-not (member arc-config-file args))
       (should-not (member "ARC_CONFIG" args)))))
 
+(ert-deftest alo-the-failing-tests-are-named-from-the-whole-suite-output ()
+  "The gate read its suite output through a tail, so an early failure was
+thrown away with the text that named it: `test-arc-search-consult' failed
+thirty lines from the end of a 52-suite run and the journal kept only the
+summary line.  This is that text, and the fix is that the names come from the
+whole output."
+  (let ((log (mapconcat #'identity
+                        '("== test/test-arc-search-consult.el"
+                          "Running 10 tests (selector t)"
+                          "   FAILED   1/10  asx-visits-the-best-matched-line (0.000068 sec) at test/test-arc-search-consult.el:145"
+                          "   passed   2/10  asx-candidates-are-tagged-with-the-arm (0.027386 sec)"
+                          "   FAILED   3/10  asx-another-thing (0.1 sec) at test/test-arc-search-consult.el:9"
+                          "arc test summary: 656 test(s) run across 52 suite(s), exit 1")
+                        "\n")))
+    (let ((failures (arc-loop--test-failures log)))
+      (should (= 2 (length failures)))
+      (should (string-match-p "asx-visits-the-best-matched-line" (car failures)))
+      (should (string-match-p "asx-another-thing" (cadr failures)))
+      (should-not (string-match-p "passed" (mapconcat #'identity failures "\n"))))
+    (should-not (arc-loop--test-failures "arc test summary: 656 test(s) run, exit 0"))
+    (should-not (arc-loop--test-failures nil))
+    (let ((many (mapconcat (lambda (n) (format "   FAILED   %d/99  t%d" n n))
+                           (number-sequence 1 30) "\n")))
+      (should (= arc-loop-failures-limit (length (arc-loop--test-failures many)))))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
