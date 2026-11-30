@@ -2,24 +2,43 @@
 
 This is the plan for making ARC the place where the agentic workflows on rafik
 and whistle meet. The evidence behind it is in
-[`2026-11-29-review-findings.md`](2026-11-29-review-findings.md). Nothing in
-this document has been implemented.
+[`2026-11-29-review-findings.md`](2026-11-29-review-findings.md).
+
+## Status (2026-11-30)
+
+| Phase | State | Where |
+|---|---|---|
+| 0: protect what exists | Done | `acda83a` |
+| 1: fix `arc-agent` and the gate | Done | `2e0e980`, then `7d4d257`, `74f86a5`, `8643d33`, `edd281a` |
+| 2: make the contract explicit | Done | `e119ea2`, config file in `arc-config.el` |
+| 3: make CI prove it | Done; CI not yet seen green on GitHub | `0d56b96`, `1078862` |
+| 4: the read path (option B) | Done, except the whistle latency measurement | `db10404`; unit in `~/dotfiles/home/scott/default.nix` |
+| 5: merge the crew | Not started | |
+| 6: per-host index, serving | Serving settled (llama.cpp on rafik); per-host plan not started | `046bc00`, `2a64959` |
+| 7: one registry in dotfiles | Not started | |
+| 8: deletions and structure | Not started | |
+
+The phase sections below are the plan as written. Where a decision changed, the
+decision table and phase 6 say so; the rest of the text was not rewritten.
 
 ## Decisions on record
 
-Scott settled these on 2026-11-29.
+Scott settled 2 to 5 on 2026-11-29. Decision 4 was reversed on 2026-11-30, and
+1 and 6 were settled the same day.
 
 | # | Question | Decision |
 |---|---|---|
+| 1 | Read path | Option B, a dedicated `arc` daemon. Built as `arc-serve.el` and `arc-serve.service`. `bin/arc` defaults to its socket. |
 | 2 | How the crew relates to ARC | agent-shell-crew merges into ARC. |
 | 3 | Hosts | One index per host. |
-| 4 | Model serving | Take the pragmatic route, with Ollama preferred over llama.cpp. See the open question in phase 6. |
-| 5 | `arc-agent` | Fix the seven findings. |
+| 4 | Model serving | llama.cpp (gonk) on rafik, Ollama retired there. Reversed from "prefer Ollama": see phase 6. |
+| 5 | `arc-agent` | Fix the seven findings. Done. |
+| 6 | Emacs floor | 30.1. |
+| 7 | Applying a patch from `*arc-agent*` | Only a row whose status is "accepted". Chosen as an assumption during phase 1; reopen if wanted. |
 
-Decision 1, the read path, is still open. The next section is the detail asked
-for.
+The next section records why option B was chosen.
 
-## Open decision: where ARC's read path runs
+## Decided: where ARC's read path runs
 
 ### The problem
 
@@ -236,9 +255,14 @@ Every later phase adds callers, so this comes before them.
 
 ### Phase 4: the read path
 
-Implement the option chosen above. Under B: the serving init, the systemd user
-unit in dotfiles, the socket choice in `bin/arc`, and the 14-client latency
-measurement on whistle.
+Done on rafik: `arc-serve.el` is the serving init, `arc-serve.service` runs it
+as `emacs --fg-daemon=arc` (defined in `~/dotfiles/home/scott/default.nix`), and
+`bin/arc` uses the `arc` socket unless `ARC_SOCKET` names another. The default
+moved on 2026-11-30, after Claude Code's ARC entry, which sets no
+`ARC_SOCKET`, kept reaching the interactive Emacs and failing there.
+
+Still open: the 14-client latency measurement on whistle, which decides whether
+option C is ever needed, and the unit on whistle itself.
 
 ### Phase 5: merge agent-shell-crew into ARC (decision 2)
 
@@ -313,34 +337,30 @@ needs that split written down in `docs/mcp.md`.
 4. Cross-host recall of documents is out of scope. Beliefs already cross hosts
    through `unidex merge`.
 
-**Serving.** The decision as stated is to be pragmatic and to prefer Ollama.
-Read that way, the plan is:
+**Serving (settled 2026-11-30).** The plan first said to prefer Ollama. It was
+reversed on measurement: gonk's `moe` profile (Qwen3-30B-A3B on `ik_llama.cpp`)
+decodes at 25.80 tok/s best-of-2 and 23.8 tok/s sustained
+(`~/projects/gonk/BENCH.md`, `NEXT.md`), and Ollama cannot run the `ik_llama`
+build. On rafik today:
 
-1. Ollama on `:11434` is the one endpoint ARC uses on both hosts. It is a nix
-   system service on both, and whistle has nothing else.
-2. Embeddings stay on Ollama. The swap to gonk's `:8081` held in
-   `emanix-arc.el:59-70` is cancelled. If the Qwen3 embedder is still wanted,
-   serve it from Ollama and confirm first that the Ollama library carries it and
-   that whistle can run it.
-3. `arc-agent` moves to Ollama's OpenAI-compatible endpoint by changing
-   `arc-agent-endpoint` and `arc-agent-model`. The `enable_thinking` field in
-   `arc-agent--request-body` is specific to `llama-server`, so check how Ollama
-   turns thinking off for the same model, and keep the test that guards the
-   boolean encoding.
-4. The `:11435` shim has no remaining purpose and is removed, with unidex
-   distill pointed at `:11434` directly, as it is today.
-5. Gonk stays installed for pi's `gonk` provider until pi's use of it is
-   reviewed.
+| Endpoint | Unit | Serves | Consumers |
+|---|---|---|---|
+| `:8080` | `gonk@moe.service` | Qwen3-30B-A3B | `arc-agent`, pi's `gonk` provider |
+| `:8081` | `gonk-embed.service` | `nomic-embed-text-v1.5` F16 | ARC embeddings, as `:provider openai-compatible` in `~/.config/arc/config.eld` |
+| `:11435` | `ollama-shim.service` | Ollama's `/api/chat` over `:8080` | Built for unidex distill; nothing points at it yet |
 
-**Open question for Scott.** The sentence "I want speed so ollama over llama.cpp"
-reads two ways, and the loop spec says gonk's `moe` profile on `ik_llama` is
-"the only profile that is fast enough to be always on". Ollama runs llama.cpp
-underneath, so for the same model and quantisation it is unlikely to be faster
-than a tuned `ik_llama` build. If speed of the 30B proposer is the goal, measure
-before retiring anything: the same GGUF, the same prompt, tokens per second on
-both servers, on the same power profile. If operational simplicity is the goal,
-the plan above stands as written. Embeddings and small models go to Ollama under
-either reading.
+The embedder stays `nomic-embed-text` at 768 dimensions, the model the stored
+vectors were made with, so no re-embed was needed. Whistle still embeds with
+Ollama's `nomic-embed-text` on CPU; the same model on both hosts is what keeps
+one configuration and one accepted baseline valid for both.
+
+Remaining work here:
+
+1. Point unidex distill at `:11435`. It defaults to `http://127.0.0.1:11434`
+   (`~/projects/unidex/unidex/distill.py:40`), and nothing on rafik answers
+   there since Ollama was stopped, so distill is broken on rafik today.
+2. Write whistle's `config.eld` with the Ollama provider, and key the index plan
+   by host.
 
 ### Phase 7: one registry in dotfiles
 
@@ -386,12 +406,19 @@ These wait because nothing depends on them.
 - **A general agent runtime.** The crew, once merged, is the orchestration.
   `arc-agent` stays a tuner for ARC's own settings.
 
+## Test debt found on 2026-11-30
+
+Three suites in `test/test-arc-tool.el` (`att-stats-reports-*`) index a fixture
+through the configured embedder, which defaults to Ollama on `:11434`. Rafik no
+longer runs Ollama, so they fail there with `plz-curl-error` while CI may pass.
+Several other suites also embed through a live endpoint. The fix is a stub
+embedder in `arc-test-helpers.el` for every suite that is not explicitly an
+integration test.
+
 ## Decisions still needed from Scott
 
-1. The read path: A, B or C. The recommendation is B.
-2. Serving: confirm that Ollama is preferred for the 30B proposer as well, or
-   ask for the tokens-per-second measurement first.
-3. Whether a rejected patch (all gates pass, no measured gain) may be applied
-   from the `*arc-agent*` buffer.
-4. Emacs floor: raise it to 30, or keep 29 and test it.
-5. Whether the crew repository is archived after the merge.
+1. Whether the crew repository is archived after the merge.
+2. Whether to drive pi in agent-shell through `pi-bolt --acp` directly, or keep
+   the current `pi-acp` adapter (installed on rafik, with
+   `PI_ACP_PI_COMMAND=pi-bolt` in `personal.el`). Both work today; the first
+   removes one process and one package.

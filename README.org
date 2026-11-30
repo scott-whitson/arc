@@ -269,8 +269,24 @@ model before indexing:
 ollama pull nomic-embed-text
 #+end_src
 
-Set ~arc-embeddings-provider~ if the machine uses another provider. No
-chat model is installed or contacted by ARC.
+Set ~arc-embeddings-provider~ if the machine uses another provider.
+Retrieval never contacts a chat model; only ~arc-agent-step~ does, at
+~arc-agent-endpoint~.
+
+A llama.cpp ~llama-server~ started with ~--embedding~ also works, through
+its OpenAI-compatible API. The author's machine does this in
+~~/.config/arc/config.eld~ (see [[file:docs/mcp.md][docs/mcp.md]] and
+~arc-config.el~), which every process that loads ARC reads, including
+the ~arc~ serving daemon and the loop's batch gates:
+
+#+begin_src elisp
+(:embedding (:provider openai-compatible :url "http://127.0.0.1:8081/v1/"
+             :model "nomic-embed-text" :size 768))
+#+end_src
+
+Keep ~:model~ the name the stored vectors were recorded under. ARC
+refuses a query whose embedder differs from the recorded one until
+~M-x arc-recalculate-embeddings~ has run.
 
 If the new model has a different embedding dimension, set
 ~arc-embedding-size~ to match and run ~M-x arc-recalculate-embeddings~
