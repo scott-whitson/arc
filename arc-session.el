@@ -227,7 +227,8 @@ The status did not, so nothing is saved."
 
 (defun arc-session-steer (session text)
   "Redirect SESSION's running turn with TEXT.
-Without backend support the turn is cancelled and TEXT is queued first."
+Without backend support the turn is cancelled and TEXT is queued first,
+ahead of the prompts already queued, which are kept."
   (cond
    ((not (memq (arc-session-status session) '(working needs-you)))
     (arc-session-send session text))
@@ -235,7 +236,7 @@ Without backend support the turn is cancelled and TEXT is queued first."
     (arc-session-add-entry session (list :type 'user :text text)))
    (t
     (push text (arc-session-queue session))
-    (arc-session-cancel session))))
+    (arc-session--cancel-turn session))))
 
 (defun arc-session-turn-ended (session stop-reason)
   "Record that SESSION's turn ended with STOP-REASON, then run the queue.
@@ -257,9 +258,10 @@ Permission requests still pending are marked `cancelled' and dropped."
     (when (arc-session-queue session)
       (arc-session-send session (pop (arc-session-queue session))))))
 
-(defun arc-session-cancel (session)
+(defun arc-session--cancel-turn (session)
   "Cancel SESSION's turn, denying every pending permission request.
-The backend's cancel covers the requests, so none is answered one by one."
+The backend's cancel covers the requests, so none is answered one by one.
+The queue is kept: steering uses this, and its text is the queue's head."
   (dolist (request (arc-session-permissions session))
     (when-let* ((id (plist-get request :entry-id)))
       (arc-session-update-entry session id '(:answer deny))))
@@ -267,6 +269,13 @@ The backend's cancel covers the requests, so none is answered one by one."
   (when (eq (arc-session-status session) 'needs-you)
     (arc-session-set-status session 'working))
   (arc-backend-cancel (arc-session-backend session) session))
+
+(defun arc-session-cancel (session)
+  "Cancel SESSION's turn on the person's say-so, and drop its queued prompts.
+Someone who cancels does not want what was waiting behind the turn sent
+next.  Steering keeps the queue: see `arc-session--cancel-turn'."
+  (setf (arc-session-queue session) nil)
+  (arc-session--cancel-turn session))
 
 (defun arc-session-end (session)
   "End SESSION: stop its backend, mark it done and announce `ended'."

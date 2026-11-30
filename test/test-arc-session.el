@@ -98,6 +98,17 @@
     (should (equal (ases--prompts b) '("now")))
     (should (equal (arc-session-queue s) '("earlier")))))
 
+(ert-deftest ases-a-persons-cancel-clears-the-queue ()
+  (ases--with-session (b s)
+    (arc-session-turn-ended s nil)
+    (arc-session-send s "A")
+    (arc-session-send s "B")
+    (should (equal (arc-session-queue s) '("B")))
+    (arc-session-cancel s)
+    (should-not (arc-session-queue s))
+    (arc-session-turn-ended s "cancelled")
+    (should-not (member "B" (ases--prompts b)))))
+
 (ert-deftest ases-steer-uses-the-backend-when-it-can ()
   (ases--with-session (b s)
     (setf (arc-test-backend-can-steer b) t)
