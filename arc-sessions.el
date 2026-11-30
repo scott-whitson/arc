@@ -121,12 +121,15 @@ project's.  Return the chat buffer."
 (defvar arc-sessions--timer nil
   "The pending idle timer that will redraw the pane, or nil.")
 
+(autoload 'arc-self-new "arc-self" nil t)
+
 (defvar arc-sessions-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map tabulated-list-mode-map)
     (define-key map "c" #'arc-session-new)
     (define-key map (kbd "RET") #'arc-sessions-open)
     (define-key map "k" #'arc-sessions-end)
+    (define-key map "I" #'arc-self-new)
     map)
   "Keymap for `arc-sessions-mode'; `g' comes from `tabulated-list-mode'.")
 

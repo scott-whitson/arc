@@ -46,6 +46,7 @@
 ;;   plan         :entries, a sequence of (:content TEXT :status STATUS)
 ;;   permission   :request :title :options :answer
 ;;   conflict     :path :incoming :answer :resolve
+;;   proposal     :diff :files :verdict :approved :applied :superseded :act
 ;;
 ;; Only the head of `permissions' is shown, so the person answers one
 ;; question at a time and the oldest first.

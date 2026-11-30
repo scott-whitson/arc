@@ -15,10 +15,7 @@
 (require 'arc)
 (require 'arc-test-helpers)
 (require 'arc-loop)
-
-;; Defined by arc-self.el from Task 4 on; declared here until then.
-(defvar arc-self-repository)
-(defvar arc-self-worktree-directory)
+(require 'arc-self)
 
 ;;; The throwaway repository ---------------------------------------------------
 
@@ -313,6 +310,195 @@ Return the final verdict."
         (should (string-suffix-p "\nsha abc" (plist-get row :note))))
       (arc-loop-journal-set-status id "apply-failed" nil)
       (should (string-suffix-p "\nsha abc" (plist-get (ase--row id) :note))))))
+
+;;; Self-improvement sessions -------------------------------------------------
+
+(defmacro ase--with-self (&rest body)
+  "Run BODY in `ase--with-repo' with no sessions, no gates and a temp store."
+  (declare (indent 0))
+  `(ase--with-repo
+     (let ((arc-session--registry (make-hash-table :test #'equal))
+           (arc-session-directory (make-temp-file "ase-sessions" t))
+           (arc-self--gates (make-hash-table :test #'equal)))
+       (unwind-protect (progn ,@body)
+         (delete-directory arc-session-directory t)))))
+
+(defun ase--self-session (&optional project)
+  "Return a stub-backed session in a fresh worktree, or in PROJECT."
+  (let ((wt (expand-file-name "self-test" arc-self-worktree-directory)))
+    (unless project
+      (ase--git arc-self-repository "worktree" "add" "-q" "--detach" wt "HEAD"))
+    (arc-session-create (make-arc-test-backend) (or project wt) "self: test")))
+
+(defun ase--turn (session)
+  "End a turn of SESSION: `working', then `idle'."
+  (arc-session-set-status session 'working)
+  (arc-session-set-status session 'idle))
+
+(defun ase--proposals (session)
+  "SESSION's proposal entries, oldest first."
+  (cl-remove-if-not (lambda (e) (eq (plist-get e :type) 'proposal))
+                    (arc-session-entries session)))
+
+(defun ase--final-proposal (session)
+  "Wait for SESSION's newest proposal to have a final verdict, and return it."
+  (arc-test-wait-until
+   (lambda ()
+     (let ((p (car (last (ase--proposals session)))))
+       (and p (not (equal "gating" (plist-get (plist-get p :verdict) :status))) p)))
+   60))
+
+(defmacro ase--with-held-gates (calls &rest body)
+  "Run BODY with the gate stubbed: each call is pushed on CALLS as (DIFF . CALLBACK)."
+  (declare (indent 1))
+  `(let (,calls)
+     (cl-letf (((symbol-function 'arc-loop-gate-proposal)
+                (lambda (_repo diff callback) (push (cons diff callback) ,calls) nil)))
+       ,@body)))
+
+(ert-deftest ase-new-refuses-outside-a-git-checkout ()
+  (let ((arc-self-repository (make-temp-file "ase-nogit" t)))
+    (unwind-protect
+        (should-error (arc-self-new) :type 'user-error)
+      (delete-directory arc-self-repository t))))
+
+(ert-deftest ase-new-makes-a-worktree-under-the-directory ()
+  (ase--with-self
+    (let ((backend (make-arc-test-backend)))
+      (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "demo"))
+                ((symbol-function 'arc-session--choose-backend) (lambda (&rest _) "test"))
+                ((symbol-function 'arc-session--backend) (lambda (_) backend))
+                ((symbol-function 'pop-to-buffer) #'ignore))
+        (arc-self-new)
+        (let* ((session (arc-test-wait-until
+                         (lambda ()
+                           (cl-find-if (lambda (s)
+                                         (string-prefix-p
+                                          (file-name-as-directory arc-self-worktree-directory)
+                                          (arc-session-project s)))
+                                       (arc-session-all)))
+                         10)))
+          (unwind-protect
+              (progn
+                (should (equal (ase--git (arc-session-project session) "rev-parse" "HEAD")
+                               (ase--git arc-self-repository "rev-parse" "HEAD")))
+                (should (equal "self: demo" (arc-session-title session)))
+                (should (arc-test-backend-methods backend 'start)))
+            (kill-buffer (arc-chat-open session))))))))
+
+(ert-deftest ase-session-p-is-the-worktree-prefix ()
+  (ase--with-self
+    (should (arc-self-session-p (ase--self-session)))
+    (should-not (arc-self-session-p (ase--self-session arc-self-repository)))
+    (should-not (arc-self-session-p
+                 (ase--self-session (concat arc-self-worktree-directory "-sibling"))))))
+
+(ert-deftest ase-an-idle-turn-with-changes-adds-a-proposal ()
+  (ase--with-self
+    (let ((session (ase--self-session)))
+      (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 2))
+      (ase--turn session)
+      (let ((p (ase--final-proposal session)))
+        (should (equal "accepted" (plist-get (plist-get p :verdict) :status)))
+        (should (equal '("arc-demo.el") (plist-get p :files)))
+        (should (eq 'idle (arc-session-status session)))
+        (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
+          (funcall (plist-get p :act) 'diff))
+        (with-current-buffer (format "*arc proposal %s*" (plist-get p :id))
+          (unwind-protect
+              (progn
+                (should (derived-mode-p 'diff-mode))
+                (should buffer-read-only)
+                (should (equal (file-name-as-directory (arc-session-project session))
+                               default-directory))
+                (should (equal (plist-get p :diff) (buffer-string))))
+            (kill-buffer)))
+        (should-error (funcall (plist-get p :act) 'apply) :type 'user-error)))))
+
+(ert-deftest ase-a-new-file-is-part-of-the-candidate ()
+  (ase--with-self
+    (let ((session (ase--self-session)))
+      (ase--write (arc-session-project session) "arc-new.el"
+                  ";;; arc-new.el --- new -*- lexical-binding: t; -*-\n(provide 'arc-new)\n")
+      (ase--turn session)
+      (should (member "arc-new.el" (plist-get (ase--final-proposal session) :files))))))
+
+(ert-deftest ase-an-idle-turn-without-changes-adds-nothing ()
+  (ase--with-self
+    (let ((session (ase--self-session)))
+      (ase--turn session)
+      (accept-process-output nil 1)
+      (should-not (ase--proposals session)))))
+
+(ert-deftest ase-the-same-diff-is-not-gated-twice ()
+  (ase--with-self
+    (let ((session (ase--self-session)))
+      (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 2))
+      (ase--turn session)
+      (ase--final-proposal session)
+      (ase--turn session)
+      (accept-process-output nil 1)
+      (should (= 1 (length (ase--proposals session)))))))
+
+(ert-deftest ase-a-turn-during-a-gate-queues-only-the-newest-diff ()
+  (ase--with-self
+    (ase--with-held-gates calls
+      (let* ((session (ase--self-session))
+             (wt (arc-session-project session))
+             (pending (lambda () (plist-get (gethash (arc-session-id session) arc-self--gates)
+                                            :pending))))
+        (ase--write wt "arc-demo.el" (ase--demo-returning 2))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () calls))
+        (ase--write wt "arc-demo.el" (ase--demo-returning 3))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () (string-search "() 3)" (or (funcall pending) ""))))
+        (ase--write wt "arc-demo.el" (ase--demo-returning 4))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () (string-search "() 4)" (or (funcall pending) ""))))
+        (should (= 1 (length calls)))
+        (funcall (cdar calls) '(:status "accepted"))
+        (should (= 2 (length calls)))
+        (should (string-search "() 4)" (caar calls)))
+        (funcall (cdar calls) '(:status "accepted"))
+        (accept-process-output nil 0.2)
+        (should (= 2 (length calls)))
+        (let ((ps (ase--proposals session)))
+          (should (= 2 (length ps)))
+          (should (plist-get (car ps) :superseded))
+          (should-not (plist-get (cadr ps) :superseded))
+          (should (equal (caar calls) (plist-get (cadr ps) :diff))))))))
+
+(ert-deftest ase-a-plain-session-is-ignored ()
+  (ase--with-self
+    (let ((session (ase--self-session arc-self-repository)))
+      (ase--write arc-self-repository "arc-demo.el" (ase--demo-returning 2))
+      (ase--turn session)
+      (accept-process-output nil 1)
+      (should-not (ase--proposals session)))))
+
+(ert-deftest ase-approve-needs-confirmation ()
+  (ase--with-self
+    (ase--with-held-gates calls
+      (let ((session (ase--self-session)))
+        (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 2))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () calls))
+        (funcall (cdar calls) '(:status "needs-you"))
+        (let ((p (car (ase--proposals session))))
+          (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+            (funcall (plist-get p :act) 'approve))
+          (should-not (plist-get p :approved))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+            (funcall (plist-get p :act) 'approve))
+          (should (plist-get p :approved))
+          (should (eq 'idle (arc-session-status session))))
+        (ase--write (arc-session-project session) "arc-demo.el" (ase--demo-returning 3))
+        (ase--turn session)
+        (arc-test-wait-until (lambda () (= 2 (length calls))))
+        (funcall (cdar calls) '(:status "accepted"))
+        (should-error (funcall (plist-get (cadr (ase--proposals session)) :act) 'approve)
+                      :type 'user-error)))))
 
 (provide 'test-arc-self)
 ;;; test-arc-self.el ends here

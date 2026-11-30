@@ -99,6 +99,9 @@
                           (car row)))
           (arc-sessions--rows)))
 
+(ert-deftest asp-capital-i-starts-a-self-session ()
+  (should (eq 'arc-self-new (lookup-key arc-sessions-mode-map "I"))))
+
 (ert-deftest asp-rows-put-needs-you-first ()
   (asp-with-sessions ((a "/p/" idle 1.0) (b "/p/" needs-you 0.5)
                       (c "/p/" working 2.0) (d "/q/" idle 9.0)
