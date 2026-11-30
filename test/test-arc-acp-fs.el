@@ -493,9 +493,9 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (arc-session-last-entry session 'tool))
 
 (defun aaf--behind-emacs (path text)
-  "Write TEXT to PATH as an agent would, a second later so the modtime differs."
-  (sleep-for 1.1)
-  (with-temp-file path (insert text)))
+  "Write TEXT to PATH as an agent would, with a modtime clearly unlike the buffer's."
+  (with-temp-file path (insert text))
+  (set-file-times path (time-add (current-time) 100)))
 
 (ert-deftest aaf-a-completed-tool-reverts-an-unmodified-buffer ()
   (aaf--with-dir
@@ -542,6 +542,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :content (vector (list :type "diff" :path path :oldText "disk\n" :newText "x\n")))
       (should (aaf--conflict s)))))
 
@@ -549,6 +550,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :locations (vector (list :path "a.txt")))
       (should (equal path (plist-get (aaf--conflict s) :path))))))
 
@@ -556,6 +558,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :paths (list path))
       (arc-acp--update s (list :sessionUpdate "tool_call_update" :toolCallId "c1"
                                :status "completed"))
@@ -565,6 +568,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :paths (list "../outside" path))
       (should (arc-session-last-entry s 'notice))
       (should (aaf--conflict s)))))
@@ -573,6 +577,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :paths (list path))
       (arc-acp--cancel-conflicts s)
       (should (= 1 (length (arc-session-pending-conflicts s)))))))
@@ -581,6 +586,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
   (aaf--with-dir
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
       (aaf--completed s :paths (list path))
       (arc-acp--update s (list :sessionUpdate "tool_call" :toolCallId "c2"
                                :status "completed" :paths (list path)))
@@ -597,3 +603,46 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
       (should (eq 'error (plist-get (aaf--conflict s) :answer)))
       (should (arc-session-last-entry s 'notice))
       (should-not (verify-visited-file-modtime (find-buffer-visiting path))))))
+
+(ert-deftest aaf-a-tool-naming-an-unchanged-file-does-nothing ()
+  (aaf--with-dir
+    (let* ((clean (aaf--file "clean.txt" "same\n"))
+           (dirty (aaf--unsaved "dirty.txt"))
+           (clean-buffer (find-file-noselect clean))
+           (s (aaf--session))
+           (reverted nil))
+      (cl-letf (((symbol-function 'revert-buffer)
+                 (lambda (&rest _) (setq reverted t))))
+        (aaf--completed s :locations (vector (list :path clean) (list :path dirty))))
+      (should-not reverted)
+      (should-not (aaf--conflict s))
+      (should (equal "same\n" (with-current-buffer clean-buffer (buffer-string))))
+      (should (equal "mine disk\n" (with-current-buffer (find-buffer-visiting dirty) (buffer-string)))))))
+
+(ert-deftest aaf-take-refuses-after-the-person-edited-again ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (buffer (find-buffer-visiting path))
+           (s (aaf--session)))
+      (aaf--behind-emacs path "agent\n")
+      (aaf--completed s :paths (list path))
+      (with-current-buffer buffer (insert "more "))
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
+      (should (equal "mine more disk\n" (with-current-buffer buffer (buffer-string))))
+      (should (= 1 (length (arc-session-pending-conflicts s))))
+      (should (arc-session-last-entry s 'notice)))))
+
+(ert-deftest aaf-keep-and-take-with-the-buffer-gone-report-an-error ()
+  (dolist (choice '(keep take))
+    (aaf--with-dir
+      (let* ((path (aaf--unsaved "a.txt"))
+             (s (aaf--session)))
+        (aaf--behind-emacs path "agent\n")
+        (aaf--completed s :paths (list path))
+        (with-current-buffer (find-buffer-visiting path)
+          (set-buffer-modified-p nil) (kill-buffer))
+        (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) choice)
+        (should (eq 'error (plist-get (aaf--conflict s) :answer)))
+        (should (string-match-p "nothing was done"
+                                (plist-get (arc-session-last-entry s 'notice) :text)))
+        (should (equal "agent\n" (aaf--disk path)))))))

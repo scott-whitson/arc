@@ -225,45 +225,56 @@ as vectors, hence `append'."
   "Settle the after-the-fact conflict ENTRY on SESSION with the person's CHOICE.
 Acts on the buffer only: the agent's write already happened, so no reply
 goes to the agent, and `cancelled' (the turn or the agent is gone) leaves
-the entry pending.  `keep' saves the buffer over the agent's file, `take'
+the entry pending.  So does a `take' after the buffer's text changed since
+the entry was raised (`:tick'): the notice asks the person to choose again.
+`keep' saves the buffer over the agent's file, `take'
 reverts the buffer to it, `diff' shows the two and keeps waiting.  A failure
 marks ENTRY `error' and adds a notice."
   (let* ((path (plist-get entry :path))
          (buffer (find-buffer-visiting path))
          (inhibit-interaction t))
-    (unless (eq choice 'cancelled)
-      (if (eq choice 'diff)
-          (when buffer (diff-buffer-with-file buffer))
-        (let ((failure
-               (when buffer
-                 (with-current-buffer buffer
-                   (let ((modtime (visited-file-modtime)))
-                     (condition-case err
-                         (progn
-                           (if (eq choice 'keep)
-                               ;; The disk is newer than the buffer, which
-                               ;; the person has just said to overwrite.
-                               (progn (set-visited-file-modtime)
-                                      (set-buffer-modified-p t)
-                                      (save-buffer))
-                             (revert-buffer t t t))
-                           nil)
-                       (error
-                        ;; The disk was not replaced: the buffer must
-                        ;; still know it is stale.
-                        (set-visited-file-modtime modtime)
-                        (arc-acp-fs--error err))))))))
-          (arc-session-update-entry session (plist-get entry :id)
-                                    (list :answer (if failure 'error choice)))
-          (when failure
-            (arc-acp-fs--notice session "Could not %s %s: %s"
-                                (if (eq choice 'keep) "save" "reload")
-                                path (plist-get failure :message))))))))
+    (cond
+     ((eq choice 'cancelled))
+     ((eq choice 'diff)
+      (when buffer (diff-buffer-with-file buffer)))
+     ;; Take would discard text typed since the question was asked.
+     ((and buffer (eq choice 'take)
+           (/= (plist-get entry :tick) (with-current-buffer buffer (buffer-chars-modified-tick))))
+      (arc-acp-fs--notice session "%s changed since the question was asked; nothing was reverted.  Choose again."
+                          path))
+     (t
+      (let ((failure
+             (if (null buffer)
+                 (list :message (format "no buffer is visiting %s any more; nothing was done" path))
+               (with-current-buffer buffer
+                 (let ((modtime (visited-file-modtime)))
+                   (condition-case err
+                       (progn
+                         (if (eq choice 'keep)
+                             ;; The disk is newer than the buffer, which
+                             ;; the person has just said to overwrite.
+                             (progn (set-visited-file-modtime)
+                                    (set-buffer-modified-p t)
+                                    (save-buffer))
+                           (revert-buffer t t t))
+                         nil)
+                     (error
+                      ;; The disk was not replaced: the buffer must
+                      ;; still know it is stale.
+                      (set-visited-file-modtime modtime)
+                      (arc-acp-fs--error err))))))))
+        (arc-session-update-entry session (plist-get entry :id)
+                                  (list :answer (if failure 'error choice)))
+        (when failure
+          (arc-acp-fs--notice session (if buffer "Could not %s %s: %s" "%s %s: %s")
+                              (if buffer (if (eq choice 'keep) "save" "reload") "Nothing done for")
+                              path (plist-get failure :message))))))))
 
 (defun arc-acp-fs-after-tool (session entry)
   "Reconcile the buffers of the files the completed tool ENTRY touched.
 For each path, resolved against SESSION's project, a visiting buffer
-without edits is reverted at once.  One with unsaved edits is never
+whose file has not changed since it was visited is left alone (the call
+only read it).  Otherwise a buffer without edits is reverted at once.  One with unsaved edits is never
 touched: a `conflict' entry marked `:after-the-fact' is added for each
 such path, and SESSION goes `needs-you'.  A path that cannot be resolved
 is skipped with a notice, since the agent chose it."
@@ -272,13 +283,15 @@ is skipped with a notice, since the agent chose it."
         (let* ((path (arc-acp-fs-resolve session raw))
                (buffer (find-buffer-visiting path)))
           (cond
-           ((null buffer))
+           ;; Real agents also send locations for reads and searches.
+           ((or (null buffer) (verify-visited-file-modtime buffer)))
            ((buffer-modified-p buffer)
             (let (conflict)
               (setq conflict
                     (arc-session-add-entry
                      session
                      (list :type 'conflict :path path :after-the-fact t :answer nil
+                           :tick (buffer-chars-modified-tick buffer)
                            :resolve (lambda (choice)
                                       (arc-acp-fs--resolve-written session conflict choice)))))
               (arc-session-set-status session 'needs-you)))
