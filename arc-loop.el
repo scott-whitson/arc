@@ -283,15 +283,15 @@ is named for computing a path and is called from tests that should not be
 creating directories."
   (make-directory arc-loop-scratch-directory t))
 
-(defun arc-loop--scratch-copy ()
-  "Return a fresh copy of the package, to be patched and gated in.
+(defun arc-loop--scratch-copy (&optional root)
+  "Return a fresh copy of ROOT, default the repo root, to patch and gate in.
 Copying beats a git worktree here: the gates need a directory that a
 patched file can be compiled and tested in, this package is a few hundred
 kilobytes of elisp, and a worktree would make an accepted candidate
 indistinguishable from an unrelated branch."
   (arc-loop--ensure-scratch-directory)
   (let ((dst (make-temp-file (file-name-concat arc-loop-scratch-directory "candidate-") t))
-        (root (arc-loop--repo-root)))
+        (root (or root (arc-loop--repo-root))))
     (dolist (f (file-expand-wildcards (expand-file-name "arc*.el" root)))
       (copy-file f (expand-file-name (file-name-nondirectory f) dst) t))
     ;; Not only test/: several suites read bin/arc, README.org and docs/, and
@@ -305,14 +305,15 @@ indistinguishable from an unrelated branch."
   "Apply DIFF for TARGET inside SCRATCH.  Return non-nil on success.
 TARGET is already known to be the only file DIFF names -- see
 `arc-loop--forbidden-hit' -- so this is `patch -p1' and a check that the
-patch really touched the file it claimed to."
+patch really touched the file it claimed to.  A nil TARGET skips that check,
+for a multi-file diff that adds and deletes files."
   (let ((patchfile (make-temp-file "arc-loop-patch" nil ".diff")))
     (unwind-protect
         (progn
           (with-temp-file patchfile
             (insert diff)
             (unless (string-suffix-p "\n" diff) (insert "\n")))
-          (and (file-exists-p (expand-file-name target scratch))
+          (and (or (null target) (file-exists-p (expand-file-name target scratch)))
                (zerop (call-process "patch" nil nil nil "-p1" "-d" scratch "-i" patchfile))))
       (ignore-errors (delete-file patchfile)))))
 
@@ -405,29 +406,66 @@ this function must never return."
 
 ;;; The static and test gates ------------------------------------------------
 
-(defun arc-loop--tail (buffer &optional n)
-  "Return the last N characters of BUFFER's text."
-  (with-current-buffer buffer
-    (let ((s (buffer-string)))
-      (if (and n (> (length s) n)) (substring s (- (length s) n)) s))))
+(defun arc-loop--tail (string &optional n)
+  "Return the last N characters of STRING, the whole of it when shorter."
+  (if (and n (> (length string) n)) (substring string (- (length string) n)) string))
+
+(defun arc-loop--start (name command callback &optional environment)
+  "Run COMMAND, a list, without blocking; return the process.
+Output and errors go to one buffer, \" *arc-loop-NAME*\".  When the process
+exits, CALLBACK is called with the exit code and the output, and the buffer
+is killed.  ENVIRONMENT is prepended to `process-environment'.  A program
+that cannot start calls CALLBACK with 127 and the error message, so a
+caller has one path to handle rather than a signal and a callback."
+  (let ((buf (generate-new-buffer (format " *arc-loop-%s*" name)))
+        (process-environment (append environment process-environment)))
+    (condition-case err
+        (make-process
+         :name (format "arc-loop-%s" name) :buffer buf :command command
+         :connection-type 'pipe :noquery t
+         :sentinel
+         (lambda (proc _event)
+           (unless (process-live-p proc)
+             (let ((out (with-current-buffer buf (buffer-string))))
+               (kill-buffer buf)
+               (funcall callback (process-exit-status proc) out)))))
+      (error
+       (kill-buffer buf)
+       (funcall callback 127 (error-message-string err))
+       nil))))
+
+(defun arc-loop--run-sync (command &optional environment)
+  "Run COMMAND, a list, and return (EXIT . OUTPUT).
+The synchronous half of `arc-loop--start', for the batch tools."
+  (let ((process-environment (append environment process-environment)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process (car command) nil t nil (cdr command))))
+        (cons status (buffer-string))))))
+
+(defun arc-loop--static-command (scratch files)
+  "The sandboxed command that byte-compiles FILES, relative to SCRATCH."
+  (append (arc-loop--sandbox scratch)
+          (list arc-loop-emacs "-Q" "-batch" "-L" scratch
+                "--eval" "(progn (require 'package) (package-initialize))"
+                "-f" "batch-byte-compile")
+          (mapcar (lambda (f) (expand-file-name f scratch)) files)))
+
+(defun arc-loop--static-verdict (exit output)
+  "Return (:status :output) for a static gate that exited EXIT with OUTPUT.
+The standard is the package's own: `test/run.sh' already fails a build on any
+`Warning:' line, and a loop that negotiated a weaker one for itself would be
+measuring a different package than CI builds."
+  (list :status (if (and (zerop exit) (not (string-match-p "Warning:" output)))
+                    "pass" "fail")
+        :output (arc-loop--tail output 2000)))
 
 (defun arc-loop--static-gate (scratch target)
-  "Byte-compile TARGET inside SCRATCH, warnings being errors, sandboxed.
-Return a plist with :status and :output.  The standard is the package's
-own: `test/run.sh' already fails a build on any `Warning:' line, and a
-loop that negotiated a weaker one for itself would be measuring a
-different package than CI builds."
-  (let* ((buf (generate-new-buffer " *arc-loop-static*"))
-         (file (expand-file-name target scratch))
-         (cmd (append (arc-loop--sandbox scratch)
-                      (list arc-loop-emacs "-Q" "-batch" "-L" scratch
-                            "--eval" "(progn (require 'package) (package-initialize))"
-                            "-f" "batch-byte-compile" file)))
-         (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd)))
-         (out (arc-loop--tail buf 2000)))
-    (kill-buffer buf)
-    (list :status (if (and (zerop status) (not (string-match-p "Warning:" out))) "pass" "fail")
-          :output out)))
+  "Byte-compile TARGET, a file or a list of files, inside SCRATCH.
+Return a plist with :status and :output; see `arc-loop--static-command' and
+`arc-loop--static-verdict'.  Synchronous."
+  (let ((r (arc-loop--run-sync
+            (arc-loop--static-command scratch (ensure-list target)))))
+    (arc-loop--static-verdict (car r) (cdr r))))
 
 (defconst arc-loop-failures-limit 10
   "Failing tests recorded from a suite run before the list is cut.
@@ -446,33 +484,34 @@ had to be reproduced by hand."
                         (split-string (or output "") "\n"))
             arc-loop-failures-limit))
 
-(defun arc-loop--test-gate (scratch)
-  "Run the package's own suite inside SCRATCH.
-Return :status, :summary, :failures and :output.  Sandboxed, with the network
--- see `arc-loop--sandbox'.
-`test/run.sh' rather than a reimplementation: it already byte-compiles
-everything, runs every suite, and fails when a suite opens the operator's
-real database.  Reusing it means the gate and CI cannot drift apart.
-Interrupting it is C-g; a hung gate is a candidate worth discarding."
-  (let* ((buf (generate-new-buffer " *arc-loop-test*"))
-         (cmd (append (arc-loop--sandbox scratch :net)
-                      (list (executable-find "bash")
-                            (expand-file-name "test/run.sh" scratch))))
-         (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd)))
-         ;; The failing names are taken from the WHOLE output while :output
-         ;; stays a tail: a suite that fails early is otherwise discarded
-         ;; along with the text that names it.
-         (failures (arc-loop--test-failures
-                    (with-current-buffer buf (buffer-string))))
-         (out (arc-loop--tail buf 4000))
+(defun arc-loop--test-command (scratch)
+  "The sandboxed command that runs the package's suite inside SCRATCH.
+With the network -- see `arc-loop--sandbox'.  `test/run.sh' rather than a
+reimplementation: it already byte-compiles everything, runs every suite, and
+fails when a suite opens the operator's real database.  Reusing it means the
+gate and CI cannot drift apart."
+  (append (arc-loop--sandbox scratch :net)
+          (list (executable-find "bash") (expand-file-name "test/run.sh" scratch))))
+
+(defun arc-loop--test-verdict (exit output)
+  "Return :status, :summary, :failures and :output for a suite run.
+The failing names are taken from the WHOLE OUTPUT while :output stays a tail:
+a suite that fails early is otherwise discarded along with the text that
+names it."
+  (let* ((out (arc-loop--tail output 4000))
          (summary (car (last (seq-filter (lambda (line)
                                            (string-match-p "arc test summary" line))
                                          (split-string out "\n"))))))
-    (kill-buffer buf)
-    (list :status (if (zerop status) "pass" "fail")
-          :summary (or summary (format "no summary line; exit %s" status))
-          :failures failures
+    (list :status (if (zerop exit) "pass" "fail")
+          :summary (or summary (format "no summary line; exit %s" exit))
+          :failures (arc-loop--test-failures output)
           :output out)))
+
+(defun arc-loop--test-gate (scratch)
+  "Run the package's own suite inside SCRATCH.  Synchronous.
+Interrupting it is C-g; a hung gate is a candidate worth discarding."
+  (let ((r (arc-loop--run-sync (arc-loop--test-command scratch))))
+    (arc-loop--test-verdict (car r) (cdr r))))
 
 ;;; The score gate -----------------------------------------------------------
 
@@ -688,54 +727,68 @@ that gets measured."
             arc-embeddings-provider arc-embedding-size arc-eval-set-file
             arc-loop-eval-split root cache-file result-file apply-form)))
 
-(defun arc-loop--run-batch (root cache-file apply-form &optional sandboxed)
-  "Score APPLY-FORM's candidate in a batch process loading arc from ROOT.
-Return the process's result plist, or (:ok nil :error STRING) when it
-died before writing one.
+(defun arc-loop--batch-prepare (root cache-file apply-form &optional sandboxed)
+  "Write the driver for APPLY-FORM's candidate and stage its cache.
+Return (:command :environment :driver :result :cache :cache-file :sandboxed)
+for `arc-loop--batch-finish'.  The batch loads arc from ROOT.
 
 SANDBOXED runs it under `arc-loop--sandbox' with ROOT, a candidate's
 scratch copy, as the only writable directory.  The driver, its result and
 the arm cache then live in ROOT: the cache is copied in when it exists, so
-a class A candidate cannot rewrite the shared one, and copied out when the
-run built it, which only a class B candidate does and only under its own
-key."
+a class A candidate cannot rewrite the shared one."
   (arc-loop--ensure-scratch-directory)
   (let* ((dir (if sandboxed root arc-loop-scratch-directory))
          (driver (make-temp-file (file-name-concat dir "driver-") nil ".el"))
          (result (concat driver ".result"))
          (cache (if sandboxed
                     (expand-file-name (file-name-nondirectory cache-file) root)
-                  cache-file))
-         (buf (generate-new-buffer " *arc-loop-batch*")))
+                  cache-file)))
     (when (and sandboxed (file-exists-p cache-file))
       (copy-file cache-file cache t))
+    (with-temp-file driver
+      (insert (arc-loop--driver-source root cache result apply-form)))
+    (list :command (append (and sandboxed (arc-loop--sandbox root :index :net))
+                           (list arc-loop-emacs "-Q" "-batch" "-l" driver))
+          ;; The batch Emacs reads the configuration file this session read,
+          ;; even when `arc-config-file' was set in init rather than through
+          ;; ARC_CONFIG.  The sandbox sets it again, to the same path, only
+          ;; when it mounts it.
+          :environment (and arc-config-file
+                            (list (concat "ARC_CONFIG="
+                                          (expand-file-name arc-config-file))))
+          :driver driver :result result :cache cache
+          :cache-file cache-file :sandboxed sandboxed)))
+
+(defun arc-loop--batch-finish (prep exit output)
+  "Collect the result of the batch PREP started, which exited EXIT with OUTPUT.
+Return the process's result plist, or (:ok nil :error STRING) when it died
+before writing one.  The cache is copied out when the run built it, which
+only a sandboxed class B candidate does and only under its own key.  The
+driver and result files are deleted."
+  (let ((result (plist-get prep :result))
+        (cache (plist-get prep :cache))
+        (cache-file (plist-get prep :cache-file)))
     (unwind-protect
         (progn
-          (with-temp-file driver
-            (insert (arc-loop--driver-source root cache result apply-form)))
-          (let* ((cmd (append (and sandboxed (arc-loop--sandbox root :index :net))
-                              (list arc-loop-emacs "-Q" "-batch" "-l" driver)))
-                 ;; The batch Emacs reads the configuration file this
-                 ;; session read, even when `arc-config-file' was set in
-                 ;; init rather than through ARC_CONFIG.  The sandbox sets
-                 ;; it again, to the same path, only when it mounts it.
-                 (process-environment
-                  (if arc-config-file
-                      (cons (concat "ARC_CONFIG=" (expand-file-name arc-config-file))
-                            process-environment)
-                    process-environment))
-                 (status (apply #'call-process (car cmd) nil (list buf t) nil (cdr cmd))))
-            (when (and sandboxed (not (file-exists-p cache-file)) (file-exists-p cache))
-              (copy-file cache cache-file))
-            (if (file-exists-p result)
-                (with-temp-buffer
-                  (insert-file-contents result)
-                  (read (current-buffer)))
-              (list :ok nil :error (format "batch exited %s with no result\n%s"
-                                           status (arc-loop--tail buf 2000))))))
-      (kill-buffer buf)
-      (ignore-errors (delete-file driver))
+          (when (and (plist-get prep :sandboxed)
+                     (not (file-exists-p cache-file)) (file-exists-p cache))
+            (copy-file cache cache-file))
+          (if (file-exists-p result)
+              (with-temp-buffer
+                (insert-file-contents result)
+                (read (current-buffer)))
+            (list :ok nil :error (format "batch exited %s with no result\n%s"
+                                         exit (arc-loop--tail output 2000)))))
+      (ignore-errors (delete-file (plist-get prep :driver)))
       (ignore-errors (delete-file result)))))
+
+(defun arc-loop--run-batch (root cache-file apply-form &optional sandboxed)
+  "Score APPLY-FORM's candidate in a batch process loading arc from ROOT.
+Synchronous; see `arc-loop--batch-prepare' and `arc-loop--batch-finish'."
+  (let* ((prep (arc-loop--batch-prepare root cache-file apply-form sandboxed))
+         (r (arc-loop--run-sync (plist-get prep :command)
+                                (plist-get prep :environment))))
+    (arc-loop--batch-finish prep (car r) (cdr r))))
 
 ;;; The journal --------------------------------------------------------------
 

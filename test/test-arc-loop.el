@@ -628,5 +628,77 @@ whole output."
                            (number-sequence 1 30) "\n")))
       (should (= arc-loop-failures-limit (length (arc-loop--test-failures many)))))))
 
+;;; Gates as a command and a verdict
+
+(ert-deftest alo-start-calls-back-with-the-exit-and-the-output ()
+  (let (exit output)
+    (arc-loop--start "t" '("sh" "-c" "echo hi; exit 3")
+                     (lambda (e o) (setq exit e output o)))
+    (arc-test-wait-until (lambda () exit))
+    (should (equal exit 3))
+    (should (string-match-p "hi" output))
+    (should-not (get-buffer " *arc-loop-t*"))))
+
+(ert-deftest alo-start-reports-a-missing-program ()
+  (let (exit)
+    (arc-loop--start "t" '("alo-no-such-program") (lambda (e _o) (setq exit e)))
+    (arc-test-wait-until (lambda () exit))
+    (should (equal exit 127))))
+
+(ert-deftest alo-static-verdict-fails-on-a-warning ()
+  (should (equal "fail" (plist-get (arc-loop--static-verdict 0 "x.el:1:1: Warning: foo") :status)))
+  (should (equal "pass" (plist-get (arc-loop--static-verdict 0 "") :status)))
+  (should (equal "fail" (plist-get (arc-loop--static-verdict 1 "") :status))))
+
+(ert-deftest alo-test-verdict-names-the-failures ()
+  (let ((v (arc-loop--test-verdict 1 "   FAILED  a\narc test summary: 2 test(s)\n")))
+    (should (equal "fail" (plist-get v :status)))
+    (should (equal '("   FAILED  a") (plist-get v :failures)))
+    (should (equal "arc test summary: 2 test(s)" (plist-get v :summary)))))
+
+(ert-deftest alo-scratch-copy-takes-a-root ()
+  (let* ((root (make-temp-file "alo-root" t))
+         (arc-loop-scratch-directory (make-temp-file "alo-scratch" t))
+         scratch)
+    (unwind-protect
+        (progn
+          (write-region "" nil (expand-file-name "arc-x.el" root))
+          (write-region "" nil (expand-file-name "README.org" root))
+          (dolist (d '("test" "bin" "docs")) (make-directory (expand-file-name d root)))
+          (setq scratch (arc-loop--scratch-copy root))
+          (should (file-exists-p (expand-file-name "arc-x.el" scratch))))
+      (delete-directory root t)
+      (delete-directory arc-loop-scratch-directory t))))
+
+(ert-deftest alo-apply-diff-without-a-target-adds-and-deletes ()
+  (let ((scratch (make-temp-file "alo-apply" t)))
+    (unwind-protect
+        (progn
+          (write-region "one\n" nil (expand-file-name "arc-a.el" scratch))
+          (should (arc-loop--apply-diff
+                   scratch nil
+                   (concat "diff --git a/arc-a.el b/arc-a.el\n"
+                           "deleted file mode 100644\n"
+                           "--- a/arc-a.el\n+++ /dev/null\n@@ -1 +0,0 @@\n-one\n"
+                           "diff --git a/arc-b.el b/arc-b.el\n"
+                           "new file mode 100644\n"
+                           "--- /dev/null\n+++ b/arc-b.el\n@@ -0,0 +1 @@\n+two\n")))
+          (should-not (file-exists-p (expand-file-name "arc-a.el" scratch)))
+          (should (file-exists-p (expand-file-name "arc-b.el" scratch))))
+      (delete-directory scratch t))))
+
+(ert-deftest alo-batch-prepare-and-finish-round-trip ()
+  (let* ((arc-loop-scratch-directory (make-temp-file "alo-scratch" t))
+         (cache (expand-file-name "cache.eld" arc-loop-scratch-directory))
+         (prep (arc-loop--batch-prepare arc-loop-scratch-directory cache '(ignore))))
+    (unwind-protect
+        (progn
+          (should (file-exists-p (plist-get prep :driver)))
+          (with-temp-file (plist-get prep :result)
+            (prin1 '(:ok t :objective (0.5)) (current-buffer)))
+          (should (equal '(:ok t :objective (0.5)) (arc-loop--batch-finish prep 0 "")))
+          (should-not (file-exists-p (plist-get prep :driver))))
+      (delete-directory arc-loop-scratch-directory t))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
