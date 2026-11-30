@@ -42,6 +42,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'xdg)
+(require 'server)
 (require 'arc-config)
 (require 'arc-session)
 (require 'arc-sessions)
@@ -56,6 +57,11 @@
   (expand-file-name "arc/self/" (xdg-cache-home))
   "The directory under which each self-improvement session gets its worktree."
   :type 'directory
+  :group 'arc)
+
+(defcustom arc-self-daemon-command '("emacsclient" "-s" "arc" "--eval")
+  "The command that evaluates a form in the `arc' daemon; the form is appended."
+  :type '(repeat string)
   :group 'arc)
 
 (defun arc-self-repository ()
@@ -103,17 +109,20 @@ With prefix argument ASK-BACKEND, choose the backend."
 ;;;; Candidates and their gate
 
 (defvar arc-self--gates (make-hash-table :test #'equal)
-  "Session id to (:running BOOL :pending DIFF :last DIFF :taking BOOL :again BOOL).
+  "Session id to (:running BOOL :pending DIFF :last DIFF :taking BOOL :again BOOL
+:applying BOOL).
 :last is the diff most recently gated, and :pending the newest diff
 waiting for the running gate to finish.  :taking is set while git takes
 the candidate, and :again when a turn ended meanwhile, so the takes of
-one worktree never overlap and the newest state is always taken last.")
+one worktree never overlap and the newest state is always taken last.
+:applying is set while `arc-self-apply' runs.")
 
 (defun arc-self--state (session)
   "Return SESSION's gate state, which callers change with `plist-put'."
   (let ((id (arc-session-id session)))
     (or (gethash id arc-self--gates)
-        (puthash id (list :running nil :pending nil :last nil :taking nil :again nil)
+        (puthash id (list :running nil :pending nil :last nil :taking nil :again nil
+                         :applying nil)
                  arc-self--gates))))
 
 (defun arc-self--on-event (session event _entry)
@@ -132,36 +141,47 @@ While a take runs, only note that another is wanted."
     (if (plist-get state :taking)
         (plist-put state :again t)
       (plist-put state :taking t)
-      (arc-self--git
-       session '("add" "-A")
-       (lambda (_)
-         ;; The flags pin the output against a user's diff config, because
-         ;; the guardrails read its headers.
-         (arc-self--git
-          session '("diff" "--cached" "--no-renames" "--no-color" "--no-ext-diff"
-                    "--src-prefix=a/" "--dst-prefix=b/" "HEAD")
-          (lambda (diff)
-            ;; stderr shares the output, so anything but a diff is a failure.
-            (if (or (string-empty-p diff) (string-prefix-p "diff --git " diff))
-                (arc-self--taken session diff)
-              (arc-self--failed session (format "git diff printed no diff: %s"
-                                                (string-trim diff)))))))))))
+      (arc-self--worktree-diff (arc-session-project session)
+                               (lambda (diff) (arc-self--taken session diff))
+                               (lambda (text) (arc-self--failed session text))))))
 
-(defun arc-self--git (session args callback)
-  "Run git ARGS in SESSION's worktree; call CALLBACK with its output on success."
+(defun arc-self--worktree-diff (wt ok fail)
+  "Stage worktree WT and call OK with its diff against HEAD, or FAIL with an error."
+  (arc-self--git
+   wt '("add" "-A")
+   (lambda (_)
+     ;; The flags pin the output against a user's diff config, because
+     ;; the guardrails read its headers.
+     (arc-self--git
+      wt '("diff" "--cached" "--no-renames" "--no-color" "--no-ext-diff"
+           "--src-prefix=a/" "--dst-prefix=b/" "HEAD")
+      (lambda (diff)
+        ;; stderr shares the output, so anything but a diff is a failure.
+        (if (or (string-empty-p diff) (string-prefix-p "diff --git " diff))
+            (funcall ok diff)
+          (funcall fail (format "git diff printed no diff: %s" (string-trim diff)))))
+      fail))
+   fail))
+
+(defun arc-self--git (dir args ok fail)
+  "Run git ARGS in DIR; call OK with its output, or FAIL with an error message."
   (arc-loop--start
-   "self-git" (append (list "git" "-C" (arc-session-project session)) args)
+   "self-git" (append (list "git" "-C" dir) args)
    (lambda (exit output)
      (if (zerop exit)
-         (funcall callback output)
-       (arc-self--failed session (format "git %s failed: %s" (car args)
-                                         (string-trim output)))))))
+         (funcall ok output)
+       (funcall fail (format "git %s failed: %s" (car args) (string-trim output)))))))
+
+(defun arc-self--notice (session text)
+  "Add a notice with TEXT to SESSION."
+  (arc-session-add-entry session (list :type 'notice :text text)))
 
 (defun arc-self--failed (session text)
-  "Tell SESSION that this turn was not gated, because of TEXT."
-  (arc-session-add-entry
-   session (list :type 'notice :text (concat "This turn's changes were not gated: " text)))
-  (arc-self--taken session nil))
+  "Tell SESSION that this turn was not gated, because of TEXT.
+The take ends even if the notice signals, so the session is gated again."
+  (unwind-protect
+      (arc-self--notice session (concat "This turn's changes were not gated: " text))
+    (arc-self--taken session nil)))
 
 (defun arc-self--taken (session diff)
   "End SESSION's take with DIFF, nil on failure, and take again if wanted."
@@ -216,6 +236,156 @@ clears what was pending."
     (plist-put state :pending nil)
     (when pending (arc-self--gate session pending))))
 
+;;;; Applying a proposal
+
+(defun arc-self-apply (session entry-id)
+  "Apply SESSION's proposal ENTRY-ID to the live checkout, commit it and reload it.
+Each git step runs as a process and starts the next from its callback.
+A failed commit unapplies the patch, and a failed reload reverts the commit."
+  (let* ((entry (arc-session--entry session entry-id))
+         (state (arc-self--state session))
+         (repo (arc-self-repository))
+         (files (plist-get entry :files))
+         (journal (plist-get (plist-get entry :verdict) :journal))
+         (patch nil)
+         (finish
+          (lambda (status note text)
+            ;; Clear the flag first, so no later signal leaves A refused.
+            (plist-put state :applying nil)
+            (ignore-errors (delete-file patch))
+            (when (and status journal) (arc-loop-journal-set-status journal status note))
+            (arc-self--notice session text)))
+         (fail (lambda (text) (funcall finish "apply-failed" text (concat "Not applied: " text))))
+         (revert
+          (lambda (sha text)
+            (arc-self--git
+             repo '("revert" "--no-edit" "HEAD")
+             (lambda (_)
+               (arc-self--reload files)
+               (funcall fail (concat text ".  The commit was reverted")))
+             (lambda (err)
+               (funcall fail (format "%s.  %s; revert %s by hand" text err sha)))))))
+    (when (or (memq (arc-session-status session) '(working needs-you))
+              (plist-get state :taking) (plist-get state :applying))
+      (user-error "Wait until the session is idle before applying"))
+    (unless (arc-chat--proposal-applicable-p entry)
+      (user-error "This proposal cannot be applied"))
+    (plist-put state :applying t)
+    (setq patch (make-temp-file "arc-self-" nil ".patch" (plist-get entry :diff)))
+    (arc-self--git
+     repo (append '("status" "--porcelain" "--") files)
+     (lambda (dirty)
+       (if (not (string-empty-p dirty))
+           (funcall finish nil nil (format "Not applied: %s has uncommitted changes to %s"
+                                           repo (string-join files ", ")))
+         (arc-self--git
+          repo (list "apply" "--index" patch)
+          (lambda (_)
+            (arc-self--git
+             repo (append (list "commit" "-q" "-m" (arc-self--commit-message session entry) "--")
+                          files)
+             (lambda (_)
+               (arc-self--git
+                repo '("rev-parse" "HEAD")
+                (lambda (out)
+                  (let* ((sha (string-trim out))
+                         (err (arc-self--reload files)))
+                    (if err
+                        (funcall revert sha err)
+                      (arc-self--reload-daemon
+                       files
+                       (lambda (err notice)
+                         (if err
+                             (funcall revert sha err)
+                           (arc-session-update-entry session entry-id (list :applied sha))
+                           (funcall finish "applied" (concat "sha " sha)
+                                    (format "Applied as %s and reloaded: %s"
+                                            sha (string-join files ", ")))
+                           (when notice (arc-self--notice session notice))
+                           (arc-self--reset-worktree session entry sha)))))))
+                fail))
+             (lambda (err)
+               (arc-self--git repo (list "apply" "-R" "--index" patch)
+                              (lambda (_) (funcall fail err))
+                              (lambda (e) (funcall fail (format "%s; undoing the patch: %s" err e)))))))
+          fail)))
+     fail)))
+
+(defun arc-self--commit-message (session entry)
+  "The commit message for SESSION's proposal ENTRY, which carries its verdict."
+  (let* ((v (plist-get entry :verdict))
+         (before (plist-get v :before))
+         (after (plist-get v :after)))
+    (concat "self: " (string-remove-prefix "self: " (arc-session-title session)) "\n\n"
+            (format "Proposal from ARC session %s, journal row %s.\n"
+                    (arc-session-id session) (plist-get v :journal))
+            (format "Gate: static %s, test %s, score %s.\n"
+                    (plist-get v :static) (plist-get v :test)
+                    (if (and before after)
+                        (format "%s -> %s" (arc-loop--primary before) (arc-loop--primary after))
+                      "n/a"))
+            (and (equal (plist-get v :status) "needs-you")
+                 "Approved by hand: it changes an existing test.\n"))))
+
+(defun arc-self--reload-form (file)
+  "The form that loads FILE from the checkout, or unloads its feature when deleted."
+  (let ((path (expand-file-name file (arc-self-repository)))
+        (feature (intern (file-name-sans-extension file))))
+    (if (file-exists-p path)
+        `(load ,path nil t t)
+      `(when (featurep ',feature) (unload-feature ',feature t)))))
+
+(defun arc-self--reload (files)
+  "Reload the root-level `.el' FILES in this Emacs.
+Return nil, or the first error message; an error does not stop the rest."
+  (let (first)
+    (dolist (file files first)
+      (when (string-match-p "\\`[^/]+\\.el\\'" file)
+        (condition-case err
+            (eval (arc-self--reload-form file) t)
+          (error (setq first (or first (format "%s: %s" file (error-message-string err))))))))))
+
+(defun arc-self--reload-daemon (files callback)
+  "Reload the retrieval files among FILES in the `arc' daemon.
+Call CALLBACK with an error message or nil, and a notice or nil."
+  (let ((retrieval (cl-remove-if-not (lambda (f) (arc-loop-retrieval-p (list f))) files)))
+    (cond
+     ((null retrieval) (funcall callback nil nil))
+     ((not (server-running-p "arc"))
+      (funcall callback nil "The arc daemon is not running; it loads the checkout when it starts"))
+     (t
+      (arc-loop--start
+       "self-daemon"
+       (append arc-self-daemon-command
+               (list (prin1-to-string
+                      `(progn ,@(mapcar #'arc-self--reload-form retrieval) t))))
+       (lambda (exit output)
+         (funcall callback
+                  (unless (zerop exit)
+                    (format "the arc daemon's reload exited %d: %s" exit (string-trim output)))
+                  nil)))))))
+
+(defun arc-self--reset-worktree (session entry sha)
+  "Reset SESSION's worktree to SHA, unless it changed since ENTRY was proposed."
+  (let ((state (arc-self--state session))
+        (wt (arc-session-project session))
+        (left (lambda (why)
+                (arc-self--taken session nil)
+                (arc-self--notice session (concat why "; the worktree was left as is")))))
+    (if (plist-get state :taking)
+        (arc-self--notice session "The worktree is being read; it was left as is")
+      ;; Held as a take, so a turn that ends meanwhile waits for it.
+      (plist-put state :taking t)
+      (arc-self--worktree-diff
+       wt
+       (lambda (diff)
+         (if (not (equal diff (plist-get entry :diff)))
+             (funcall left "The worktree has newer changes")
+           (arc-self--git wt (list "reset" "-q" "--hard" sha)
+                          (lambda (_) (arc-self--taken session nil))
+                          left)))
+       left))))
+
 ;;;; Acting on a proposal
 
 (defun arc-self--act (session entry-id action)
@@ -228,7 +398,7 @@ clears what was pending."
          (user-error "Only a needs-you proposal can be approved"))
        (when (yes-or-no-p "This proposal changes an existing test. Approve it? ")
          (arc-session-update-entry session entry-id '(:approved t))))
-      ('apply (user-error "not yet"))
+      ('apply (arc-self-apply session entry-id))
       (_ (error "Unknown proposal action: %S" action)))))
 
 (defun arc-self--show-diff (session entry)

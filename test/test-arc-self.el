@@ -221,32 +221,39 @@ CALLS is every verdict the callback saw, oldest first."
 (provide 'arc-search)
 " n))
 
+(defmacro ase--with-scores (base cand &rest body)
+  "Run BODY with the score batch answering BASE for the baseline and CAND."
+  (declare (indent 2))
+  `(let ((orig (symbol-function 'arc-loop--start))
+         (arc-eval-set-file (expand-file-name "test/fixtures/eval-set-sample.eld" ase-root)))
+     (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
+               ((symbol-function 'arc-loop--cache-file)
+                (lambda (class _c &optional basep)
+                  (expand-file-name (format "cache-%s-%s.eld" class (if basep "base" "cand"))
+                                    arc-loop-scratch-directory)))
+               ((symbol-function 'arc-eval--better-p)
+                (lambda (a b) (> (car a) (car b))))
+               ((symbol-function 'arc-loop--start)
+                (lambda (name command callback &optional env)
+                  (let ((driver (and (member "-l" command)
+                                     (seq-find (lambda (a) (string-match-p "/driver-" a))
+                                               command))))
+                    (if (not driver)
+                        (funcall orig name command callback env)
+                      (with-temp-file (concat driver ".result")
+                        (prin1 (if (string-match-p "/candidate-[^/]*/driver-" driver)
+                                   ,cand ,base)
+                               (current-buffer)))
+                      (funcall callback 0 "")
+                      nil)))))
+       ,@body)))
+
 (defun ase--score (base cand)
   "Gate a retrieval proposal with the score batch answering BASE and CAND.
 Return the final verdict."
-  (let ((orig (symbol-function 'arc-loop--start))
-        (arc-eval-set-file (expand-file-name "test/fixtures/eval-set-sample.eld" ase-root)))
-    (cl-letf (((symbol-function 'arc-loop--preconditions) #'ignore)
-              ((symbol-function 'arc-loop--cache-file)
-               (lambda (class _c &optional basep)
-                 (expand-file-name (format "cache-%s-%s.eld" class (if basep "base" "cand"))
-                                   arc-loop-scratch-directory)))
-              ((symbol-function 'arc-eval--better-p)
-               (lambda (a b) (> (car a) (car b))))
-              ((symbol-function 'arc-loop--start)
-               (lambda (name command callback &optional env)
-                 (let ((driver (and (member "-l" command)
-                                    (seq-find (lambda (a) (string-match-p "/driver-" a))
-                                              command))))
-                   (if (not driver)
-                       (funcall orig name command callback env)
-                     (with-temp-file (concat driver ".result")
-                       (prin1 (if (string-match-p "/candidate-[^/]*/driver-" driver) cand base)
-                              (current-buffer)))
-                     (funcall callback 0 "")
-                     nil)))))
-      (car (ase--gate (ase--diff arc-self-repository
-                                 `(("arc-search.el" . ,(ase--search 2)))))))))
+  (ase--with-scores base cand
+    (car (ase--gate (ase--diff arc-self-repository
+                               `(("arc-search.el" . ,(ase--search 2))))))))
 
 (ert-deftest ase-a-retrieval-proposal-runs-the-score-gate ()
   (ase--with-repo
@@ -413,8 +420,7 @@ Return the final verdict."
                 (should (equal (file-name-as-directory (arc-session-project session))
                                default-directory))
                 (should (equal (plist-get p :diff) (buffer-string))))
-            (kill-buffer)))
-        (should-error (funcall (plist-get p :act) 'apply) :type 'user-error)))))
+            (kill-buffer)))))))
 
 (ert-deftest ase-a-new-file-is-part-of-the-candidate ()
   (ase--with-self
@@ -591,6 +597,211 @@ Return the final verdict."
             (should (memq 'arc-self--on-event arc-session-events-functions)))
         (require 'arc-self)
         (delete-directory arc-session-directory t)))))
+
+;;; Applying a proposal ---------------------------------------------------------
+
+(defvar ase--explode)
+
+(defun ase--accepted-proposal (edits)
+  "Start a self session through `arc-self-new', make EDITS in its worktree, end a turn.
+Return the session once its proposal has a final verdict."
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "demo"))
+            ((symbol-function 'arc-session--choose-backend) (lambda (&rest _) "test"))
+            ((symbol-function 'arc-session--backend) (lambda (_) (make-arc-test-backend)))
+            ((symbol-function 'pop-to-buffer) #'ignore))
+    (arc-self-new))
+  (let ((session (arc-test-wait-until (lambda () (car (arc-session-all))) 10)))
+    (pcase-dolist (`(,file . ,content) edits)
+      (ase--write (arc-session-project session) file content))
+    (ase--turn session)
+    (should (equal "accepted" (plist-get (plist-get (ase--final-proposal session) :verdict)
+                                         :status)))
+    session))
+
+(defun ase--apply (session)
+  "Press `A' on SESSION's newest proposal and wait for every step to finish."
+  (let ((state (arc-self--state session)))
+    (funcall (plist-get (car (last (ase--proposals session))) :act) 'apply)
+    (arc-test-wait-until (lambda () (not (or (plist-get state :applying)
+                                             (plist-get state :taking))))
+                         30)))
+
+(defun ase--notices (session)
+  "The text of SESSION's notices, joined by newlines."
+  (mapconcat (lambda (e) (plist-get e :text))
+             (cl-remove-if-not (lambda (e) (eq (plist-get e :type) 'notice))
+                               (arc-session-entries session))
+             "\n"))
+
+(defun ase--applied-row (session)
+  "The journal row of SESSION's newest proposal."
+  (ase--row (plist-get (plist-get (car (last (ase--proposals session))) :verdict) :journal)))
+
+(defmacro ase--with-daemon-log (running &rest body)
+  "Run BODY with the daemon command appending its form to `log', a temp file.
+RUNNING is what `server-running-p' returns."
+  (declare (indent 1))
+  `(let* ((log (expand-file-name "daemon.log" arc-self-worktree-directory))
+          (arc-self-daemon-command
+           (list "sh" "-c" (format "printf '%%s\\n' \"$1\" >> %s" log) "sh")))
+     (cl-letf (((symbol-function 'server-running-p) (lambda (&rest _) ,running)))
+       ,@body)))
+
+(ert-deftest ase-apply-patches-commits-and-reloads ()
+  (ase--with-self
+    (load (expand-file-name "arc-demo.el" arc-self-repository) nil t t)
+    (should (= 1 (arc-demo-value)))
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (ase--apply session)
+      (let ((head (string-trim (ase--git arc-self-repository "rev-parse" "HEAD")))
+            (p (car (last (ase--proposals session)))))
+        (should (= 2 (arc-demo-value)))
+        (should (equal "self: demo\n" (ase--git arc-self-repository "log" "-1" "--format=%s")))
+        (should (string-search "journal row"
+                               (ase--git arc-self-repository "log" "-1" "--format=%b")))
+        (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+        (should (string-suffix-p (concat "sha " head) (plist-get (ase--applied-row session) :note)))
+        (should (equal head (plist-get p :applied)))
+        (should (string-search (format "Applied as %s and reloaded: arc-demo.el" head)
+                               (ase--notices session)))
+        (should (string-empty-p (ase--git (arc-session-project session) "diff" "HEAD")))))))
+
+(ert-deftest ase-the-commit-message-carries-the-verdict ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (ase--apply session)
+      (let ((body (ase--git arc-self-repository "log" "-1" "--format=%B")))
+        (should (string-search "Gate: static pass, test pass, score n/a." body))
+        (should (string-search (format "Proposal from ARC session %s, journal row %s."
+                                       (arc-session-id session)
+                                       (plist-get (ase--applied-row session) :id))
+                               body))
+        (should-not (string-search "Co-Authored-By" body))))))
+
+(ert-deftest ase-apply-refuses-over-uncommitted-edits ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2)))))
+          (head (ase--git arc-self-repository "rev-parse" "HEAD")))
+      (ase--write arc-self-repository "arc-demo.el" (ase--demo-returning 5))
+      (let ((status (ase--git arc-self-repository "status" "--porcelain")))
+        (ase--apply session)
+        (should (equal status (ase--git arc-self-repository "status" "--porcelain")))
+        (should (equal head (ase--git arc-self-repository "rev-parse" "HEAD")))
+        (should (string-search "() 5)" (with-temp-buffer
+                                         (insert-file-contents
+                                          (expand-file-name "arc-demo.el" arc-self-repository))
+                                         (buffer-string))))
+        (should (string-match-p "uncommitted changes" (ase--notices session)))
+        (should (equal "accepted" (plist-get (ase--applied-row session) :status)))
+        (should-not (plist-get (car (last (ase--proposals session))) :applied))))))
+
+(ert-deftest ase-the-commit-holds-only-the-proposals-files ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (ase--write arc-self-repository "notes.txt" "mine\n")
+      (ase--git arc-self-repository "add" "notes.txt")
+      (ase--apply session)
+      (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+      (should (equal "arc-demo.el\n"
+                     (ase--git arc-self-repository "show" "--name-only" "--format=" "HEAD")))
+      (should (equal "notes.txt\n"
+                     (ase--git arc-self-repository "diff" "--cached" "--name-only"))))))
+
+(ert-deftest ase-a-reload-error-reverts-the-commit ()
+  (ase--with-self
+    (load (expand-file-name "arc-demo.el" arc-self-repository) nil t t)
+    (let ((session (ase--accepted-proposal
+                    `(("arc-demo.el"
+                       . ,(ase--demo-returning
+                           2 "(when (boundp 'ase--explode) (error \"boom\"))\n")))))
+          (ase--explode t))
+      (ase--apply session)
+      (should (string-match-p "\\`Revert \"self: demo\"\nself: demo\n\\'"
+                              (ase--git arc-self-repository "log" "-2" "--format=%s")))
+      (should (= 1 (arc-demo-value)))
+      (let ((row (ase--applied-row session)))
+        (should (equal "apply-failed" (plist-get row :status)))
+        (should (string-search "boom" (plist-get row :note))))
+      (should (string-match-p "Not applied: .*boom.*reverted" (ase--notices session)))
+      (should-not (plist-get (car (last (ase--proposals session))) :applied)))))
+
+(ert-deftest ase-a-retrieval-file-is-reloaded-in-the-daemon ()
+  (ase--with-self
+    (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 1))))
+    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5))))
+      (ase--with-scores base base
+        (ase--with-daemon-log t
+          (let ((session (ase--accepted-proposal `(("arc-search.el" . ,(ase--search 2))))))
+            (ase--apply session)
+            (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+            (should (string-search "score 0.5 -> 0.5."
+                                   (ase--git arc-self-repository "log" "-1" "--format=%b")))
+            (let ((lines (with-temp-buffer (insert-file-contents log)
+                                           (split-string (buffer-string) "\n" t))))
+              (should (= 1 (length lines)))
+              (should (string-search "(load " (car lines)))
+              (should (string-search (prin1-to-string
+                                      (expand-file-name "arc-search.el" arc-self-repository))
+                                     (car lines))))))))))
+
+(ert-deftest ase-a-missing-daemon-is-skipped-with-a-notice ()
+  (ase--with-self
+    (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 1))))
+    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5))))
+      (ase--with-scores base base
+        (ase--with-daemon-log nil
+          (let ((session (ase--accepted-proposal `(("arc-search.el" . ,(ase--search 2))))))
+            (ase--apply session)
+            (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+            (should-not (file-exists-p log))
+            (should (string-match-p "daemon" (ase--notices session)))))))))
+
+(ert-deftest ase-a-daemon-reload-failure-reverts ()
+  (ase--with-self
+    (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 1))))
+    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5)))
+          (arc-self-daemon-command '("sh" "-c" "exit 1" "sh")))
+      (ase--with-scores base base
+        (cl-letf (((symbol-function 'server-running-p) (lambda (&rest _) t)))
+          (let ((session (ase--accepted-proposal `(("arc-search.el" . ,(ase--search 2))))))
+            (ase--apply session)
+            (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
+            (should (string-prefix-p "Revert \"self: demo\"\n"
+                                     (ase--git arc-self-repository "log" "-2" "--format=%s")))
+            (should (string-search "() 1)" (ase--git arc-self-repository
+                                                     "show" "HEAD:arc-search.el")))))))))
+
+(ert-deftest ase-apply-refuses-while-working ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2)))))
+          (head (ase--git arc-self-repository "rev-parse" "HEAD")))
+      (arc-session-set-status session 'working)
+      (should-error (funcall (plist-get (car (last (ase--proposals session))) :act) 'apply)
+                    :type 'user-error)
+      (accept-process-output nil 0.5)
+      (should (equal head (ase--git arc-self-repository "rev-parse" "HEAD")))
+      (should (equal "" (ase--git arc-self-repository "status" "--porcelain"))))))
+
+(ert-deftest ase-apply-leaves-a-worktree-with-newer-changes ()
+  (ase--with-self
+    (let* ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2)))))
+           (wt (arc-session-project session)))
+      (ase--write wt "arc-demo.el" (ase--demo-returning 3))
+      (ase--apply session)
+      (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+      (should (string-search "() 3)" (with-temp-buffer
+                                       (insert-file-contents (expand-file-name "arc-demo.el" wt))
+                                       (buffer-string))))
+      (should (string-match-p "worktree has newer changes" (ase--notices session))))))
+
+(ert-deftest ase-a-failed-take-clears-taking-even-if-the-notice-signals ()
+  (ase--with-self
+    (let* ((session (ase--self-session))
+           (state (arc-self--state session)))
+      (plist-put state :taking t)
+      (cl-letf (((symbol-function 'arc-session-add-entry) (lambda (&rest _) (error "no"))))
+        (should-error (arc-self--failed session "x")))
+      (should-not (plist-get state :taking)))))
 
 (provide 'test-arc-self)
 ;;; test-arc-self.el ends here

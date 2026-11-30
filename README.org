@@ -230,6 +230,42 @@ restart, starts its agent again. If the agent offers ACP ~session/load~, ARC
 replays the stored conversation into the chat. Otherwise it stops the agent
 and opens the saved transcript read-only.
 
+*** Self-improvement
+
+A self-improvement session is an agent session that changes ARC itself. Start
+one with ~I~ in the pane or ~M-x arc-self-new~. The agent works in a detached
+git worktree of the checkout, under ~arc-self-worktree-directory~
+(=~/.cache/arc/self/= by default). Each time the agent goes idle, the
+worktree's diff against ~HEAD~ is a proposal, and ARC gates it:
+
+| Proposal touches  | Accepted when                                                     |
+|-------------------+-------------------------------------------------------------------|
+| No retrieval file | the static and test gates pass                                    |
+| A retrieval file  | the static and test gates pass, and the score shows no regression |
+
+A proposal that touches ~arc-loop.el~, ~test/run.sh~, the test helpers or a
+grader symbol is refused. One that changes or deletes an existing test is
+~needs-you~: it runs every gate, then waits for your approval.
+
+On a proposal in the chat buffer, ~RET~ shows the diff, ~a~ approves a
+~needs-you~ proposal, and ~A~ applies an accepted or approved one. ~A~ works
+only while the session is idle, and refuses when the checkout has uncommitted
+changes to the proposal's files. It then:
+
+1. applies the diff to the checkout with ~git apply --index~;
+2. commits only those files, as =self: TITLE=, with the gate verdict in the body;
+3. loads each changed root-level =.el= file into this Emacs, and each
+   retrieval file into the ~arc~ daemon when it runs;
+4. marks the journal row ~applied~ and resets the worktree to the new commit.
+
+If the commit fails, ARC takes the patch back out. If a reload fails, ARC
+reverts the commit and reloads the previous files, and the row says
+~apply-failed~. To undo an applied proposal later, ~git revert~ its commit.
+
+A changed ~defvar~ or ~defcustom~ default takes effect at the next restart,
+because ~load~ keeps a variable that is already bound. The interactive Emacs
+must load ARC from the git checkout; ~arc-self-new~ refuses otherwise.
+
 *** Running the live-agent tests
 
 The suite never starts a real agent, apart from two opt-in tests. They each
