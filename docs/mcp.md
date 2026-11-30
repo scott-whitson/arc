@@ -220,7 +220,9 @@ above.
 - `ARC_TIMEOUT`: seconds to wait for the daemon on each call, default `30`.
   It needs coreutils `timeout`; without it calls wait indefinitely.
 - `ARC_SOCKET`: the daemon's server socket name or path, passed to
-  `emacsclient -s`. Unset, `emacsclient` uses its default daemon.
+  `emacsclient -s`. Unset, it is `arc`, the serving daemon that
+  `arc-serve.el` starts. Set it empty to reach `emacsclient`'s default
+  daemon instead.
 
 The daemon reads ARC's index plan, enabled collections, scopes and embedding
 provider from `~/.config/arc/config.eld` (or `$ARC_CONFIG`) when that file

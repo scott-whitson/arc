@@ -42,7 +42,8 @@ usage: arc <command> [options]
 Options must come before `--'; everything after it is the query, so a
 query may start with `-'.  ARC_TIMEOUT (default 30) is the seconds to
 wait for the daemon.  ARC_SOCKET names the daemon's server socket
-(passed as `emacsclient -s'); unset, emacsclient's default is used.
+(passed as `emacsclient -s'); unset, it is `arc', the serving daemon
+(arc-serve.el).  Set it empty to use emacsclient's default socket.
 
 Exit: 0 ok, 1 error, 2 emacs daemon not running, 3 emacs daemon busy.
 USAGE
@@ -97,11 +98,15 @@ evaluate() {
 
 command -v emacsclient >/dev/null 2>&1 || die "emacsclient not found on PATH"
 
-# ARC_SOCKET selects a daemon other than the default one: a dedicated
-# serving daemon (`emacs --daemon=arc'), or a scratch daemon a test starts
-# so it never touches the operator's own.
+# Retrieval goes to the serving daemon (`arc', started by arc-serve.el) unless
+# ARC_SOCKET says otherwise.  Defaulting to emacsclient's own socket reached the
+# operator's interactive Emacs, which may hold an older arc than the config file
+# expects; every harness whose MCP entry forgot ARC_SOCKET then failed on load.
+# ARC_SOCKET= (set, empty) restores emacsclient's default; a test sets a
+# scratch socket so it never touches the operator's daemons.
 client=(emacsclient)
-[ -n "${ARC_SOCKET:-}" ] && client+=(-s "$ARC_SOCKET")
+socket="${ARC_SOCKET-arc}"
+[ -n "$socket" ] && client+=(-s "$socket")
 
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
