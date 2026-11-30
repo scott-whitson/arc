@@ -408,6 +408,21 @@ is named for computing a path and is called from tests that should not be
 creating directories."
   (make-directory arc-loop-scratch-directory t))
 
+(defconst arc-loop--gated-directories '("test" "bin" "docs")
+  "Directories the scratch copy carries whole, besides the root `arc*.el' files.
+Several suites read bin/arc, README.org and docs/; without them the test
+gate failed every candidate, the null one too.")
+
+(defun arc-loop--gated-file-p (file)
+  "Non-nil when FILE, relative to the repository, is in the scratch copy.
+A root-level `arc*.el' file, README.org, or a file under one of
+`arc-loop--gated-directories'.  `arc-loop--scratch-copy' copies exactly
+these, so a proposal touching anything else cannot be gated."
+  (or (and (not (string-search "/" file))
+           (or (equal file "README.org")
+               (string-match-p (wildcard-to-regexp "arc*.el") file)))
+      (member (car (split-string file "/")) arc-loop--gated-directories)))
+
 (defun arc-loop--scratch-copy (&optional root)
   "Return a fresh copy of ROOT, default the repo root, to patch and gate in.
 Copying beats a git worktree here: the gates need a directory that a
@@ -419,9 +434,7 @@ indistinguishable from an unrelated branch."
         (root (or root (arc-loop--repo-root))))
     (dolist (f (file-expand-wildcards (expand-file-name "arc*.el" root)))
       (copy-file f (expand-file-name (file-name-nondirectory f) dst) t))
-    ;; Not only test/: several suites read bin/arc, README.org and docs/, and
-    ;; without them the test gate failed every candidate, the null one too.
-    (dolist (d '("test" "bin" "docs"))
+    (dolist (d arc-loop--gated-directories)
       (copy-directory (expand-file-name d root) (expand-file-name d dst) t nil))
     (copy-file (expand-file-name "README.org" root) (expand-file-name "README.org" dst) t)
     dst))
@@ -439,7 +452,7 @@ for a multi-file diff that adds and deletes files."
             (insert diff)
             (unless (string-suffix-p "\n" diff) (insert "\n")))
           (and (or (null target) (file-exists-p (expand-file-name target scratch)))
-               (zerop (call-process "patch" nil nil nil "-p1" "-d" scratch "-i" patchfile))))
+               (zerop (call-process "patch" nil nil nil "-N" "-f" "-p1" "-d" scratch "-i" patchfile))))
       (ignore-errors (delete-file patchfile)))))
 
 ;;; The sandbox --------------------------------------------------------------
@@ -1232,20 +1245,25 @@ journal row's :journal.  Return nil at once: every gate runs in a process."
 
 (defun arc-loop--gate-prepare (state)
   "Refuse, or copy REPO and apply the diff, then go on to the static gate."
-  (let ((diff (plist-get state :diff))
-        (files (plist-get state :files)))
-    (if-let* ((refusal (arc-loop-proposal-refusal diff)))
-        (arc-loop--gate-end state "refused" refusal)
-      (if (not (arc-loop--sandbox-available-p))
-          (arc-loop--gate-end state "gated-out" "no sandbox: install bubblewrap")
-        (let* ((scratch (arc-loop--scratch-copy (plist-get state :repo)))
-               (state (plist-put state :scratch scratch))
-               (before (arc-loop-test-snapshot scratch files)))
-          (if (not (arc-loop--apply-diff scratch nil diff))
-              (arc-loop--gate-end state "gated-out" "does not apply to the live checkout")
-            (arc-loop--gate-static
-             (plist-put state :changed-test
-                        (arc-loop-changes-existing-tests-p before scratch)))))))))
+  (let* ((diff (plist-get state :diff))
+         (files (plist-get state :files))
+         (refusal (arc-loop-proposal-refusal diff))
+         (outside (cl-find-if-not #'arc-loop--gated-file-p files)))
+    (cond
+     (refusal (arc-loop--gate-end state "refused" refusal))
+     (outside (arc-loop--gate-end state "refused"
+                                  (format "outside the gated tree: %s" outside)))
+     ((not (arc-loop--sandbox-available-p))
+      (arc-loop--gate-end state "gated-out" "no sandbox: install bubblewrap"))
+     (t
+      (let* ((scratch (arc-loop--scratch-copy (plist-get state :repo)))
+             (state (plist-put state :scratch scratch))
+             (before (arc-loop-test-snapshot scratch files)))
+        (if (not (arc-loop--apply-diff scratch nil diff))
+            (arc-loop--gate-end state "gated-out" "does not apply to the live checkout")
+          (arc-loop--gate-static
+           (plist-put state :changed-test
+                      (arc-loop-changes-existing-tests-p before scratch)))))))))
 
 (defun arc-loop--gate-static (state)
   "Byte-compile the root-level `.el' files the proposal leaves in the scratch."

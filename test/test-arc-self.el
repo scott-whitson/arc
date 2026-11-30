@@ -188,6 +188,16 @@ CALLS is every verdict the callback saw, oldest first."
       (should (equal "refused" (plist-get (ase--row (plist-get final :journal)) :status)))
       (should (ase--no-scratch-left)))))
 
+(ert-deftest ase-gate-refuses-a-file-outside-the-gated-tree ()
+  "The scratch copy carries no .gitignore, so a patch to it cannot be gated."
+  (ase--with-repo
+    (ase--commit arc-self-repository '((".gitignore" . "*.elc\n")))
+    (let ((final (car (ase--gate (ase--diff arc-self-repository
+                                            '((".gitignore" . "*.elc\n*.log\n")))))))
+      (should (equal "refused" (plist-get final :status)))
+      (should (equal "outside the gated tree: .gitignore" (plist-get final :note)))
+      (should (ase--no-scratch-left)))))
+
 (ert-deftest ase-gate-needs-you-for-an-edited-test ()
   (ase--with-repo
     (let ((final (car (ase--gate (ase--diff arc-self-repository
