@@ -136,7 +136,11 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
 (cl-defmethod arc-backend-mode ((_backend arc-acp-backend) session)
   (plist-get (arc-acp--get session :mode) :currentModeId))
 
-(cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
+(defun arc-acp--launch (backend session on-ready)
+  "Run BACKEND's agent for SESSION, initialize it, and call ON-READY.
+ON-READY is called with SESSION once `initialize' has answered, and the
+capabilities are known.  `arc-backend-start' and `arc-backend-resume'
+differ only in what they ask the agent next."
   (let* ((project (arc-session-project session))
          (default-directory (if (file-directory-p project)
                                 (file-name-as-directory project)
@@ -166,6 +170,10 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
                      (arc-acp--notification session method params))
                    :on-shutdown (lambda (_conn) (arc-acp--shutdown session)))))
         (puthash conn session arc-acp--sessions)
+        ;; A resumed session may have had an agent before, whose exit set
+        ;; `:ended'; the new agent's exit must not be taken as intended.
+        (arc-acp--put session :ended nil)
+        (arc-acp--put session :held nil)
         (arc-acp--put session :conn conn)
         (arc-acp--put session :process proc)
         (jsonrpc-async-request
@@ -181,7 +189,55 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
          :success-fn
          (lambda (result)
            (arc-acp--put session :capabilities (plist-get result :agentCapabilities))
-           (arc-acp--open-session session)))))))
+           (funcall on-ready session)))))))
+
+(cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
+  (arc-acp--launch backend session #'arc-acp--open-session))
+
+;;;; Resuming
+
+(defun arc-acp--can-load-p (session)
+  "Return non-nil when SESSION's agent can load a stored session.
+The advertised value is `:json-false' for an agent that cannot, which is
+non-nil in Lisp, so it is compared with `t'."
+  (eq (plist-get (arc-acp-capabilities session) :loadSession) t))
+
+(defun arc-acp--show-transcript (session)
+  "Open SESSION's stored transcript read-only, for an agent that cannot resume."
+  (let ((file (arc-session-file session)))
+    (if (file-exists-p file)
+        (with-current-buffer (find-file-noselect file)
+          (view-mode 1)
+          (pop-to-buffer (current-buffer)))
+      (arc-acp--notice session "There is no stored transcript either."))))
+
+(defun arc-acp--load-session (session)
+  "Ask the agent to replay SESSION's stored conversation, once initialized.
+An agent without `loadSession' is stopped and the transcript file is
+shown instead.  The replay arrives as ordinary `session/update'
+notifications, so it rebuilds the entries by the code that builds them
+live."
+  (if (not (and (arc-acp--can-load-p session) (arc-session-backend-id session)))
+      (progn
+        (arc-acp--notice session "This agent cannot resume a session; showing the transcript.")
+        (arc-acp--kill session)
+        (arc-session-set-status session 'done)
+        (arc-acp--show-transcript session))
+    (setf (arc-session-entries session) nil)
+    (jsonrpc-async-request
+     (arc-acp--get session :conn) "session/load"
+     (list :sessionId (arc-session-backend-id session)
+           :cwd (arc-session-project session)
+           :mcpServers (vconcat (mapcar #'arc-acp--mcp-server arc-session-mcp-servers)))
+     :timeout arc-acp--startup-timeout
+     :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
+     :error-fn (arc-acp--startup-error session "session/load")
+     :success-fn (lambda (_result) (arc-session-turn-ended session nil)))))
+
+(cl-defmethod arc-backend-resume ((backend arc-acp-backend) session)
+  ;; `starting' makes a prompt sent meanwhile wait in the queue.
+  (arc-session-set-status session 'starting)
+  (arc-acp--launch backend session #'arc-acp--load-session))
 
 (defun arc-acp--kill-buffers (session)
   "Kill the buffers `jsonrpc.el' made for SESSION's agent.

@@ -26,6 +26,13 @@
 ;; not, the text goes to the front of the queue and the turn is cancelled,
 ;; so the steer is the next prompt sent, before the agent acts again.
 ;;
+;; A session outlives Emacs in two forms.  A row in the `sessions' table
+;; is what Emacs lists and resumes from.  A markdown transcript, one file
+;; per session in `arc-session-directory', is what the indexer reads, so
+;; past conversations are searchable like any other collection.  Both are
+;; written when a turn ends or the session does, never while it streams,
+;; and both writes are idempotent, so saving twice is harmless.
+;;
 ;; Only the head of `permissions' is shown, so the person answers one
 ;; question at a time and the oldest first.
 
@@ -33,6 +40,9 @@
 
 (require 'cl-lib)
 (require 'arc-config)
+(require 'arc-db)
+(require 'xdg)
+(require 'subr-x)
 
 (cl-defstruct (arc-session (:constructor arc-session--make))
   id backend backend-id project title status entries queue permissions state created)
@@ -69,6 +79,17 @@ speak ACP on its standard input and output."
 `arc-session-project-backends' overrides it per project."
   :type 'string
   :group 'arc)
+
+(defcustom arc-session-directory (expand-file-name "arc/sessions" (xdg-data-home))
+  "Directory holding one markdown transcript per session, named ID.md.
+It is created on the first save.  The `sessions' collection indexes it."
+  :type 'directory
+  :group 'arc)
+
+(defvar arc-session-backend-resolver nil
+  "Function from a backend name to a backend, used for stored sessions.
+`arc-session-load-stored' has only the name the row kept.  The file that
+knows how to build a backend sets this, so this file need not know ACP.")
 
 (defcustom arc-session-project-backends nil
   "Alist of project root to the backend name that project's sessions use.
@@ -262,6 +283,98 @@ a cancel already cleared them, this does nothing."
     (if-let* ((next (car (arc-session-permissions session))))
         (arc-session--show-permission session next)
       (arc-session-set-status session 'working))))
+
+;;;; Persistence
+
+(defun arc-session-file (session)
+  "Return the path of SESSION's transcript."
+  (expand-file-name (concat (arc-session-id session) ".md") arc-session-directory))
+
+(defun arc-session--transcript (session)
+  "Return SESSION's transcript as markdown.
+Thoughts are left out: they are the agent's scratch work, and would
+drown the answers in search results.  A tool call is listed by title."
+  (concat
+   (format "# %s\n\n%s, %s, started %s\n\n"
+           (arc-session-title session) (arc-session-project session)
+           (arc-backend-name (arc-session-backend session))
+           (format-time-string "%F %R" (arc-session-created session)))
+   (mapconcat
+    (lambda (entry)
+      (pcase (plist-get entry :type)
+        ('user (format "## You\n\n%s\n\n" (plist-get entry :text)))
+        ('agent (format "## Agent\n\n%s\n\n" (plist-get entry :text)))
+        ('tool (format "- Tool: %s\n\n" (or (plist-get entry :title) "untitled")))))
+    (arc-session-entries session) "")))
+
+(defun arc-session--write-transcript (session)
+  "Write SESSION's transcript whole, so a crash never leaves half of one.
+The text goes to a dotted temporary file in the same directory, which the
+indexer ignores, and is then renamed over the target: a rename within one
+directory is atomic."
+  (let ((file (arc-session-file session))
+        (coding-system-for-write 'utf-8-unix))
+    (make-directory arc-session-directory t)
+    (let ((tmp (make-temp-file (expand-file-name ".transcript-" arc-session-directory)
+                               nil ".tmp")))
+      (condition-case err
+          (progn (write-region (arc-session--transcript session) nil tmp nil 'silent)
+                 (rename-file tmp file t))
+        (error (delete-file tmp) (signal (car err) (cdr err)))))))
+
+(defun arc-session-save (session)
+  "Upsert SESSION's row and rewrite its transcript.
+`created' is kept on an update; everything else is current."
+  (sqlite-execute
+   (arc-db)
+   (format "INSERT INTO sessions (id, backend, backend_id, project, title, status, created, updated)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (id) DO UPDATE SET backend = excluded.backend,
+                               backend_id = excluded.backend_id,
+                               project = excluded.project,
+                               title = excluded.title,
+                               status = excluded.status,
+                               updated = excluded.updated;"
+           (arc--sql-quote (arc-session-id session))
+           (arc--sql-quote (arc-backend-name (arc-session-backend session)))
+           (arc--sql-quote (arc-session-backend-id session))
+           (arc--sql-quote (arc-session-project session))
+           (arc--sql-quote (arc-session-title session))
+           (arc--sql-quote (arc-session-status session))
+           (arc-session-created session) (float-time)))
+  (arc-session--write-transcript session))
+
+(defun arc-session--persist (session event _entry)
+  "Hook function: save SESSION when EVENT leaves it at rest.
+A failed save is reported and swallowed, so a full disk cannot break the
+session itself."
+  (when (and (eq event 'status-changed)
+             (memq (arc-session-status session) '(idle done failed)))
+    (condition-case err
+        (arc-session-save session)
+      (error (message "arc-session: could not save %s: %s"
+                      (arc-session-id session) (error-message-string err))))))
+
+(add-hook 'arc-session-events-functions #'arc-session--persist)
+
+(defun arc-session-load-stored ()
+  "Register every stored session that is not registered yet.
+Each is `done' and has no process: it is a record until it is resumed
+with `arc-backend-resume'.  A row whose backend is no longer configured
+is skipped."
+  (pcase-dolist (`(,id ,backend ,backend-id ,project ,title ,created)
+                 (sqlite-select (arc-db) "SELECT id, backend, backend_id, project, title, created
+FROM sessions;"))
+    (unless (arc-session-get id)
+      (condition-case err
+          (let ((session (arc-session--make
+                          :id id :backend (funcall arc-session-backend-resolver backend)
+                          :backend-id backend-id :project project :title title
+                          :status 'done :created created)))
+            (puthash id session arc-session--registry)
+            (arc-session--run session 'created))
+        (error (message "arc-session: skipping stored session %s: %s"
+                        id (error-message-string err)))))))
 
 (provide 'arc-session)
 ;;; arc-session.el ends here

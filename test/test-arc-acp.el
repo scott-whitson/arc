@@ -301,7 +301,8 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (equal (plist-get (plist-get (car (aac--replies)) :error) :code) -32601))))
 
 (ert-deftest aac-start-failure-fails-the-session-with-a-notice ()
-  (let* ((s (arc-session-create
+  (let* ((arc-session-events-functions nil) ; no save: this test has no database
+         (s (arc-session-create
              (make-arc-acp-backend :name "none" :command '("false")) "/tmp" "t")))
     (arc-backend-start (arc-session-backend s) s)
     (aac--wait-status s 'failed)
@@ -330,7 +331,8 @@ SECOND is that option's kind, or t for `reject_once'."
     (should-not (aac--buffers-of s))))
 
 (ert-deftest aac-a-failed-spawn-leaves-no-buffer ()
-  (let ((s (arc-session-create
+  (let* ((arc-session-events-functions nil) ; no save: this test has no database
+         (s (arc-session-create
             (make-arc-acp-backend :name "none" :command '("/nonexistent/agent"))
             "/tmp" "t")))
     (arc-backend-start (arc-session-backend s) s)

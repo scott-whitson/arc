@@ -114,8 +114,13 @@ whatever the writer left; nothing is created or migrated.")
   (format "INSERT INTO kinds (name) VALUES %s ON CONFLICT DO NOTHING;"
           (mapconcat (lambda (k) (format "('%s')" k)) arc-kind-list ", ")))
 
-(defconst arc-db-schema-version 5
+(defconst arc-db-schema-version 6
   "Current schema version.  Bump when adding a migration.
+6 added `sessions': one row per agent session, so the list of sessions
+survives Emacs.  The transcript is not stored here but in a markdown file
+the indexer reads (see `arc-session-save'); the row is what lets Emacs
+list sessions and resume one without parsing files.
+
 5 added `embedder': the model name and width the stored vectors were
 made with.  Without it nothing could tell a query embedded by one model
 from vectors stored by another, and KNN between the two returns
@@ -259,6 +264,17 @@ one interrupted midway through an earlier migration."
 );")
   (unless (sqlite-select db "SELECT 1 FROM embedder;")
     (arc--record-embedder db (or (arc--embeddings-table-width db) arc-embedding-size)))
+  ;; Version 6.  A new table needs no shape check beyond IF NOT EXISTS.
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  backend TEXT,
+  backend_id TEXT,
+  project TEXT,
+  title TEXT,
+  status TEXT,
+  created REAL,
+  updated REAL
+);")
   (sqlite-execute db (format "PRAGMA user_version = %d;" arc-db-schema-version)))
 
 (defun arc-embedder-model (&optional provider)

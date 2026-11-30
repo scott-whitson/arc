@@ -48,6 +48,23 @@ takes the configured model and the width the table was created at -- not
      (let ((arc-embedding-size 9)) (arc--migrate-db db))
      (should (equal 4 (nth 1 (arc-stored-embedder)))))))
 
+(ert-deftest am-a-v5-database-gains-the-sessions-table ()
+  (arc-test-with-temp-db
+   (let ((db (arc-db)))
+     (sqlite-execute db "DROP TABLE sessions;")
+     (sqlite-execute db "PRAGMA user_version = 5;")
+     (should-not (sqlite-select db "SELECT name FROM sqlite_master WHERE name = 'sessions';"))
+     (arc--migrate-db db)
+     (should (equal '("id" "backend" "backend_id" "project" "title" "status" "created" "updated")
+                    (mapcar (lambda (row) (nth 1 row))
+                            (sqlite-select db "PRAGMA table_info(sessions);"))))
+     (should (= arc-db-schema-version
+                (caar (sqlite-select db "PRAGMA user_version;"))))
+     ;; Idempotent: a second run keeps the rows.
+     (sqlite-execute db "INSERT INTO sessions (id) VALUES ('s1');")
+     (arc--migrate-db db)
+     (should (= 1 (caar (sqlite-select db "SELECT count(*) FROM sessions;")))))))
+
 (ert-deftest am-migration-is-idempotent ()
   (arc-test-with-temp-db
    (let ((db (arc-db)))

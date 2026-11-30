@@ -86,6 +86,7 @@
 (require 'cl-lib)
 (require 'llm)
 (require 'arc-db)
+(require 'arc-session)
 (require 'arc-source-file)
 (require 'arc-source-org)
 (require 'arc-source-nixopt)
@@ -425,6 +426,7 @@ see)."
                        ".pi/agent/npm/node_modules/pi-intercom/skills" (getenv "HOME")))
     ("pi-subagents" . ,(expand-file-name
                         ".pi/agent/npm/node_modules/pi-subagents/skills" (getenv "HOME")))
+    ("sessions"    . ,arc-session-directory)
     ("mail"        . ,(expand-file-name ".mail" (getenv "HOME"))))
   "Map a collection name to the directory it indexes.
 Derived from $HOME -- never hardcode an absolute home path here.
@@ -461,6 +463,10 @@ sessions/ and sessions-archive/.  Those are excluded by the collection's
 own ignore file; see the comment there for why, and for what to do if
 you disagree.
 
+`sessions' is the directory `arc-session-directory' defaults to: the
+transcripts `arc-session-save' writes.  It is planned but, like every
+collection, enabled only through `arc-enabled-collections'.
+
 `mail' is configured but deliberately absent from `arc-index-plan'.
 Indexing mail should be something the operator turns on, not something
 that happens because a default changed."
@@ -475,6 +481,7 @@ that happens because a default changed."
   '(("vault" . org) ("home" . file) ("emacs" . file)
     ("claude" . file) ("agent-shell" . file) ("pi" . file)
     ("pi-lens" . file) ("pi-intercom" . file) ("pi-subagents" . file)
+    ("sessions" . file)
     ("nix options" . nixopt) ("hm options" . hmopt) ("builtin manuals" . info))
   "Collections to build and the chunker each uses.
 `vault' must stay on the `org' chunker: the `file' chunker would index

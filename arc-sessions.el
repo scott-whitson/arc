@@ -104,6 +104,8 @@ project's.  Return the chat buffer."
       (pop-to-buffer buffer)
       buffer)))
 
+(setq arc-session-backend-resolver #'arc-session--backend)
+
 ;;;; The sessions pane
 
 (defconst arc-sessions--buffer-name "*ARC sessions*")
@@ -112,6 +114,9 @@ project's.  Return the chat buffer."
   '((working . "●") (needs-you . "◐") (idle . "○")
     (done . "✓") (failed . "✗") (starting . "…"))
   "The mark column for each session status.")
+
+(defvar arc-sessions--loaded nil
+  "Non-nil once the stored sessions have been registered in this Emacs.")
 
 (defvar arc-sessions--timer nil
   "The pending idle timer that will redraw the pane, or nil.")
@@ -216,10 +221,24 @@ newest session; inside a project `needs-you' comes first, then newest."
   (let ((id (tabulated-list-get-id)))
     (and (arc-session-p id) id)))
 
+(defun arc-session--resume (session)
+  "Resume SESSION, or fail it with a notice when its backend cannot start."
+  (condition-case err
+      (arc-backend-resume (arc-session-backend session) session)
+    (error (arc-session-add-entry
+            session (list :type 'notice :text (error-message-string err)))
+           (arc-session-set-status session 'failed))))
+
 (defun arc-sessions-open ()
   "Show the chat buffer of the session at point in the main window."
   (interactive)
   (when-let* ((session (arc-sessions--session-at-point)))
+    ;; A `done' session has no agent.  Resuming rebuilds its entries, so a
+    ;; chat buffer drawn from the old ones is closed first.
+    (when (eq (arc-session-status session) 'done)
+      (when-let* ((old (arc-chat-buffer session)))
+        (kill-buffer old))
+      (arc-session--resume session))
     (let ((buffer (arc-chat-open session))
           (window (cl-find-if-not (lambda (w) (window-parameter w 'window-side))
                                   (window-list nil 'no-minibuffer))))
@@ -241,6 +260,9 @@ newest session; inside a project `needs-you' comes first, then newest."
   (if-let* ((window (get-buffer-window arc-sessions--buffer-name)))
       (delete-window window)
     (let ((buffer (get-buffer-create arc-sessions--buffer-name)))
+      (unless arc-sessions--loaded
+        (setq arc-sessions--loaded t)
+        (arc-session-load-stored))
       (with-current-buffer buffer
         (unless (derived-mode-p 'arc-sessions-mode) (arc-sessions-mode))
         (tabulated-list-print t))

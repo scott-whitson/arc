@@ -8,6 +8,10 @@
 (require 'arc-sessions)
 (require 'arc-test-helpers)
 
+;; The pane loads stored sessions the first time it is shown, which opens
+;; the database.  These tests are about the pane, so they start loaded.
+(setq arc-sessions--loaded t)
+
 (ert-deftest asn-the-project-picks-the-backend ()
   (let ((arc-session-default-backend "pi")
         (arc-session-project-backends '(("~/work/x" . "claude"))))
