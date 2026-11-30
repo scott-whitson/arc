@@ -38,6 +38,12 @@
 ;;     measurement is of code the live query never runs.  That restriction is
 ;;     enforced mechanically rather than trusted, and the harness's own
 ;;     offline-reproduces-live check is a precondition for acceptance.
+;;
+;; A self-improvement session's proposal, a diff over the whole tree, is gated
+;; here too, by `arc-loop-gate-proposal', so the forbidden list protects the
+;; whole decision: no proposal can change the rules that judge it.  That gate
+;; runs asynchronously, because the interactive Emacs must stay usable for the
+;; two to three minutes a suite and a cold score gate take.
 
 ;;; Code:
 
@@ -997,6 +1003,45 @@ LIMIT defaults to 30."
         (special-mode))
       (pop-to-buffer (current-buffer)))))
 
+(defun arc-loop-journal-set-status (id status note)
+  "Set row ID's status to STATUS, and append NOTE to its note on a new line.
+A nil NOTE leaves the note as it is."
+  (sqlite-execute (arc-db)
+                  "UPDATE mutations SET status = ?,
+                          note = CASE WHEN ? IS NULL THEN note
+                                      ELSE coalesce(note, '') || char(10) || ? END
+                   WHERE id = ?;"
+                  (list status note note id)))
+
+(defun arc-loop--journal-row (row before after)
+  "Return ROW, a journal plist, with the objectives BEFORE and AFTER added."
+  (append row
+          (list :objective-before (and before (format "%S" before))
+                :objective-after (and after (format "%S" after))
+                :dev-before (and before (arc-loop--primary before))
+                :dev-after (and after (arc-loop--primary after)))))
+
+(defun arc-loop--test-note (verdict)
+  "The journal note for a failed suite VERDICT: its summary and failing names."
+  (if (plist-get verdict :failures)
+      (format "%s\n%s" (plist-get verdict :summary)
+              (string-join (plist-get verdict :failures) "\n"))
+    (plist-get verdict :summary)))
+
+(defun arc-loop--crash-note (base cand)
+  "The journal note when the BASE or CAND score batch did not finish."
+  (format "baseline %S candidate %S"
+          (or (plist-get base :error) (plist-get base :objective))
+          (or (plist-get cand :error) (plist-get cand :objective))))
+
+(defun arc-loop--disagreement-note (agrees)
+  "The journal note when the offline fusion reproduces only AGREES live top-k.
+AGREES is (AGREE TOTAL), from `arc-loop--offline-agrees-p'."
+  (format "the offline fusion reproduces the live top-k for only %d of %d \
+questions, so every score this loop can compute is of a retriever the caller does \
+not run; a candidate accepted here would be an accident"
+          (car agrees) (cadr agrees)))
+
 ;;; The loop ----------------------------------------------------------------
 
 ;;;###autoload
@@ -1052,11 +1097,7 @@ accepted CODE candidate has no installer yet, and its note says so."
             ;; The summary says a suite failed; the names say which, which is
             ;; the difference between a note somebody can act on and one they
             ;; have to reproduce.
-            (setq status "gated-out"
-                  note (if (plist-get g :failures)
-                           (format "%s\n%s" (plist-get g :summary)
-                                   (string-join (plist-get g :failures) "\n"))
-                         (plist-get g :summary)))
+            (setq status "gated-out" note (arc-loop--test-note g))
             (cl-return-from gate))))
       (let* ((base-cache (arc-loop--cache-file class candidate :baseline))
              (cand-cache (arc-loop--cache-file class candidate))
@@ -1072,10 +1113,7 @@ accepted CODE candidate has no installer yet, and its note says so."
                      (list :ok nil :error "not run: the baseline failed"))))
         (cond
          ((not (and (plist-get base :ok) (plist-get cand :ok)))
-          (setq status "crashed"
-                note (format "baseline %S candidate %S"
-                             (or (plist-get base :error) (plist-get base :objective))
-                             (or (plist-get cand :error) (plist-get cand :objective)))))
+          (setq status "crashed" note (arc-loop--crash-note base cand)))
          (t
           (setq before (plist-get base :objective)
                 after (plist-get cand :objective))
@@ -1085,11 +1123,7 @@ accepted CODE candidate has no installer yet, and its note says so."
             ;; A class B candidate that changes the live query path would
             ;; change `:live-ids' and diverge here for the right reason.
             (if (not (equal (car agrees) (cadr agrees)))
-                (setq status "gated-out"
-                      note (format "the offline fusion reproduces the live top-k for only %d of %d \
-questions, so every score this loop can compute is of a retriever the caller does \
-not run; a candidate accepted here would be an accident"
-                                   (car agrees) (cadr agrees)))
+                (setq status "gated-out" note (arc-loop--disagreement-note agrees))
               (setq status (if (and (arc-eval--better-p after before)
                                     (>= (arc-loop--folds-won base cand)
                                         arc-loop-resample-min-folds))
@@ -1102,20 +1136,210 @@ not run; a candidate accepted here would be an accident"
                                              arc-loop-resample-min-folds))
                                  (plist-get cand :shipped)
                                  (car agrees) (cadr agrees)))))))))
-    (let ((row (list :class class :kind kind :target target :diff (or (plist-get candidate :diff) "")
-                     :eval-set-hash eval-set-hash :corpus-generation corpus-generation
-                     :static-gate static :test-gate test
-                     :objective-before (and before (format "%S" before))
-                     :objective-after (and after (format "%S" after))
-                     :dev-before (and before (arc-loop--primary before))
-                     :dev-after (and after (arc-loop--primary after))
-                     :status status :note note)))
+    (let ((row (arc-loop--journal-row
+                (list :class class :kind kind :target target :diff (or (plist-get candidate :diff) "")
+                      :eval-set-hash eval-set-hash :corpus-generation corpus-generation
+                      :static-gate static :test-gate test :status status :note note)
+                before after)))
       (arc-loop--journal-insert row)
       (message "arc-loop: %s  %s%s" status target
                (if (and before after)
                    (format "  %s -> %s" (arc-loop--primary before) (arc-loop--primary after))
                  ""))
       row)))
+
+;;; A proposal, gated without blocking -------------------------------------
+
+;; Each stage below takes the gate's STATE and either ends the gate with
+;; `arc-loop--gate-end' or starts a process whose callback runs the next stage
+;; through `arc-loop--gate-step'.  STATE is one plist for the whole gate, and
+;; `arc-loop-gate-proposal' creates every key in it, so `plist-put' always
+;; updates it in place: a stage that fails sees everything an earlier one
+;; recorded, the scratch copy above all.
+
+(defun arc-loop--gate-step (state fn &rest args)
+  "Call FN with STATE and ARGS; a signal ends the gate as `crashed'.
+This runs inside a process sentinel, where an uncaught signal is only a
+message and the caller would wait for a final verdict forever."
+  (condition-case err
+      (apply fn state args)
+    (error (arc-loop--gate-end state "crashed" (error-message-string err)))))
+
+(defun arc-loop--gate-verdict (state status)
+  "The verdict plist for STATE with STATUS."
+  (append (list :status status)
+          (cl-loop for k in '(:stage :files :retrieval :static :test :before :after :note)
+                   append (list k (plist-get state k)))))
+
+(defun arc-loop--gate-report (state stage)
+  "Tell STATE's caller that STAGE has begun.  Return STATE with STAGE set."
+  (let ((state (plist-put state :stage stage)))
+    (funcall (plist-get state :callback) (arc-loop--gate-verdict state "gating"))
+    state))
+
+(defun arc-loop--gate-run (state name command next)
+  "Start COMMAND, called NAME, in STATE's scratch copy.
+When it exits, call NEXT with STATE, the exit code and the output."
+  (let ((default-directory (file-name-as-directory (plist-get state :scratch))))
+    (arc-loop--start name command
+                     (lambda (exit output)
+                       (arc-loop--gate-step state next exit output)))))
+
+(defun arc-loop--gate-end (state status &optional note)
+  "End the gate in STATE with STATUS and NOTE: journal it, clean up, report.
+The scratch copy goes first, so no later failure can leave it behind.  A
+journal or callback error is reported as a message rather than signalled,
+because the caller must still get exactly one final verdict."
+  (when-let* ((scratch (plist-get state :scratch)))
+    (ignore-errors (delete-directory scratch t)))
+  (let* ((state (plist-put (plist-put state :stage nil) :note note))
+         (scored (plist-get state :scored))
+         (id (condition-case err
+                 (arc-loop--journal-insert
+                  (arc-loop--journal-row
+                   (list :class (if scored "b" "-") :kind "proposal"
+                         :target (string-join (plist-get state :files) ", ")
+                         :diff (plist-get state :diff)
+                         :eval-set-hash (if scored (plist-get state :eval-set-hash) "-")
+                         :corpus-generation (and scored (plist-get state :corpus-generation))
+                         :static-gate (plist-get state :static)
+                         :test-gate (plist-get state :test)
+                         :status status :note note)
+                   (plist-get state :before) (plist-get state :after)))
+               (error (message "arc-loop: proposal not journaled: %s"
+                               (error-message-string err))
+                      nil))))
+    (condition-case err
+        (funcall (plist-get state :callback)
+                 (append (arc-loop--gate-verdict state status) (list :journal id)))
+      (error (message "arc-loop: proposal callback: %s" (error-message-string err))))))
+
+;;;###autoload
+(defun arc-loop-gate-proposal (repo diff callback)
+  "Gate DIFF, a whole-worktree proposal, against the live checkout REPO.
+Call CALLBACK with a verdict plist when each stage begins, with :status
+\"gating\" and :stage, and once at the end with the final :status and the
+journal row's :journal.  Return nil at once: every gate runs in a process."
+  (let ((files (arc-loop-proposal-files diff)))
+    (arc-loop--gate-step
+     (list :repo repo :diff diff :callback callback
+           :files files :retrieval (and (arc-loop-retrieval-p files) t)
+           :stage nil :static nil :test nil :before nil :after nil :note nil
+           :scratch nil :changed-test nil :scored nil
+           :eval-set-hash nil :corpus-generation nil)
+     #'arc-loop--gate-prepare))
+  nil)
+
+(defun arc-loop--gate-prepare (state)
+  "Refuse, or copy REPO and apply the diff, then go on to the static gate."
+  (let ((diff (plist-get state :diff))
+        (files (plist-get state :files)))
+    (if-let* ((refusal (arc-loop-proposal-refusal diff)))
+        (arc-loop--gate-end state "refused" refusal)
+      (if (not (arc-loop--sandbox-available-p))
+          (arc-loop--gate-end state "gated-out" "no sandbox: install bubblewrap")
+        (let* ((scratch (arc-loop--scratch-copy (plist-get state :repo)))
+               (state (plist-put state :scratch scratch))
+               (before (arc-loop-test-snapshot scratch files)))
+          (if (not (arc-loop--apply-diff scratch nil diff))
+              (arc-loop--gate-end state "gated-out" "does not apply to the live checkout")
+            (arc-loop--gate-static
+             (plist-put state :changed-test
+                        (arc-loop-changes-existing-tests-p before scratch)))))))))
+
+(defun arc-loop--gate-static (state)
+  "Byte-compile the root-level `.el' files the proposal leaves in the scratch."
+  (let* ((scratch (plist-get state :scratch))
+         (els (cl-remove-if-not
+               (lambda (f) (and (string-suffix-p ".el" f) (not (string-search "/" f))
+                                (file-exists-p (expand-file-name f scratch))))
+               (plist-get state :files))))
+    (if (null els)
+        (arc-loop--gate-test (plist-put state :static "n/a"))
+      (arc-loop--gate-run (arc-loop--gate-report state "static") "static"
+                          (arc-loop--static-command scratch els)
+                          #'arc-loop--gate-static-done))))
+
+(defun arc-loop--gate-static-done (state exit output)
+  "Record the static gate's EXIT and OUTPUT, then run the suite or stop."
+  (let* ((g (arc-loop--static-verdict exit output))
+         (state (plist-put state :static (plist-get g :status))))
+    (if (equal (plist-get g :status) "pass")
+        (arc-loop--gate-test state)
+      (arc-loop--gate-end state "gated-out" (format "byte-compile:\n%s" (plist-get g :output))))))
+
+(defun arc-loop--gate-test (state)
+  "Run the package's suite in the scratch copy."
+  (arc-loop--gate-run (arc-loop--gate-report state "test") "test"
+                      (arc-loop--test-command (plist-get state :scratch))
+                      #'arc-loop--gate-test-done))
+
+(defun arc-loop--gate-test-done (state exit output)
+  "Record the suite's EXIT and OUTPUT, then score a retrieval change or decide."
+  (let* ((g (arc-loop--test-verdict exit output))
+         (state (plist-put state :test (plist-get g :status))))
+    (cond ((not (equal (plist-get g :status) "pass"))
+           (arc-loop--gate-end state "gated-out" (arc-loop--test-note g)))
+          ((plist-get state :retrieval) (arc-loop--gate-score state))
+          (t (arc-loop--gate-decide state)))))
+
+(defun arc-loop--gate-batch (state root cache-file sandboxed next)
+  "Start the score batch loading arc from ROOT, with CACHE-FILE.
+SANDBOXED confines it to ROOT.  Call NEXT with STATE and the result."
+  (let ((prep (arc-loop--batch-prepare root cache-file (arc-loop--baseline-apply-form)
+                                       sandboxed)))
+    (arc-loop--start (if sandboxed "score-candidate" "score-baseline")
+                     (plist-get prep :command)
+                     (lambda (exit output)
+                       (arc-loop--gate-step
+                        state (lambda (state)
+                                (funcall next state
+                                         (arc-loop--batch-finish prep exit output)))))
+                     (plist-get prep :environment))))
+
+(defun arc-loop--gate-score (state)
+  "Check the preconditions, then score the baseline from the live checkout.
+A precondition that signals is `crashed', through `arc-loop--gate-step'."
+  (arc-loop--preconditions)
+  (plist-put state :eval-set-hash (arc-loop--eval-set-hash))
+  (plist-put state :corpus-generation (arc-loop--corpus-generation))
+  (plist-put state :scored t)
+  (arc-loop--gate-batch (arc-loop--gate-report state "score") (plist-get state :repo)
+                        (arc-loop--cache-file "b" nil :baseline) nil
+                        #'arc-loop--gate-baseline-done))
+
+(defun arc-loop--gate-baseline-done (state base)
+  "Given the baseline's result BASE, score the candidate in its sandbox."
+  (if (not (plist-get base :ok))
+      (arc-loop--gate-end state "crashed"
+                          (arc-loop--crash-note
+                           base '(:ok nil :error "not run: the baseline failed")))
+    (arc-loop--gate-batch (plist-put state :before (plist-get base :objective))
+                          (plist-get state :scratch)
+                          (arc-loop--cache-file "b" (plist-get state :diff)) t
+                          (lambda (state cand)
+                            (arc-loop--gate-candidate-done state base cand)))))
+
+(defun arc-loop--gate-candidate-done (state base cand)
+  "Decide on the score gate from the results BASE and CAND."
+  (let ((state (plist-put state :after (plist-get cand :objective)))
+        (agrees (plist-get cand :agrees)))
+    (cond ((not (plist-get cand :ok))
+           (arc-loop--gate-end state "crashed" (arc-loop--crash-note base cand)))
+          ((not (equal (car agrees) (cadr agrees)))
+           (arc-loop--gate-end state "gated-out" (arc-loop--disagreement-note agrees)))
+          ((not (arc-loop-no-regression-p base cand))
+           (arc-loop--gate-end state "rejected"
+                               (format "regresses: the baseline wins %d of %d folds"
+                                       (arc-loop--folds-won cand base)
+                                       arc-loop-resample-folds)))
+          (t (arc-loop--gate-decide state)))))
+
+(defun arc-loop--gate-decide (state)
+  "End a gate every stage passed: `needs-you' when an existing test changed."
+  (if-let* ((file (plist-get state :changed-test)))
+      (arc-loop--gate-end state "needs-you" (format "changes an existing test: %s" file))
+    (arc-loop--gate-end state "accepted")))
 
 (defun arc-loop--apply-form (candidate)
   "Return the form that applies CANDIDATE in a gate process, or nil.
