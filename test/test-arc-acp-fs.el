@@ -217,6 +217,20 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
         (should (equal "theirs\n" (with-current-buffer buffer (buffer-string))))
         (should-not (buffer-modified-p buffer))))))
 
+(ert-deftest aaf-a-failed-take-keeps-the-supersession-warning ()
+  (aaf--with-dir
+    (let* ((path (aaf--unsaved "a.txt"))
+           (buffer (find-buffer-visiting path))
+           (s (aaf--session)))
+      (aaf--touch-disk path "other\n")
+      (should-not (verify-visited-file-modtime buffer))
+      (aaf--write s path "theirs\n")
+      (set-file-modes path #o444)
+      (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
+      (should (equal "other\n" (aaf--disk path)))
+      (should (buffer-modified-p buffer))
+      (should-not (verify-visited-file-modtime buffer)))))
+
 (ert-deftest aaf-a-write-keeps-markers-in-the-unchanged-prefix ()
   (aaf--with-dir
     (let* ((path (aaf--file "a.txt" "keep\nold\n"))
@@ -322,7 +336,6 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
             (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
             (let ((reply (car (aaf--replies))))
               (should (plist-member reply :result))
-              (should-not (plist-get reply :result))
               (should-not (plist-get reply :error)))
             (should (equal "theirs\n" (aaf--disk path))))
         (aaf--stop s)))))

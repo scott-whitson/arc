@@ -10,7 +10,8 @@
 ;;
 ;;   (:capabilities (:loadSession t)   ; initialize result agentCapabilities
 ;;    :turns (STEPS ...)               ; one list of steps per session/prompt
-;;    :load-updates (UPDATE ...)       ; sent before session/load is answered
+;;    :load-updates (UPDATE ...)       ; sent before session/load is answered;
+;;                                     ; a (:raw STRING) item is written verbatim
 ;;    :load-exit CODE)                 ; exit on session/load instead of answering
 ;;
 ;; A step is one of
@@ -86,8 +87,10 @@
       (kill-emacs (plist-get fake-acp--scenario :load-exit)))
      ((equal method "session/load")
       (dolist (update (plist-get fake-acp--scenario :load-updates))
-        (fake-acp--send `(:method "session/update"
-                                  :params (:sessionId "fake-1" :update ,update))))
+        (if (eq (car update) :raw)
+            (fake-acp--write-raw (concat (encode-coding-string (cadr update) 'utf-8) "\n"))
+          (fake-acp--send `(:method "session/update"
+                                    :params (:sessionId "fake-1" :update ,update)))))
       (fake-acp--send `(:id ,id :result nil)))
      ((equal method "session/new")
       (fake-acp--send `(:id ,id :result (:sessionId "fake-1"))))

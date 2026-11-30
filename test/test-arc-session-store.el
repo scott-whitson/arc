@@ -233,12 +233,15 @@ Return (SESSION . LOG-FILE); the session came from `arc-session-load-stored'."
   (ass--with-persisting-store
     (pcase-let ((`(,s . ,_) (ass--stored-and-reloaded
                              (make-arc-acp-backend :name "fake")
-                             '(:capabilities (:loadSession t)))))
+                             '(:capabilities (:loadSession t)
+                               :load-updates ((:raw "not json"))))))
       (unwind-protect
           (progn
             (arc-backend-resume (arc-session-backend s) s)
             (arc-test-wait-until (lambda () (eq 'idle (arc-session-status s))))
-            (arc-session-add-entry s '(:type notice :text "junk"))
+            ;; The junk line arrived during the replay, as a notice.
+            (should (cl-find 'notice (arc-session-entries s)
+                             :key (lambda (e) (plist-get e :type))))
             (should (arc-session-stale s))
             (arc-session-save s)
             (should (string-match-p "hello agent" (ass--file-text s))))

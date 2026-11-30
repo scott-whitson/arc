@@ -11,7 +11,8 @@
 ;; never goes stale behind the person's back.
 ;;
 ;; The one case that needs a person is a write to a buffer with unsaved
-;; edits, or whose file changed on disk since it was visited.  Either side's text would be lost, so the write is held as a
+;; edits, or whose file changed on disk since it was visited.  Either
+;; side's text would be lost, so the write is held as a
 ;; `conflict' entry and the person picks: keep their edits (the agent gets
 ;; an error and can adapt), take the agent's text, or look at the diff
 ;; first.  Whichever they choose, the reply to the agent is sent from here.
@@ -101,8 +102,9 @@ system when there is one, so a CRLF file stays CRLF.  The buffer is
 reverted afterwards, which keeps its markers in text that did not change.
 Nothing is changed in the buffer before the write succeeds, so a failed
 write strands no text there."
-  (let ((buffer (find-buffer-visiting path))
-        (inhibit-interaction t))        ; a prompt would wait on nobody
+  (let* ((buffer (find-buffer-visiting path))
+         (modtime (and buffer (with-current-buffer buffer (visited-file-modtime))))
+         (inhibit-interaction t))       ; a prompt would wait on nobody
     (make-directory (file-name-directory path) t)
     (when buffer
       ;; The caller has settled that the disk's version may be replaced;
@@ -112,7 +114,14 @@ write strands no text there."
     (let ((coding-system-for-write
            (or (and buffer (buffer-local-value 'buffer-file-coding-system buffer))
                'utf-8-unix)))
-      (write-region content nil path nil 'silent))
+      (condition-case err
+          (write-region content nil path nil 'silent)
+        ;; The disk was not replaced, so the buffer must still know its
+        ;; file is newer than it: a later save would otherwise overwrite
+        ;; that change without a warning.
+        (error (when buffer
+                 (with-current-buffer buffer (set-visited-file-modtime modtime)))
+               (signal (car err) (cdr err)))))
     (when buffer
       (with-current-buffer buffer (revert-buffer t t t)))))
 
