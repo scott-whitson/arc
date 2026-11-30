@@ -359,7 +359,7 @@ disk nor buffer."
   (let ((live (arc-acp--live-p session)))
     (arc-acp--kill session)
     (unless live
-      (setf (arc-session-status session) 'done)
+      (arc-session-set-status session 'done)
       (arc-acp--kill-buffers session))))
 
 ;;;; Emacs exiting

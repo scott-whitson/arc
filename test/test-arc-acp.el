@@ -397,6 +397,21 @@ SECOND is that option's kind, or t for `reject_once'."
     (arc-session-end s)
     (should-not (aac--buffers-of s))))
 
+(ert-deftest aac-ending-a-failed-session-saves-it-as-done ()
+  (let* ((seen nil) (saved nil)
+         (arc-session-events-functions
+          (list (lambda (_s event _entry) (push event seen))
+                #'arc-session--persist))
+         (s (arc-session-create
+             (make-arc-acp-backend :name "none" :command '("false")) "/tmp" "t")))
+    (setf (arc-session-status s) 'failed)
+    (setq seen nil)
+    (cl-letf (((symbol-function 'arc-session-save)
+               (lambda (s) (push (arc-session-status s) saved))))
+      (arc-session-end s))
+    (should (equal (reverse seen) '(status-changed ended)))
+    (should (equal saved '(done)))))
+
 (ert-deftest aac-a-failed-spawn-leaves-no-buffer ()
   (let* ((arc-session-events-functions nil) ; no save: this test has no database
          (s (arc-session-create
