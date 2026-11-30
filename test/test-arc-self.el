@@ -718,6 +718,8 @@ RUNNING is what `server-running-p' returns."
       (ase--apply session)
       (should (string-match-p "\\`Revert \"self: demo\"\nself: demo\n\\'"
                               (ase--git arc-self-repository "log" "-2" "--format=%s")))
+      (should (string-match-p "\\`This reverts commit [0-9a-f]+: arc-demo.el: boom\\.\n"
+                              (ase--git arc-self-repository "log" "-1" "--format=%b")))
       (should (= 1 (arc-demo-value)))
       (let ((row (ase--applied-row session)))
         (should (equal "apply-failed" (plist-get row :status)))
@@ -757,19 +759,81 @@ RUNNING is what `server-running-p' returns."
             (should (string-match-p "daemon" (ase--notices session)))))))))
 
 (ert-deftest ase-a-daemon-reload-failure-reverts ()
+  "The daemon fails its first reload; the undo reloads its previous files."
   (ase--with-self
     (ase--commit arc-self-repository `(("arc-search.el" . ,(ase--search 1))))
-    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5)))
-          (arc-self-daemon-command '("sh" "-c" "exit 1" "sh")))
+    (let ((base '(:ok t :objective (0.50) :agrees (45 45) :folds (0.5 0.5 0.5 0.5 0.5))))
       (ase--with-scores base base
-        (cl-letf (((symbol-function 'server-running-p) (lambda (&rest _) t)))
-          (let ((session (ase--accepted-proposal `(("arc-search.el" . ,(ase--search 2))))))
+        (ase--with-daemon-log t
+          (let ((arc-self-daemon-command
+                 (list "sh" "-c" (format "printf '%%s\\n' \"$1\" >> %s; [ -e %s.ok ] && exit 0; touch %s.ok; exit 1"
+                                         log log log)
+                       "sh"))
+                (session (ase--accepted-proposal `(("arc-search.el" . ,(ase--search 2))))))
             (ase--apply session)
             (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
             (should (string-prefix-p "Revert \"self: demo\"\n"
                                      (ase--git arc-self-repository "log" "-2" "--format=%s")))
             (should (string-search "() 1)" (ase--git arc-self-repository
-                                                     "show" "HEAD:arc-search.el")))))))))
+                                                     "show" "HEAD:arc-search.el")))
+            (let ((lines (with-temp-buffer (insert-file-contents log)
+                                           (split-string (buffer-string) "\n" t))))
+              (should (= 2 (length lines)))
+              (should (string-search "(load " (cadr lines))))
+            (should (string-match-p "Not applied: the arc daemon's reload exited 1.*reverted"
+                                    (ase--notices session)))))))))
+
+(ert-deftest ase-the-undo-keeps-staged-files-and-removes-added-ones ()
+  (ase--with-self
+    (load (expand-file-name "arc-demo.el" arc-self-repository) nil t t)
+    (let ((session (ase--accepted-proposal
+                    `(("arc-demo.el"
+                       . ,(ase--demo-returning
+                           2 "(when (boundp 'ase--explode) (error \"boom\"))\n"))
+                      ("arc-extra.el"
+                       . ";;; arc-extra.el --- added -*- lexical-binding: t; -*-\n(provide 'arc-extra)\n"))))
+          (ase--explode t))
+      (ase--write arc-self-repository "notes.txt" "mine\n")
+      (ase--git arc-self-repository "add" "notes.txt")
+      (ase--apply session)
+      (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
+      (should (string-prefix-p "Revert \"self: demo\"\n"
+                               (ase--git arc-self-repository "log" "-2" "--format=%s")))
+      (should (equal "A  notes.txt\n" (ase--git arc-self-repository "status" "--porcelain")))
+      (should-not (file-exists-p (expand-file-name "arc-extra.el" arc-self-repository)))
+      (should (string-search "() 1)" (ase--git arc-self-repository "show" "HEAD:arc-demo.el")))
+      (should-not (featurep 'arc-extra))
+      (should (= 1 (arc-demo-value))))))
+
+(ert-deftest ase-no-undo-over-a-newer-commit ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (cl-letf (((symbol-function 'arc-self--reload)
+                 (lambda (_files)
+                   (ase--commit arc-self-repository '(("other.txt" . "x\n")))
+                   "boom")))
+        (ase--apply session))
+      (let ((self-sha (string-trim (ase--git arc-self-repository "rev-parse" "HEAD^"))))
+        (should (equal "fixture\nself: demo\n"
+                       (ase--git arc-self-repository "log" "-2" "--format=%s")))
+        (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
+        (should (string-search (format "HEAD moved since the commit; revert %s by hand" self-sha)
+                               (ase--notices session)))))))
+
+(ert-deftest ase-a-failed-commit-unapplies-the-patch ()
+  (ase--with-self
+    (let* ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2)))))
+           (hooks (expand-file-name "hooks" arc-self-worktree-directory))
+           (head (ase--git arc-self-repository "rev-parse" "HEAD")))
+      (ase--write hooks "pre-commit" "#!/bin/sh\nexit 1\n")
+      (set-file-modes (expand-file-name "pre-commit" hooks) #o755)
+      (ase--git arc-self-repository "config" "core.hooksPath" hooks)
+      (let ((status (ase--git arc-self-repository "status" "--porcelain")))
+        (ase--apply session)
+        (should (equal status (ase--git arc-self-repository "status" "--porcelain")))
+        (should (equal head (ase--git arc-self-repository "rev-parse" "HEAD")))
+        (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
+        (should (string-match-p "Not applied: git commit failed" (ase--notices session)))))))
 
 (ert-deftest ase-apply-refuses-while-working ()
   (ase--with-self

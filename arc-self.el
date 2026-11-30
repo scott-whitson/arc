@@ -169,7 +169,9 @@ While a take runs, only note that another is wanted."
    "self-git" (append (list "git" "-C" dir) args)
    (lambda (exit output)
      (if (zerop exit)
-         (funcall ok output)
+         ;; A signal in a sentinel is only a message, so it goes to FAIL.
+         (condition-case err (funcall ok output)
+           (error (funcall fail (error-message-string err))))
        (funcall fail (format "git %s failed: %s" (car args) (string-trim output)))))))
 
 (defun arc-self--notice (session text)
@@ -256,20 +258,47 @@ A failed commit unapplies the patch, and a failed reload reverts the commit."
             (when (and status journal) (arc-loop-journal-set-status journal status note))
             (arc-self--notice session text)))
          (fail (lambda (text) (funcall finish "apply-failed" text (concat "Not applied: " text))))
-         (revert
-          (lambda (sha text)
-            (arc-self--git
-             repo '("revert" "--no-edit" "HEAD")
-             (lambda (_)
-               (arc-self--reload files)
-               (funcall fail (concat text ".  The commit was reverted")))
-             (lambda (err)
-               (funcall fail (format "%s.  %s; revert %s by hand" text err sha)))))))
+         (msg nil)
+         (undo
+          ;; By path, so files Scott staged stay staged and out of the
+          ;; revert, and never over a commit made since.
+          (lambda (sha text daemon)
+            (let ((by-hand (lambda (why) (funcall fail (format "%s.  %s; revert %s by hand"
+                                                                 text why sha))))
+                  (done (lambda (err)
+                          (funcall fail (concat text ".  The commit was reverted"
+                                                (and err (format ", but the arc daemon did not \
+reload the previous files (%s); restart the arc daemon" err)))))))
+              (arc-self--git
+               repo '("rev-parse" "HEAD")
+               (lambda (head)
+                 (if (not (equal (string-trim head) sha))
+                     (funcall by-hand "HEAD moved since the commit")
+                   (arc-self--git
+                    repo (append (list "restore" (concat "--source=" sha "^")
+                                       "--staged" "--worktree" "--")
+                                 files)
+                    (lambda (_)
+                      (arc-self--git
+                       repo (append (list "commit" "-q" "-m"
+                                          (format "Revert \"%s\"" (car (split-string msg "\n")))
+                                          "-m" (format "This reverts commit %s: %s." sha text) "--")
+                                    files)
+                       (lambda (_)
+                         (arc-self--reload files)
+                         (if daemon
+                             (arc-self--reload-daemon files (lambda (err _) (funcall done err)))
+                           (funcall done nil)))
+                       by-hand))
+                    by-hand)))
+               by-hand)))))
     (when (or (memq (arc-session-status session) '(working needs-you))
               (plist-get state :taking) (plist-get state :applying))
       (user-error "Wait until the session is idle before applying"))
     (unless (arc-chat--proposal-applicable-p entry)
       (user-error "This proposal cannot be applied"))
+    ;; Built first, so nothing that can signal runs between staging and committing.
+    (setq msg (arc-self--commit-message session entry))
     (plist-put state :applying t)
     (setq patch (make-temp-file "arc-self-" nil ".patch" (plist-get entry :diff)))
     (arc-self--git
@@ -282,7 +311,7 @@ A failed commit unapplies the patch, and a failed reload reverts the commit."
           repo (list "apply" "--index" patch)
           (lambda (_)
             (arc-self--git
-             repo (append (list "commit" "-q" "-m" (arc-self--commit-message session entry) "--")
+             repo (append (list "commit" "-q" "-m" msg "--")
                           files)
              (lambda (_)
                (arc-self--git
@@ -291,12 +320,12 @@ A failed commit unapplies the patch, and a failed reload reverts the commit."
                   (let* ((sha (string-trim out))
                          (err (arc-self--reload files)))
                     (if err
-                        (funcall revert sha err)
+                        (funcall undo sha err nil)
                       (arc-self--reload-daemon
                        files
                        (lambda (err notice)
                          (if err
-                             (funcall revert sha err)
+                             (funcall undo sha err t)
                            (arc-session-update-entry session entry-id (list :applied sha))
                            (funcall finish "applied" (concat "sha " sha)
                                     (format "Applied as %s and reloaded: %s"
