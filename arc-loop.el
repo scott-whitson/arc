@@ -220,6 +220,23 @@ run M-x arc-eval-check and fix the SET, not arc" bad))))
         (push (match-string 1 line) files)))
     (nreverse files)))
 
+(defun arc-loop--diff-changes (diff)
+  "Return the lines of DIFF that change something: its `+' and `-' lines.
+Context is not a change, and three lines of it can quote a definition the
+guardrails name: `arc-eval--rr' sits immediately above `arc-eval-metrics', so
+a patch to the first was refused as though it touched the second.  What the
+guardrail is for is a candidate that ALTERS the grader, and an alteration is
+on one of these lines -- as is a call added to one, which is the case the
+cheap first refusal is really for."
+  (mapconcat #'identity
+             (seq-filter (lambda (line)
+                           (or (and (string-prefix-p "+" line)
+                                    (not (string-prefix-p "+++ " line)))
+                               (and (string-prefix-p "-" line)
+                                    (not (string-prefix-p "--- " line)))))
+                         (split-string diff "\n"))
+             "\n"))
+
 (defun arc-loop--forbidden-hit (candidate)
   "Return a description of the first guardrail CANDIDATE violates, or nil.
 The `+++' headers are checked against the declared `:target' because the
@@ -235,7 +252,7 @@ the forbidden list on its way to being measured as something it is not."
      ((member target arc-loop-forbidden-targets) (format "file %s" target))
      ((cl-loop for sym in arc-loop-forbidden-symbols
                when (string-match-p (format "\\_<%s\\_>" (regexp-quote (symbol-name sym)))
-                                    diff)
+                                    (arc-loop--diff-changes diff))
                return (format "symbol %s" sym)))
      ((cl-loop for cell in settings
                when (memq (car cell) arc-loop-forbidden-symbols)

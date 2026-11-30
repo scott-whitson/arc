@@ -29,6 +29,41 @@
 from, so `arc-loop.el' is refused before any gate runs."
   (should (arc-loop--forbidden-hit (arc-loop-code "arc-loop.el" "--- a/x\n+++ b/x\n"))))
 
+(ert-deftest alo-context-that-quotes-a-guarded-name-is-not-a-change ()
+  "The guardrails refused a patch to `arc-eval--rr' because its three lines of
+context quoted `arc-eval-metrics' below it, which is a refusal for something
+the candidate does not do.  An alteration is on a `+' or `-' line, and that is
+what is checked -- including a call added on one, which is what the cheap
+first refusal exists for."
+  ;; Context quotes the guarded definition; nothing is changed by it.
+  (should-not
+   (arc-loop--forbidden-hit
+    (arc-loop-code "arc-eval.el"
+                   (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                           "@@ -1,3 +1,3 @@\n"
+                           " (defun arc-eval--rr (ranks)\n"
+                           "-    (/ 1.0 r)\n"
+                           "+    (/ 1.0 (+ r 1))\n"
+                           " (defun arc-eval-metrics (x)\n"
+                           "   (setq arc-eval-split 'dev)\n"))))
+  ;; A change that really moves the grader is still refused.
+  (should (arc-loop--forbidden-hit
+           (arc-loop-code "arc-eval.el"
+                          (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                                  "@@ -1,2 +1,3 @@\n"
+                                  " (defun x)\n"
+                                  "+(setq arc-eval-metrics nil)\n"))))
+  (should (arc-loop--forbidden-hit
+           (arc-loop-code "arc-eval.el"
+                          (concat "--- a/arc-eval.el\n+++ b/arc-eval.el\n"
+                                  "@@ -1,2 +1,2 @@\n"
+                                  "-(setq arc-eval-k '(1))\n"
+                                  "+(setq arc-eval-k '(5))\n"))))
+  ;; A header line starting with +++ is not a change either.
+  (should (equal '("arc-eval.el")
+                 (arc-loop--diff-targets
+                  "--- a/arc-eval.el\n+++ b/arc-eval.el\n@@ -1 +1 @@\n-x\n+y\n"))))
+
 (ert-deftest alo-forbidden-symbol-must-match-a-whole-symbol ()
   "The check is a symbol match, not a substring: a candidate that merely
 mentions a longer identifier must not be refused, or the guardrail starts
