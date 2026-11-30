@@ -1,5 +1,6 @@
 ;;; arc-test-helpers.el --- shared test isolation helpers -*- lexical-binding: t; -*-
 (require 'arc)
+(require 'arc-session)
 
 (defmacro arc-test-with-temp-db (&rest body)
   "Run BODY against a throwaway arc database.
@@ -42,6 +43,36 @@ test/fake-acp-agent.el for the scenario format."
             (while t (push (read (current-buffer)) msgs))
           (end-of-file nil))
         (nreverse msgs)))))
+
+;;; A stub session backend.  Every `arc-backend-*' method records
+;; (METHOD . ARGS) on `calls', newest first, so a test can assert what the
+;; session model asked of its backend without any agent behind it.
+;; `can-steer' makes `arc-backend-steer' succeed instead of returning nil.
+(cl-defstruct arc-test-backend calls can-steer)
+
+(defun arc-test-backend--note (backend method &rest args)
+  "Record METHOD and ARGS on BACKEND's call log."
+  (push (cons method args) (arc-test-backend-calls backend)))
+
+(defun arc-test-backend-methods (backend method)
+  "Return BACKEND's logged calls to METHOD, oldest first, as argument lists."
+  (cl-loop for call in (reverse (arc-test-backend-calls backend))
+           when (eq (car call) method) collect (cdr call)))
+
+(cl-defmethod arc-backend-name ((_b arc-test-backend)) "test")
+(cl-defmethod arc-backend-start ((b arc-test-backend) s)
+  (arc-test-backend--note b 'start s))
+(cl-defmethod arc-backend-prompt ((b arc-test-backend) s text)
+  (arc-test-backend--note b 'prompt s text))
+(cl-defmethod arc-backend-cancel ((b arc-test-backend) s)
+  (arc-test-backend--note b 'cancel s))
+(cl-defmethod arc-backend-answer ((b arc-test-backend) s request choice)
+  (arc-test-backend--note b 'answer s request choice))
+(cl-defmethod arc-backend-stop ((b arc-test-backend) s)
+  (arc-test-backend--note b 'stop s))
+(cl-defmethod arc-backend-steer ((b arc-test-backend) s text)
+  (arc-test-backend--note b 'steer s text)
+  (arc-test-backend-can-steer b))
 
 (provide 'arc-test-helpers)
 ;;; arc-test-helpers.el ends here
