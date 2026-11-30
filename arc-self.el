@@ -250,18 +250,23 @@ A failed commit unapplies the patch, and a failed reload reverts the commit."
          (files (plist-get entry :files))
          (journal (plist-get (plist-get entry :verdict) :journal))
          (patch nil)
+         (finished nil)
          (finish
+          ;; Once only: a signal after it, caught by `arc-self--git', is
+          ;; only a message, so an applied proposal is never marked failed.
           (lambda (status note text)
-            ;; Clear the flag first, so no later signal leaves A refused.
-            (plist-put state :applying nil)
-            (ignore-errors (delete-file patch))
-            (when (and status journal) (arc-loop-journal-set-status journal status note))
-            (arc-self--notice session text)))
+            (if finished
+                (message "arc-self: after the apply: %s" note)
+              (setq finished t)
+              (plist-put state :applying nil)
+              (ignore-errors (delete-file patch))
+              (when (and status journal) (arc-loop-journal-set-status journal status note))
+              (arc-self--notice session text))))
          (fail (lambda (text) (funcall finish "apply-failed" text (concat "Not applied: " text))))
          (msg nil)
          (undo
           ;; By path, so files Scott staged stay staged and out of the
-          ;; revert, and never over a commit made since.
+          ;; revert, and never over a commit or an edit made since.
           (lambda (sha text daemon)
             (let ((by-hand (lambda (why) (funcall fail (format "%s.  %s; revert %s by hand"
                                                                  text why sha))))
@@ -275,21 +280,28 @@ reload the previous files (%s); restart the arc daemon" err)))))))
                  (if (not (equal (string-trim head) sha))
                      (funcall by-hand "HEAD moved since the commit")
                    (arc-self--git
-                    repo (append (list "restore" (concat "--source=" sha "^")
-                                       "--staged" "--worktree" "--")
-                                 files)
-                    (lambda (_)
-                      (arc-self--git
-                       repo (append (list "commit" "-q" "-m"
-                                          (format "Revert \"%s\"" (car (split-string msg "\n")))
-                                          "-m" (format "This reverts commit %s: %s." sha text) "--")
-                                    files)
-                       (lambda (_)
-                         (arc-self--reload files)
-                         (if daemon
-                             (arc-self--reload-daemon files (lambda (err _) (funcall done err)))
-                           (funcall done nil)))
-                       by-hand))
+                    repo (append '("status" "--porcelain" "--") files)
+                    (lambda (dirty)
+                      (if (not (string-empty-p dirty))
+                          (funcall by-hand "The files have uncommitted edits")
+                        (arc-self--git
+                         repo (append (list "restore" (concat "--source=" sha "^")
+                                            "--staged" "--worktree" "--")
+                                      files)
+                         (lambda (_)
+                           (arc-self--git
+                            repo (append (list "commit" "-q" "-m"
+                                               (format "Revert \"%s\"" (car (split-string msg "\n")))
+                                               "-m" (format "This reverts commit %s: %s." sha text)
+                                               "--")
+                                         files)
+                            (lambda (_)
+                              (arc-self--reload files)
+                              (if daemon
+                                  (arc-self--reload-daemon files (lambda (err _) (funcall done err)))
+                                (funcall done nil)))
+                            by-hand))
+                         by-hand)))
                     by-hand)))
                by-hand)))))
     (when (or (memq (arc-session-status session) '(working needs-you))

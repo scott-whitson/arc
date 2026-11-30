@@ -820,6 +820,34 @@ RUNNING is what `server-running-p' returns."
         (should (string-search (format "HEAD moved since the commit; revert %s by hand" self-sha)
                                (ase--notices session)))))))
 
+(ert-deftest ase-no-undo-over-an-edit-made-during-the-apply ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (cl-letf (((symbol-function 'arc-self--reload)
+                 (lambda (_files)
+                   (ase--write arc-self-repository "arc-demo.el" (ase--demo-returning 7))
+                   "boom")))
+        (ase--apply session))
+      (let ((sha (string-trim (ase--git arc-self-repository "rev-parse" "HEAD"))))
+        (should (equal "self: demo\n" (ase--git arc-self-repository "log" "-1" "--format=%s")))
+        (should (string-search "() 7)" (with-temp-buffer
+                                         (insert-file-contents
+                                          (expand-file-name "arc-demo.el" arc-self-repository))
+                                         (buffer-string))))
+        (should (equal "apply-failed" (plist-get (ase--applied-row session) :status)))
+        (should (string-search (format "uncommitted edits; revert %s by hand" sha)
+                               (ase--notices session)))))))
+
+(ert-deftest ase-a-signal-after-success-keeps-the-proposal-applied ()
+  (ase--with-self
+    (let ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2))))))
+      (cl-letf (((symbol-function 'arc-self--reset-worktree)
+                 (lambda (&rest _) (error "late"))))
+        (ase--apply session))
+      (should (equal "applied" (plist-get (ase--applied-row session) :status)))
+      (should (plist-get (car (last (ase--proposals session))) :applied))
+      (should-not (string-search "Not applied" (ase--notices session))))))
+
 (ert-deftest ase-a-failed-commit-unapplies-the-patch ()
   (ase--with-self
     (let* ((session (ase--accepted-proposal `(("arc-demo.el" . ,(ase--demo-returning 2)))))
