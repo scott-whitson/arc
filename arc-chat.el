@@ -192,8 +192,10 @@ starts at the first hunk and the entry's path is put in its place."
         (path (or (plist-get entry :path) "")))
     (if answer
         (insert (propertize (format "✓ %s  (%s)" path answer) 'face 'shadow))
-      (insert (propertize (format "? the agent wants to write %s, which has unsaved edits or changed on disk  [k]eep mine [t]ake theirs [d]iff"
-                                  path)
+      (insert (propertize (if (plist-get entry :after-the-fact)
+                              (format "? the agent wrote %s, which has your unsaved edits  [k]eep mine, saving over it [t]ake theirs [d]iff" path)
+                            (format "? the agent wants to write %s, which has unsaved edits or changed on disk  [k]eep mine [t]ake theirs [d]iff"
+                                    path))
                           'face 'warning
                           'keymap arc-chat--conflict-map)))))
 

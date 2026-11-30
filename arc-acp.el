@@ -230,6 +230,7 @@ live."
     (setf (arc-session-entries session) nil
           (arc-session-stale session) t
           (arc-session-appended session) nil)
+    (arc-acp--put session :replaying t)
     (jsonrpc-async-request
      (arc-acp--get session :conn) "session/load"
      (list :sessionId (arc-session-backend-id session)
@@ -239,6 +240,7 @@ live."
      :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
      :error-fn (arc-acp--startup-error session "session/load")
      :success-fn (lambda (_result)
+                   (arc-acp--put session :replaying nil)
                    ;; A replay that produced no conversation, notices
                    ;; aside, is no proof the stored transcript is empty:
                    ;; a rewrite would empty it.  The session stays stale,
@@ -477,6 +479,17 @@ which is where a reader expects it."
                                (equal (plist-get e :toolCallId) id)))
               (arc-session-entries session)))
 
+;; Run once per call, on its first `completed': an agent may repeat the
+;; status, and each run could raise a conflict.  Not during a replay, which
+;; describes calls of an earlier life whose files have moved on.
+(defun arc-acp--tool-settled (session entry)
+  "Reconcile the files of the tool ENTRY if it just completed on SESSION."
+  (when (and (equal (plist-get entry :status) "completed")
+             (not (plist-get entry :reconciled))
+             (not (arc-acp--get session :replaying)))
+    (arc-session-update-entry session (plist-get entry :id) (list :reconciled t))
+    (arc-acp-fs-after-tool session entry)))
+
 (defun arc-acp--update (session update)
   "Apply the `session/update' UPDATE to SESSION."
   (pcase (plist-get update :sessionUpdate)
@@ -484,13 +497,16 @@ which is where a reader expects it."
     ("agent_thought_chunk" (arc-acp--chunk session 'thought update))
     ("user_message_chunk" (arc-acp--chunk session 'user update))
     ("tool_call"
-     (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update)))))
+     (arc-acp--tool-settled
+      session (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update))))))
     ("tool_call_update"
-     (if-let* ((entry (arc-acp--tool-entry session (plist-get update :toolCallId))))
-         (arc-session-update-entry session (plist-get entry :id)
-                                   (arc-acp--payload update))
-       ;; An update for a call we never saw is still worth showing.
-       (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update))))))
+     (arc-acp--tool-settled
+      session
+      (if-let* ((entry (arc-acp--tool-entry session (plist-get update :toolCallId))))
+          (arc-session-update-entry session (plist-get entry :id)
+                                    (arc-acp--payload update))
+        ;; An update for a call we never saw is still worth showing.
+        (arc-session-add-entry session (cons :type (cons 'tool (arc-acp--payload update)))))))
     ("plan"
      (if-let* ((entry (arc-session-last-entry session 'plan)))
          (arc-session-update-entry session (plist-get entry :id)

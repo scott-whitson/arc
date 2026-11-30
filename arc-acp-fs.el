@@ -17,6 +17,16 @@
 ;; an error and can adapt), take the agent's text, or look at the diff
 ;; first.  Whichever they choose, the reply to the agent is sent from here.
 ;;
+;; Some agents (`claude-agent-acp') never use those methods: they write the
+;; file themselves.  Emacs hears of it only when the tool call completes,
+;; with the paths in its `locations' and its diff items.  A visiting buffer
+;; with no edits is reverted quietly.  One with unsaved edits gets a second
+;; kind of `conflict' entry, `:after-the-fact', where the disk already holds
+;; the agent's text: keep saves the person's buffer over it, take reverts
+;; the buffer to it, diff compares the buffer with the file.  Nothing waits
+;; on the answer, so no reply is sent, and a cancel or a dead agent leaves
+;; it open: it is about the person's buffer, not the agent's turn.
+;;
 ;; This file knows files and sessions, not the wire.  A write is given a
 ;; REPLY function and calls it once, now or after the person answers, with
 ;; nil for success or an error plist (:code :message).  `arc-acp' turns that
@@ -190,6 +200,92 @@ The entry's `:resolve' function takes the choice, as
       (funcall reply (condition-case err
                          (progn (arc-acp-fs--put path content) nil)
                        (error (arc-acp-fs--error err)))))))
+
+;;;; Files the agent wrote itself
+
+(defun arc-acp-fs--tool-paths (entry)
+  "Return the file names the tool ENTRY says it touched, as the agent gave them.
+They come from `:paths' and `:locations' (strings or plists with `:path')
+and from the `:path' of each `diff' item in `:content'.  ACP arrays arrive
+as vectors, hence `append'."
+  (let (paths)
+    (dolist (item (append (plist-get entry :paths) (plist-get entry :locations) nil))
+      (push (if (stringp item) item (plist-get item :path)) paths))
+    (dolist (item (append (plist-get entry :content) nil))
+      (when (equal (plist-get item :type) "diff")
+        (push (plist-get item :path) paths)))
+    (delete-dups (cl-remove-if-not (lambda (p) (and (stringp p) (not (string-empty-p p))))
+                                   (nreverse paths)))))
+
+(defun arc-acp-fs--notice (session format &rest args)
+  "Add a notice entry to SESSION from FORMAT and ARGS."
+  (arc-session-add-entry session (list :type 'notice :text (apply #'format format args))))
+
+(defun arc-acp-fs--resolve-written (session entry choice)
+  "Settle the after-the-fact conflict ENTRY on SESSION with the person's CHOICE.
+Acts on the buffer only: the agent's write already happened, so no reply
+goes to the agent, and `cancelled' (the turn or the agent is gone) leaves
+the entry pending.  `keep' saves the buffer over the agent's file, `take'
+reverts the buffer to it, `diff' shows the two and keeps waiting.  A failure
+marks ENTRY `error' and adds a notice."
+  (let* ((path (plist-get entry :path))
+         (buffer (find-buffer-visiting path))
+         (inhibit-interaction t))
+    (unless (eq choice 'cancelled)
+      (if (eq choice 'diff)
+          (when buffer (diff-buffer-with-file buffer))
+        (let ((failure
+               (when buffer
+                 (with-current-buffer buffer
+                   (let ((modtime (visited-file-modtime)))
+                     (condition-case err
+                         (progn
+                           (if (eq choice 'keep)
+                               ;; The disk is newer than the buffer, which
+                               ;; the person has just said to overwrite.
+                               (progn (set-visited-file-modtime)
+                                      (set-buffer-modified-p t)
+                                      (save-buffer))
+                             (revert-buffer t t t))
+                           nil)
+                       (error
+                        ;; The disk was not replaced: the buffer must
+                        ;; still know it is stale.
+                        (set-visited-file-modtime modtime)
+                        (arc-acp-fs--error err))))))))
+          (arc-session-update-entry session (plist-get entry :id)
+                                    (list :answer (if failure 'error choice)))
+          (when failure
+            (arc-acp-fs--notice session "Could not %s %s: %s"
+                                (if (eq choice 'keep) "save" "reload")
+                                path (plist-get failure :message))))))))
+
+(defun arc-acp-fs-after-tool (session entry)
+  "Reconcile the buffers of the files the completed tool ENTRY touched.
+For each path, resolved against SESSION's project, a visiting buffer
+without edits is reverted at once.  One with unsaved edits is never
+touched: a `conflict' entry marked `:after-the-fact' is added for each
+such path, and SESSION goes `needs-you'.  A path that cannot be resolved
+is skipped with a notice, since the agent chose it."
+  (dolist (raw (arc-acp-fs--tool-paths entry))
+    (condition-case err
+        (let* ((path (arc-acp-fs-resolve session raw))
+               (buffer (find-buffer-visiting path)))
+          (cond
+           ((null buffer))
+           ((buffer-modified-p buffer)
+            (let (conflict)
+              (setq conflict
+                    (arc-session-add-entry
+                     session
+                     (list :type 'conflict :path path :after-the-fact t :answer nil
+                           :resolve (lambda (choice)
+                                      (arc-acp-fs--resolve-written session conflict choice)))))
+              (arc-session-set-status session 'needs-you)))
+           (t (let ((inhibit-interaction t))
+                (with-current-buffer buffer (revert-buffer t t t))))))
+      (error (arc-acp-fs--notice session "Skipped %s after the tool call: %s"
+                                 raw (error-message-string err))))))
 
 (provide 'arc-acp-fs)
 ;;; arc-acp-fs.el ends here
