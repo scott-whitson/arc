@@ -185,6 +185,18 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
 (define-minor-mode ach--stub-mode "Stub minor mode that a fence must never call.")
 (defvar ach--hook-calls 0)
 
+(ert-deftest ach-listed-languages-need-no-loaded-mode ()
+  ;; An autoloaded mode that is not loaded yet is derived from nothing as
+  ;; far as `provided-mode-derived-p' knows; a fresh Emacs is in that state.
+  (cl-letf (((symbol-function 'provided-mode-derived-p) (lambda (&rest _) nil)))
+    (should (eq (arc-chat--lang-mode "python") 'python-mode))
+    (should (eq (arc-chat--lang-mode "py") 'python-mode))
+    (should (eq (arc-chat--lang-mode "bash") 'sh-mode))
+    (should (eq (arc-chat--lang-mode "shell") 'sh-mode))
+    (should (eq (arc-chat--lang-mode "c++") 'c++-mode))
+    ;; Outside the list the derivation check still decides.
+    (should-not (arc-chat--lang-mode "lisp"))))
+
 (ert-deftest ach-a-fence-cannot-call-a-minor-mode ()
   (ach--with-chat (s b buf)
     (arc-session-add-entry
