@@ -274,7 +274,8 @@ marks ENTRY `error' and adds a notice."
   "Reconcile the buffers of the files the completed tool ENTRY touched.
 For each path, resolved against SESSION's project, a visiting buffer
 whose file has not changed since it was visited is left alone (the call
-only read it).  Otherwise a buffer without edits is reverted at once.  One with unsaved edits is never
+only read it).  Otherwise a buffer without edits is reverted at once.
+One with unsaved edits is never
 touched: a `conflict' entry marked `:after-the-fact' is added for each
 such path, and SESSION goes `needs-you'.  A path that cannot be resolved
 is skipped with a notice, since the agent chose it."
