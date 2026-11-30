@@ -251,4 +251,83 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
     (cl-letf (((symbol-function 'arc-backend-mode) (lambda (&rest _) "plan")))
       (should (equal (arc-chat--header) "test · starting · plan")))))
 
+;;;; Proposals
+
+(defvar ach--acts nil "The actions a hand-built proposal's :act received.")
+
+(defun ach--proposal (verdict &rest extra)
+  "Add a proposal with VERDICT and EXTRA entry keys; return the entry."
+  (setq ach--acts nil)
+  (arc-session-add-entry
+   arc-chat--session
+   (append (list :type 'proposal :diff "d" :files '("arc-x.el") :verdict verdict
+                 :act (lambda (a) (push a ach--acts)))
+           extra)))
+
+(defun ach--has (regexp)
+  "Return non-nil when the buffer text matches REGEXP, case-sensitively."
+  (let ((case-fold-search nil)) (string-match-p regexp (ach--text))))
+
+(defun ach--at-proposal ()
+  (goto-char (point-min))
+  (search-forward "proposal to ARC"))
+
+(ert-deftest ach-a-gating-proposal-offers-only-the-diff ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "gating" :stage "static"))
+    (should (ach--has "gating (static)"))
+    (should (ach--has "\\[RET\\] view diff"))
+    (should-not (ach--has "\\[A\\]"))))
+
+(ert-deftest ach-an-accepted-proposal-offers-apply ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted" :static "ok" :test "ok"))
+    (should (ach--has "\\[A\\] apply \\+ reload"))
+    (ach--at-proposal)
+    (call-interactively (key-binding "A"))
+    (should (equal ach--acts '(apply)))))
+
+(ert-deftest ach-a-needs-you-proposal-offers-approve-not-apply ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "needs-you" :static "ok" :test "ok"))
+    (should (ach--has "\\[a\\]pprove"))
+    (should-not (ach--has "\\[A\\]"))
+    (ach--at-proposal)
+    (should-error (call-interactively (key-binding "A")) :type 'user-error)
+    (should-not ach--acts)))
+
+(ert-deftest ach-an-approved-proposal-offers-apply ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "needs-you" :static "ok" :test "ok") :approved t)
+    (should (ach--has "\\[A\\] apply"))
+    (should-not (ach--has "\\[a\\]pprove"))))
+
+(ert-deftest ach-a-superseded-proposal-offers-nothing ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted") :superseded t)
+    (should (ach--has "superseded by a newer proposal"))
+    (should-not (ach--has "\\[A\\]"))
+    (ach--at-proposal)
+    (should-error (call-interactively (key-binding "A")) :type 'user-error)
+    (should-not ach--acts)))
+
+(ert-deftest ach-an-applied-proposal-shows-its-commit ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted") :applied "abc123")
+    (should (ach--has "✓ applied as abc123"))
+    (should-not (ach--has "\\[A\\]"))))
+
+(ert-deftest ach-ret-on-a-proposal-asks-for-the-diff ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted"))
+    (ach--at-proposal)
+    (call-interactively (key-binding (kbd "RET")))
+    (should (equal ach--acts '(diff)))))
+
+(ert-deftest ach-a-retrieval-verdict-shows-the-score ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted" :static "ok" :test "ok"
+                     :before (0.5406) :after (0.5412)))
+    (should (ach--has "score 0.5406 -> 0.5412"))))
+
 (provide 'test-arc-chat)

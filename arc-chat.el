@@ -209,6 +209,57 @@ starts at the first hunk and the entry's path is put in its place."
                           'face 'warning
                           'keymap arc-chat--conflict-map)))))
 
+(defvar arc-chat--proposal-map
+  (define-keymap
+    "RET" #'arc-chat-proposal-diff
+    "a" #'arc-chat-proposal-approve
+    "A" #'arc-chat-proposal-apply)
+  "Keys of a proposal entry, attached to its text.")
+
+(defun arc-chat--proposal-applicable-p (entry)
+  "Return non-nil when proposal ENTRY may be applied now."
+  (let ((status (plist-get (plist-get entry :verdict) :status)))
+    (and (or (equal status "accepted")
+             (and (equal status "needs-you") (plist-get entry :approved)))
+         (not (plist-get entry :superseded))
+         (not (plist-get entry :applied)))))
+
+(defun arc-chat--insert-proposal (entry)
+  "Insert proposal ENTRY: its files, gate verdict, note and the keys that apply."
+  (let* ((v (plist-get entry :verdict))
+         (status (plist-get v :status))
+         (before (car (plist-get v :before)))
+         (after (car (plist-get v :after)))
+         (keys (concat
+                "[RET] view diff"
+                (and (equal status "needs-you")
+                     (not (plist-get entry :approved))
+                     (not (plist-get entry :superseded))
+                     (not (plist-get entry :applied))
+                     "  [a]pprove")
+                (and (arc-chat--proposal-applicable-p entry)
+                     "  [A] apply + reload")))
+         (start (point)))
+    (insert (propertize "── proposal to ARC ─────────────────────────────" 'face 'bold)
+            "\n "
+            (mapconcat #'identity (plist-get entry :files) ", ")
+            "  "
+            (if (equal status "gating")
+                (format "gating (%s)…" (plist-get v :stage))
+              (concat (format "static %s · test %s" (plist-get v :static) (plist-get v :test))
+                      (and before after (format " · score %s -> %s" before after))
+                      "  " (or status ""))))
+    (when-let* ((note (plist-get v :note))
+                ((not (string-empty-p note))))
+      (insert "\n " (propertize (car (split-string note "\n")) 'face 'shadow)))
+    (insert "\n ")
+    (cond ((plist-get entry :applied)
+           (insert (propertize (format "✓ applied as %s" (plist-get entry :applied)) 'face 'shadow)))
+          ((plist-get entry :superseded)
+           (insert (propertize "superseded by a newer proposal" 'face 'shadow)))
+          (t (insert keys)))
+    (put-text-property start (point) 'keymap arc-chat--proposal-map)))
+
 (defun arc-chat--insert-plan (entry)
   "Insert plan ENTRY as a list of its items."
   (insert "Plan")
@@ -243,6 +294,7 @@ whole and later updates of the entry can draw it properly."
       ('plan (arc-chat--insert-plan entry))
       ('permission (arc-chat--insert-permission entry))
       ('conflict (arc-chat--insert-conflict entry))
+      ('proposal (arc-chat--insert-proposal entry))
       (_ (insert (format "%S" entry))))))
 
 (defun arc-chat--seal (from)
@@ -378,6 +430,20 @@ send the reader's point to the node start on every streamed chunk."
 (defun arc-chat-conflict-keep () "Keep the unsaved edits; the agent's write is refused." (interactive) (arc-chat--resolve 'keep))
 (defun arc-chat-conflict-take () "Replace the buffer with the agent's text, and save it." (interactive) (arc-chat--resolve 'take))
 (defun arc-chat-conflict-diff () "Show the buffer against the agent's text; the conflict stays open." (interactive) (arc-chat--resolve 'diff))
+
+(defun arc-chat--proposal-act (action)
+  "Call the proposal at point's :act with ACTION."
+  (let* ((id (get-text-property (point) 'arc-entry-id))
+         (entry (and id (arc-session--entry arc-chat--session id))))
+    (unless (and entry (eq (plist-get entry :type) 'proposal))
+      (user-error "Not on a proposal"))
+    (when (and (eq action 'apply) (not (arc-chat--proposal-applicable-p entry)))
+      (user-error "This proposal cannot be applied"))
+    (funcall (plist-get entry :act) action)))
+
+(defun arc-chat-proposal-diff () "Show the proposal's diff." (interactive) (arc-chat--proposal-act 'diff))
+(defun arc-chat-proposal-approve () "Approve the proposal at point." (interactive) (arc-chat--proposal-act 'approve))
+(defun arc-chat-proposal-apply () "Apply the proposal at point and reload ARC." (interactive) (arc-chat--proposal-act 'apply))
 
 (defvar-keymap arc-chat-mode-map
   :doc "Keys of the session buffer."
