@@ -205,12 +205,12 @@ The entry's `:resolve' function takes the choice, as
 
 (defun arc-acp-fs--tool-paths (entry)
   "Return the file names the tool ENTRY says it touched, as the agent gave them.
-They come from `:paths' and `:locations' (strings or plists with `:path')
-and from the `:path' of each `diff' item in `:content'.  ACP arrays arrive
-as vectors, hence `append'."
+They come from `:locations', each a plist with `:path', and from the `:path'
+of each `diff' item in `:content'.  ACP arrays arrive as vectors, hence
+`append'."
   (let (paths)
-    (dolist (item (append (plist-get entry :paths) (plist-get entry :locations) nil))
-      (push (if (stringp item) item (plist-get item :path)) paths))
+    (dolist (item (append (plist-get entry :locations) nil))
+      (push (plist-get item :path) paths))
     (dolist (item (append (plist-get entry :content) nil))
       (when (equal (plist-get item :type) "diff")
         (push (plist-get item :path) paths)))

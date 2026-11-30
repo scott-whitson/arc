@@ -485,6 +485,10 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
 
 ;;;; Files the agent wrote itself
 
+(defun aaf--locations (&rest paths)
+  "Return PATHS as an ACP `locations' array: a vector of (:path PATH)."
+  (vconcat (mapcar (lambda (p) (list :path p)) paths)))
+
 (defun aaf--completed (session &rest fields)
   "Send SESSION a completed tool call with FIELDS; return its entry."
   (arc-acp--update session (append (list :sessionUpdate "tool_call" :toolCallId "c1"
@@ -503,7 +507,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
            (buffer (find-file-noselect path))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (should (equal "agent\n" (with-current-buffer buffer (buffer-string))))
       (should-not (aaf--conflict s)))))
 
@@ -513,7 +517,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
            (buffer (find-buffer-visiting path))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (should (aaf--conflict s))
       (should (eq 'needs-you (arc-session-status s)))
       (should (equal "mine disk\n" (with-current-buffer buffer (buffer-string)))))))
@@ -523,7 +527,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep)
       (should (equal "mine disk\n" (aaf--disk path)))
       (should (eq 'keep (plist-get (aaf--conflict s) :answer))))))
@@ -533,7 +537,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
       (should (equal "agent\n" (with-current-buffer (find-buffer-visiting path) (buffer-string))))
       (should (equal "agent\n" (aaf--disk path))))))
@@ -559,7 +563,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (arc-acp--update s (list :sessionUpdate "tool_call_update" :toolCallId "c1"
                                :status "completed"))
       (should (= 1 (length (arc-session-pending-conflicts s)))))))
@@ -569,7 +573,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list "../outside" path))
+      (aaf--completed s :locations (aaf--locations "../outside" path))
       (should (arc-session-last-entry s 'notice))
       (should (aaf--conflict s)))))
 
@@ -578,7 +582,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (arc-acp--cancel-conflicts s)
       (should (= 1 (length (arc-session-pending-conflicts s)))))))
 
@@ -587,9 +591,9 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (arc-acp--update s (list :sessionUpdate "tool_call" :toolCallId "c2"
-                               :status "completed" :paths (list path)))
+                               :status "completed" :locations (aaf--locations path)))
       (should (= 2 (length (arc-session-pending-conflicts s)))))))
 
 (ert-deftest aaf-a-failed-keep-restores-the-modtime-and-reports ()
@@ -597,7 +601,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
     (let* ((path (aaf--unsaved "a.txt"))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (cl-letf (((symbol-function 'save-buffer) (lambda (&rest _) (error "disk full"))))
         (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'keep))
       (should (eq 'error (plist-get (aaf--conflict s) :answer)))
@@ -625,7 +629,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
            (buffer (find-buffer-visiting path))
            (s (aaf--session)))
       (aaf--behind-emacs path "agent\n")
-      (aaf--completed s :paths (list path))
+      (aaf--completed s :locations (aaf--locations path))
       (with-current-buffer buffer (insert "more "))
       (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) 'take)
       (should (equal "mine more disk\n" (with-current-buffer buffer (buffer-string))))
@@ -638,7 +642,7 @@ The car is (ERROR) when the reply came, so a nil error is told from no reply."
       (let* ((path (aaf--unsaved "a.txt"))
              (s (aaf--session)))
         (aaf--behind-emacs path "agent\n")
-        (aaf--completed s :paths (list path))
+        (aaf--completed s :locations (aaf--locations path))
         (with-current-buffer (find-buffer-visiting path)
           (set-buffer-modified-p nil) (kill-buffer))
         (arc-session-resolve-conflict s (plist-get (aaf--conflict s) :id) choice)

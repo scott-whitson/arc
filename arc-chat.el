@@ -202,8 +202,8 @@ starts at the first hunk and the entry's path is put in its place."
 (defun arc-chat--insert-plan (entry)
   "Insert plan ENTRY as a list of its items."
   (insert "Plan")
-  ;; The ACP backend stores the plan's list under `:entries', a vector.
-  (dolist (item (append (or (plist-get entry :entries) (plist-get entry :items)) nil))
+  ;; `:entries' is a vector: see "Entries" in arc-session.el.
+  (dolist (item (append (plist-get entry :entries) nil))
     (insert (format "\n  [%s] %s" (or (plist-get item :status) "pending")
                     (or (plist-get item :content) "")))))
 

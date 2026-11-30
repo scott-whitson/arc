@@ -177,6 +177,45 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (equal (plist-get (car (aac--entries s 'plan)) :entries)
                    [(:content "b")]))))
 
+(defun aac--json-update (json)
+  "Apply the session/update JSON text to a fresh session, and return the session."
+  (let* ((arc-session-events-functions nil)
+         (s (arc-session-create (make-arc-test-backend) "/tmp" "t")))
+    (arc-acp--update s (json-parse-string json :object-type 'plist))
+    s))
+
+(ert-deftest aac-a-tool-call-from-json-keeps-the-acp-names ()
+  (let* ((s (aac--json-update
+             "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"Edit\",
+\"kind\":\"edit\",\"status\":\"in_progress\",\"locations\":[{\"path\":\"/a\"}],
+\"content\":[{\"type\":\"diff\",\"path\":\"/a\",\"oldText\":\"x\",\"newText\":\"y\"}],
+\"rawInput\":{\"path\":\"/a\"}}"))
+         (e (arc-session-last-entry s 'tool)))
+    (should (equal (plist-get e :toolCallId) "c1"))
+    (should (equal (plist-get (aref (plist-get e :locations) 0) :path) "/a"))
+    (should (equal (plist-get (aref (plist-get e :content) 0) :type) "diff"))
+    (should (plist-get e :rawInput))))
+
+(ert-deftest aac-an-update-cannot-rewrite-the-entry-id-or-type ()
+  (let* ((s (aac--json-update
+             "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"status\":\"in_progress\"}"))
+         (before (arc-session-last-entry s 'tool))
+         (id (plist-get before :id)))
+    (arc-acp--update
+     s (json-parse-string "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",
+\"id\":99,\"type\":\"notice\",\"title\":\"renamed\"}" :object-type 'plist))
+    (let ((e (arc-session-last-entry s 'tool)))
+      (should (eq (plist-get e :id) id))
+      (should (eq (plist-get e :type) 'tool))
+      (should (equal (plist-get e :title) "renamed"))
+      (should (= 1 (length (arc-session-entries s)))))))
+
+(ert-deftest aac-a-plan-from-json-keeps-its-entries ()
+  (let* ((s (aac--json-update
+             "{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"a\",\"status\":\"pending\"}]}"))
+         (e (arc-session-last-entry s 'plan)))
+    (should (equal (plist-get (aref (plist-get e :entries) 0) :content) "a"))))
+
 (ert-deftest aac-commands-and-mode-go-to-the-state ()
   (aac--with-session (s `(:turns ((,(aac--update "available_commands_update"
                                                  :availableCommands [(:name "x")])

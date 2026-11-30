@@ -464,9 +464,12 @@ is sent back as the error reply.  `fs/write_text_file' never gets here: see
 ;;;; Updates
 
 (defun arc-acp--payload (update)
-  "Return UPDATE without its `:sessionUpdate' key, as an entry's fields."
+  "Return UPDATE as an entry's fields, in ACP's own names.
+`:sessionUpdate' is dropped because the entry's `:type' says it.  `:id' and
+`:type' are the model's keys, so an agent that sends them cannot rewrite
+them."
   (cl-loop for (key value) on update by #'cddr
-           unless (eq key :sessionUpdate) append (list key value)))
+           unless (memq key '(:sessionUpdate :id :type)) append (list key value)))
 
 (defun arc-acp--chunk (session type update)
   "Add the text of UPDATE to SESSION as entry TYPE.

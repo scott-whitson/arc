@@ -33,6 +33,20 @@
 ;; written when a turn ends or the session does, never while it streams,
 ;; and both writes are idempotent, so saving twice is harmless.
 ;;
+;; Entries are plists, and every backend writes the same shapes, a future
+;; native one included.  The shapes are ACP's own wire payloads, kept
+;; as they arrive (JSON arrays are vectors) so nothing is translated twice.
+;; Every entry has `:id' and `:type', both set here and never by a backend:
+;;
+;;   user, agent, thought, notice   :text
+;;   tool         :toolCallId :title :kind :status :locations :content :rawInput
+;;                :locations is a sequence of (:path PATH).  :content items
+;;                are (:type "content" :content (:type "text" :text TEXT))
+;;                or (:type "diff" :path PATH :oldText OLD :newText NEW).
+;;   plan         :entries, a sequence of (:content TEXT :status STATUS)
+;;   permission   :request :title :options :answer
+;;   conflict     :path :incoming :answer :resolve
+;;
 ;; Only the head of `permissions' is shown, so the person answers one
 ;; question at a time and the oldest first.
 
