@@ -158,7 +158,7 @@ starts at the first hunk and the entry's path is put in its place."
                              (plist-get entry :status)))
              " "))
     (when open
-      (dolist (item (plist-get entry :content))
+      (dolist (item (append (plist-get entry :content) nil))
         (insert "\n")
         (arc-chat--insert-content item)))))
 

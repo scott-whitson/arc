@@ -93,16 +93,23 @@ The hook is bound to nil so no other subscriber sees the events."
     (goto-char (point-max))
     (should (eq (key-binding "y") 'self-insert-command))))
 
+(defun ach--entry (type json)
+  "Return an entry of TYPE built from JSON text, as the ACP backend does.
+JSON arrays arrive as vectors, so the entry's shape is the wire's."
+  (cons :type (cons type (json-parse-string json :object-type 'plist))))
+
 (ert-deftest ach-a-tool-entry-toggles ()
   (ach--with-chat (s b buf)
     (arc-session-add-entry
-     s '(:type tool :tool-id "t1" :title "Read it" :kind "read" :status "completed"
-               :content ((:type "content" :content (:type "text" :text "file body")))))
+     s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Read it\",\"kind\":\"read\",
+\"status\":\"completed\",\"locations\":[{\"path\":\"/a\"}],
+\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"file body\"}}]}"))
     (should (string-match-p "▸ read Read it completed" (ach--text)))
     (should-not (string-match-p "file body" (ach--text)))
     (goto-char (point-min))
     (arc-chat-toggle)
     (should (string-match-p "file body" (ach--text)))
+    (should-not (string-match-p "could not draw" (ach--text)))
     (goto-char (point-min))
     (arc-chat-toggle)
     (should-not (string-match-p "file body" (ach--text)))))
@@ -110,8 +117,9 @@ The hook is bound to nil so no other subscriber sees the events."
 (ert-deftest ach-a-diff-renders-as-a-diff ()
   (ach--with-chat (s b buf)
     (arc-session-add-entry
-     s '(:type tool :tool-id "t1" :title "Edit" :kind "edit" :status "completed"
-               :content ((:type "diff" :path "a.txt" :oldText "one\n" :newText "two\n"))))
+     s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Edit\",\"kind\":\"edit\",
+\"status\":\"completed\",
+\"content\":[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"one\\n\",\"newText\":\"two\\n\"}]}"))
     (goto-char (point-min))
     (arc-chat-toggle)
     (should (string-match-p "^-one" (ach--text)))
@@ -119,6 +127,14 @@ The hook is bound to nil so no other subscriber sees the events."
     (goto-char (point-min))
     (search-forward "+two")
     (should (get-text-property (match-beginning 0) 'face))))
+
+(ert-deftest ach-a-plan-draws-its-entries ()
+  (ach--with-chat (s b buf)
+    (arc-session-add-entry
+     s (ach--entry 'plan "{\"entries\":[{\"content\":\"write it\",\"status\":\"completed\"},
+{\"content\":\"test it\"}]}"))
+    (should (string-match-p "\\[completed\\] write it" (ach--text)))
+    (should (string-match-p "\\[pending\\] test it" (ach--text)))))
 
 (ert-deftest ach-a-code-block-is-fontified ()
   (ach--with-chat (s b buf)
