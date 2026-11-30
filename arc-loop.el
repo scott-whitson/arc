@@ -75,11 +75,12 @@ values in `temporary-file-directory' are cleared on reboot."
   :type 'directory :group 'arc-loop)
 
 (defconst arc-loop-forbidden-targets
-  '("arc-loop.el")
+  '("arc-loop.el" "test/run.sh" "test/arc-test-helpers.el" "test/arc-test-vec0.el")
   "Files a candidate may never change.
 `arc-loop.el' is here because a loop that can rewrite its own gate is a
 loop whose verdicts cannot be trusted, which defeats the point of having
-one.")
+one.  The test runner and the test helpers are here for the same reason:
+changing them changes what \"the suite passes\" means.")
 
 (defconst arc-loop-forbidden-symbols
   '(arc-eval-set-file arc-eval-question-split arc-eval-split
@@ -273,6 +274,96 @@ this is enforced rather than trusted."
         ("setting" (cl-every (lambda (cell) (memq (car cell) arc-loop-class-a-settings))
                              (plist-get candidate :settings)))
         (_ nil))))
+
+;;; Guardrails for a proposal that is a whole-worktree diff -----------------
+
+(defconst arc-loop-retrieval-files
+  '("arc.el" "arc-search.el" "arc-index.el" "arc-db.el" "arc-chunk.el"
+    "arc-source*.el" "arc-scope.el" "arc-rollup.el" "arc-eval.el")
+  "Glob patterns for the files that decide what retrieval returns.
+A proposal that changes one of these is scored against the baseline.")
+
+(defun arc-loop-proposal-files (diff)
+  "Return the distinct files DIFF names, in order, from its `diff --git' lines."
+  (let (files)
+    (dolist (line (split-string diff "\n"))
+      (when (string-match "\\`diff --git a/\\(.+?\\) b/\\(.+\\)\\'" line)
+        (dolist (f (list (match-string 1 line) (match-string 2 line)))
+          (cl-pushnew f files :test #'equal))))
+    (nreverse files)))
+
+(defun arc-loop-retrieval-p (files)
+  "Non-nil when any of FILES matches `arc-loop-retrieval-files'."
+  (cl-some (lambda (f)
+             (cl-some (lambda (glob) (string-match-p (wildcard-to-regexp glob) f))
+                      arc-loop-retrieval-files))
+           files))
+
+(defun arc-loop-proposal-refusal (diff)
+  "Return a string naming the first rule DIFF breaks, or nil.
+Checks, in order: an empty diff, a forbidden file (added, changed or
+deleted), and a grader symbol on a changed line."
+  (let ((files (arc-loop-proposal-files diff)))
+    (cond
+     ((or (null files) (string-blank-p diff)) "empty diff")
+     ((cl-loop for f in files
+               when (member f arc-loop-forbidden-targets) return (format "file %s" f)))
+     ((cl-loop for sym in arc-loop-forbidden-symbols
+               when (string-match-p (format "\\_<%s\\_>" (regexp-quote (symbol-name sym)))
+                                    (arc-loop--diff-changes diff))
+               return (format "symbol %s" sym))))))
+
+(defun arc-loop--test-forms (file)
+  "Return FILE's top-level forms, or `unreadable' when reading fails.
+End of file is the normal end; any other error means the file does not read."
+  (condition-case nil
+      (with-temp-buffer
+        (insert-file-contents file)
+        (let (forms)
+          (condition-case nil
+              (while t (push (read (current-buffer)) forms))
+            (end-of-file nil))
+          (nreverse forms)))
+    (error 'unreadable)))
+
+(defun arc-loop-test-snapshot (dir files)
+  "Record, for each of FILES under test/ that exists in DIR, its content.
+An `.el' file is recorded as its forms, any other file as its raw text.
+Return an alist of (FILE . SNAPSHOT)."
+  (cl-loop for f in files
+           for path = (expand-file-name f dir)
+           when (and (string-prefix-p "test/" f) (file-regular-p path))
+           collect (cons f (if (string-suffix-p ".el" f)
+                               (arc-loop--test-forms path)
+                             (with-temp-buffer
+                               (insert-file-contents-literally path)
+                               (buffer-string))))))
+
+(defun arc-loop-changes-existing-tests-p (before dir)
+  "Return the first file in BEFORE whose old content DIR does not preserve.
+BEFORE comes from `arc-loop-test-snapshot'.  An `.el' file keeps its old
+forms when each still appears, `equal', in the new file: added forms are
+fine, and comments and whitespace are not forms.  Any other file must be
+byte-identical.  A file that is gone or does not read counts as changed."
+  (cl-loop for (f . old) in before
+           for path = (expand-file-name f dir)
+           unless (and (file-regular-p path)
+                       (if (string-suffix-p ".el" f)
+                           (let ((new (arc-loop--test-forms path)))
+                             (and (listp old) (listp new)
+                                  (cl-every (lambda (form) (member form new)) old)))
+                         (equal old (with-temp-buffer
+                                      (insert-file-contents-literally path)
+                                      (buffer-string)))))
+           return f))
+
+(defun arc-loop-no-regression-p (base cand)
+  "Non-nil when the proposal CAND does not regress against BASE.
+The mirror of the gain rule: it regresses only when BASE beats CAND on the
+objective and wins at least `arc-loop-resample-min-folds' folds."
+  (not (and (arc-eval--better-p (plist-get base :objective)
+                                (plist-get cand :objective))
+            (>= (arc-loop--folds-won cand base) arc-loop-resample-min-folds))))
 
 ;;; The scratch copy ---------------------------------------------------------
 

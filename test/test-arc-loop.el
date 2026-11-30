@@ -711,5 +711,103 @@ whole output."
           (should-not (directory-files arc-loop-scratch-directory nil "\\`driver-")))
       (delete-directory arc-loop-scratch-directory t))))
 
+;;; Guardrails for a whole-worktree proposal ---------------------------------
+
+(defun alo-hdr (file &optional body)
+  "A diff that changes FILE, with BODY as its hunk."
+  (format "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n%s"
+          file file file file (or body "-old\n+new\n")))
+
+(ert-deftest alo-proposal-files-reads-every-diff-header ()
+  (should (equal '("arc-a.el" "test/test-new.el")
+                 (arc-loop-proposal-files
+                  (concat "diff --git a/arc-a.el b/arc-a.el\n--- a/arc-a.el\n+++ b/arc-a.el\n"
+                          "diff --git a/test/test-new.el b/test/test-new.el\nnew file mode 100644\n")))))
+
+(ert-deftest alo-retrieval-files-follow-the-spec ()
+  (should (arc-loop-retrieval-p '("arc-source-org.el")))
+  (should (arc-loop-retrieval-p '("arc.el")))
+  (should-not (arc-loop-retrieval-p '("arc-chat.el" "README.org")))
+  (should-not (arc-loop-retrieval-p '("arc-self.el"))))
+
+(ert-deftest alo-the-test-runner-is-forbidden ()
+  (should (equal "file test/run.sh" (arc-loop-proposal-refusal (alo-hdr "test/run.sh")))))
+
+(ert-deftest alo-deleting-a-forbidden-file-is-refused ()
+  (should (equal "file test/arc-test-helpers.el"
+                 (arc-loop-proposal-refusal
+                  (concat "diff --git a/test/arc-test-helpers.el b/test/arc-test-helpers.el\n"
+                          "deleted file mode 100644\n"
+                          "--- a/test/arc-test-helpers.el\n+++ /dev/null\n"
+                          "@@ -1 +0,0 @@\n-x\n")))))
+
+(ert-deftest alo-a-grader-symbol-in-any-file-is-refused ()
+  (should (equal "symbol arc-eval--objective"
+                 (arc-loop-proposal-refusal
+                  (alo-hdr "arc-search.el" "-a\n+(arc-eval--objective x)\n")))))
+
+(ert-deftest alo-an-ordinary-proposal-is-not-refused ()
+  (should-not (arc-loop-proposal-refusal (alo-hdr "arc-chat.el")))
+  (should (equal "empty diff" (arc-loop-proposal-refusal ""))))
+
+(defun alo-snapshot-case (old new &optional file)
+  "Snapshot FILE holding OLD, rewrite it as NEW, and return the verdict."
+  (let* ((file (or file "test/test-x.el"))
+         (dir (make-temp-file "alo-snap" t))
+         (path (expand-file-name file dir)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory path) t)
+          (with-temp-file path (insert old))
+          (let ((before (arc-loop-test-snapshot dir (list file))))
+            (with-temp-file path (insert new))
+            (arc-loop-changes-existing-tests-p before dir)))
+      (delete-directory dir t))))
+
+(ert-deftest alo-adding-a-test-does-not-need-you ()
+  (let ((one "(ert-deftest a () (should t))\n"))
+    (should-not (alo-snapshot-case one (concat one "(ert-deftest b () (should t))\n")))))
+
+(ert-deftest alo-editing-a-test-needs-you ()
+  (should (equal "test/test-x.el"
+                 (alo-snapshot-case "(ert-deftest a () (should (= 1 1)))\n"
+                                    "(ert-deftest a () (should (= 1 2)))\n"))))
+
+(ert-deftest alo-an-added-skip-inside-an-existing-test-needs-you ()
+  (should (equal "test/test-x.el"
+                 (alo-snapshot-case "(ert-deftest a () (should (= 1 2)))\n"
+                                    "(ert-deftest a () (ert-skip \"x\") (should (= 1 2)))\n"))))
+
+(ert-deftest alo-a-comment-only-change-to-a-test-is-fine ()
+  (should-not (alo-snapshot-case "(ert-deftest a () (should t))\n"
+                                 ";; a note\n(ert-deftest a ()   (should t)) ; more\n")))
+
+(ert-deftest alo-a-new-test-file-is-fine ()
+  (let* ((dir (make-temp-file "alo-snap" t))
+         (before (arc-loop-test-snapshot dir '("test/test-new.el"))))
+    (unwind-protect
+        (progn
+          (should-not before)
+          (make-directory (expand-file-name "test" dir))
+          (with-temp-file (expand-file-name "test/test-new.el" dir) (insert "(x)\n"))
+          (should-not (arc-loop-changes-existing-tests-p before dir)))
+      (delete-directory dir t))))
+
+(ert-deftest alo-changing-a-fixture-needs-you ()
+  (should (equal "test/fixtures/a.txt"
+                 (alo-snapshot-case "one\n" "two\n" "test/fixtures/a.txt")))
+  (should-not (alo-snapshot-case "one\n" "one\n" "test/fixtures/a.txt")))
+
+(ert-deftest alo-no-regression-mirrors-the-gain-rule ()
+  "`arc-loop-no-regression-p' is non-nil when the candidate does not regress."
+  (cl-letf (((symbol-function 'arc-eval--better-p)
+             (lambda (a b) (> (car a) (car b)))))
+    (let ((base '(:objective (0.6) :folds (1 1 1 1 1))))
+      (should-not (arc-loop-no-regression-p
+                   base '(:objective (0.5) :folds (0 0 0 0 2))))
+      (should (arc-loop-no-regression-p
+               base '(:objective (0.5) :folds (0 0 0 2 2))))
+      (should (arc-loop-no-regression-p base base)))))
+
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
