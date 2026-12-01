@@ -755,44 +755,83 @@ The first one is the end of startup, which sends the intro."
     (should-not (crew-steer-test--said b "new item"))
     (should (equal (arc-crew--get b :pending) '("new item")))))
 
-(ert-deftest crew-urgent-falls-back-to-holding-when-it-cannot-steer ()
+(ert-deftest crew-urgent-cancels-and-resends-when-it-cannot-steer ()
+  "Without the agent's own steer, the turn is cancelled and the text goes first."
   (crew-steer-test--with b
     (let ((backend (arc-session-backend b)))
-      ;; The agent cannot steer.
       (setf (arc-test-backend-can-steer backend) nil)
+      (arc-crew--deliver b "item a")
       (arc-crew--deliver b "stop" t)
-      ;; A permission prompt is waiting.
-      (setf (arc-test-backend-can-steer backend) t)
+      ;; What it held goes with the urgent text, as one prompt.
+      (should (= (length (arc-test-backend-methods backend 'cancel)) 1))
+      (should (string-match-p "\\`2 crew messages.*item a.*stop"
+                              (replace-regexp-in-string
+                               "\n" " " (car (arc-session-queue b)))))
+      (should-not (arc-crew--get b :pending))
+      ;; At a permission prompt it is held: no steer, no cancel.
       (arc-session-request-permission b '(:request r :title "git push" :options nil))
-      (arc-crew--deliver b "stop" t)
-      ;; The steer fails.
-      (cl-letf (((symbol-function 'arc-backend-steer) (lambda (&rest _) (error "No steering"))))
-        (arc-session-answer b 'allow)
-        (arc-crew--deliver b "stop" t))
-      (should-not (crew-steer-test--said b "stop"))
-      (should-not (arc-test-backend-methods backend 'cancel))
-      (should (equal (arc-crew--get b :pending) '("stop" "stop" "stop"))))))
+      (arc-crew--deliver b "stop again" t)
+      (should (equal (arc-crew--get b :pending) '("stop again")))
+      (should (= (length (arc-test-backend-methods backend 'cancel)) 1))
+      (should (= (length (arc-test-backend-methods backend 'steer)) 1)))))
+
+(defun crew-urgent-test--create-at-permission (b)
+  "Ask B for a permission, then create an urgent item for it; return its id."
+  (arc-session-request-permission b '(:request r :title "git push" :options nil))
+  (alist-get 'id (arc-crew--rpc-dispatch
+                  "human" (arc-crew--get b :root) "create"
+                  '((title . "Stop X") (brief . "b") (owner . "owner@my-app") (urgent . t)))))
 
 (ert-deftest crew-urgent-waits-at-permission ()
   "Steering a member at a permission prompt would deny the permission."
   (crew-steer-test--with b
+    (let* ((backend (arc-session-backend b))
+           (id (crew-urgent-test--create-at-permission b)))
+      (should (= (length (arc-crew--get b :pending)) 1))
+      (should (string-match-p (regexp-quote id) (car (arc-crew--get b :pending))))
+      (should-not (arc-test-backend-methods backend 'steer))
+      (should-not (arc-test-backend-methods backend 'cancel))
+      (should (eq (arc-session-status b) 'needs-you))
+      (arc-session-answer b 'allow)
+      (should (equal (arc-test-backend-methods backend 'answer) (list (list b 'r 'allow))))
+      (should (string-match-p (regexp-quote id)
+                              (cadr (car (arc-test-backend-methods backend 'steer)))))
+      (should-not (arc-test-backend-methods backend 'cancel))
+      (should-not (arc-crew--get b :pending)))))
+
+(ert-deftest crew-urgent-waits-at-permission-when-it-cannot-steer ()
+  "Once the prompt is answered, the turn is cancelled and the text goes first."
+  (crew-steer-test--with b
     (let ((backend (arc-session-backend b)))
-      (arc-session-request-permission b '(:request r :title "git push" :options nil))
-      (let* ((root (arc-crew--get b :root))
-             (id (alist-get 'id (arc-crew--rpc-dispatch
-                                 "human" root "create"
-                                 '((title . "Stop X") (brief . "b") (owner . "owner@my-app")
-                                   (urgent . t))))))
-        (should (= (length (arc-crew--get b :pending)) 1))
+      (setf (arc-test-backend-can-steer backend) nil)
+      (let ((id (crew-urgent-test--create-at-permission b)))
         (should (string-match-p (regexp-quote id) (car (arc-crew--get b :pending))))
         (should-not (arc-test-backend-methods backend 'steer))
         (should-not (arc-test-backend-methods backend 'cancel))
-        (should (eq (arc-session-status b) 'needs-you))
         (arc-session-answer b 'allow)
+        ;; Answered first, then cancelled: the permission was allowed.
         (should (equal (arc-test-backend-methods backend 'answer) (list (list b 'r 'allow))))
-        (should (string-match-p (regexp-quote id)
-                                (cadr (car (arc-test-backend-methods backend 'steer)))))
-        (should-not (arc-crew--get b :pending))))))
+        (should (= (length (arc-test-backend-methods backend 'cancel)) 1))
+        (should (string-match-p (regexp-quote id) (car (arc-session-queue b))))
+        (should-not (arc-crew--get b :pending))
+        ;; The cancelled turn ends, and the text is the next prompt.
+        (arc-session-turn-ended b "cancelled")
+        (should (string-match-p (regexp-quote id) (car (last (crew-test--prompts b)))))))))
+
+(ert-deftest crew-a-queued-human-prompt-goes-before-held-nudges ()
+  "The crew's flush must not jump ahead of the session's own queue."
+  (crew-main-test--with root
+    (let ((s (crew-fresh-test--start root)))
+      (arc-session-set-status s 'working)
+      (arc-crew--notify "owner@my-app" root "nudge")
+      (arc-session-send s "human prompt")
+      (should (equal (arc-session-queue s) '("human prompt")))
+      (arc-session-turn-ended s "end_turn")
+      (should (equal (car (last (crew-test--prompts s))) "human prompt"))
+      (should (equal (arc-crew--get s :pending) '("nudge")))
+      (arc-session-turn-ended s "end_turn")
+      (should (equal (last (crew-test--prompts s) 2) '("human prompt" "nudge")))
+      (should-not (arc-crew--get s :pending)))))
 
 (ert-deftest crew-dead-member-keeps-pending ()
   (crew-main-test--with root

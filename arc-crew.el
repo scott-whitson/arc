@@ -284,7 +284,9 @@ BRIEF overrides ROLE's brief."
 (defun arc-crew--introduce (session)
   "Send SESSION's member its intro, now that its agent has started.
 Not when the session is created: the intro lists the items the member
-owns, and an item created while the agent starts must be on it."
+owns, and an item created while the agent starts must be on it.  It
+goes ahead of any prompt queued while the agent started, unlike the
+crew's other nudges: the member needs its brief before anything else."
   (let ((spec (arc-crew--get session :spec)))
     (arc-session-send session (arc-crew--intro (plist-get spec :role)
                                                (arc-crew--get session :member)
@@ -293,28 +295,26 @@ owns, and an item created while the agent starts must be on it."
 
 ;;; Delivering nudges
 
-(defun arc-crew--steer (session text)
-  "Steer TEXT into SESSION's running turn; non-nil when its agent took it.
-Never at a permission prompt: `arc-session-steer' there denies the
-permission.  Only the agent's own steer is used, never the cancel that
-`arc-session-steer' falls back on, so a member whose agent cannot steer
-finishes its turn and gets TEXT after it."
-  (when (and (eq (arc-session-status session) 'working)
-             (condition-case nil
-                 (arc-backend-steer (arc-session-backend session) session text)
-               (error nil)))
-    (arc-session-add-entry session (list :type 'user :text text))
-    t))
+(defun arc-crew--steer (session texts)
+  "Steer TEXTS, SESSION's held nudges and the new one, into its running turn.
+`arc-session-steer' uses the agent's own steer when it has one.  When
+it does not, it cancels the turn and sends the text first, so it still
+arrives before the agent acts again."
+  (arc-crew--put session :pending nil)
+  (arc-crew--put session :urgent nil)
+  (arc-session-steer session (arc-crew--combine texts)))
 
 (defun arc-crew--deliver (session text &optional urgent)
   "Send TEXT to SESSION without disturbing it.
-Held while the session is starting or busy.  URGENT non-nil steers TEXT
-into the turn already running instead of holding it until the turn ends,
-when the agent can steer (see `arc-crew--steer'); a member at a
-permission prompt gets it steered once the prompt is answered.  Used for
-\"stop work on this\": on 2026-10-07 a rule change reached two members
-only after they had built what it forbade."
-  (unless (and urgent (arc-crew--steer session text))
+Held while the session is starting or busy.  URGENT non-nil steers TEXT,
+with whatever SESSION holds, into the turn already running (see
+`arc-crew--steer').  Used for \"stop work on this\": on 2026-10-07 a
+rule change reached two members only after they had built what it
+forbade.  A member at a permission prompt holds TEXT instead, because
+steering it there would deny the permission; it is steered in once the
+prompt is answered (see `arc-crew--steer-held')."
+  (if (and urgent (eq (arc-session-status session) 'working))
+      (arc-crew--steer session (append (arc-crew--get session :pending) (list text)))
     (arc-crew--send session text urgent)))
 
 (defun arc-crew--send (session text &optional urgent)
@@ -337,8 +337,12 @@ found nothing, each re-reading its whole context."
     (car texts)))
 
 (defun arc-crew--flush (session)
-  "Deliver the nudges SESSION was holding, as one prompt."
-  (when-let* ((texts (arc-crew--get session :pending)))
+  "Deliver the nudges SESSION was holding, as one prompt.
+Not while SESSION's own queue holds a prompt: the session sends its head
+when the turn ends, and the crew's nudges must not go ahead of it.  The
+next turn end flushes them."
+  (when-let* ((texts (arc-crew--get session :pending))
+              ((null (arc-session-queue session))))
     (let ((urgent (arc-crew--get session :urgent)))
       (arc-crew--put session :pending nil)
       (arc-crew--put session :urgent nil)
@@ -346,12 +350,12 @@ found nothing, each re-reading its whole context."
 
 (defun arc-crew--steer-held (session)
   "Steer SESSION's held nudges into its turn when one of them is urgent.
-For a member that was at a permission prompt when an urgent one came."
+For a member that was at a permission prompt when an urgent one came,
+and is `working' again now the prompt is answered."
   (when-let* (((arc-crew--get session :urgent))
-              (texts (arc-crew--get session :pending)))
-    (when (arc-crew--steer session (arc-crew--combine texts))
-      (arc-crew--put session :pending nil)
-      (arc-crew--put session :urgent nil))))
+              (texts (arc-crew--get session :pending))
+              ((eq (arc-session-status session) 'working)))
+    (arc-crew--steer session texts)))
 
 (defun arc-crew--turn-ended (session)
   "Refresh SESSION if due now its turn has ended, else deliver its held nudges.
