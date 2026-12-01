@@ -1,6 +1,6 @@
 ;;; agent-shell.el --- Test stand-in for agent-shell -*- lexical-binding: t; -*-
 ;;; Commentary:
-;; Only what agent-shell-crew calls.  Records calls in `agent-shell-test--calls'.
+;; Only what arc-crew calls.  Records calls in `agent-shell-test--calls'.
 ;;; Code:
 (require 'cl-lib)
 (defvar agent-shell-mcp-servers nil "Stub.")

@@ -1,8 +1,8 @@
-"""Tests for bin/agent-shell-crew-mcp, with emacsclient replaced by a fake."""
+"""Tests for bin/arc-crew-mcp, with emacsclient replaced by a fake."""
 import base64, json, os, stat, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROGRAM = os.path.join(ROOT, "bin", "agent-shell-crew-mcp")
+PROGRAM = os.path.join(ROOT, "bin", "arc-crew-mcp")
 
 FAKE = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -58,7 +58,7 @@ class McpTest(unittest.TestCase):
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])
         self.assertEqual(len(out), 2)
-        self.assertEqual(out[0]["result"]["serverInfo"]["name"], "agent-shell-crew")
+        self.assertEqual(out[0]["result"]["serverInfo"]["name"], "arc-crew")
         self.assertEqual(out[0]["result"]["protocolVersion"], "2025-06-18")
         names = {t["name"] for t in out[1]["result"]["tools"]}
         self.assertEqual(names, {"crew_mine", "crew_list", "crew_show", "crew_create", "crew_claim",
@@ -86,7 +86,7 @@ class McpTest(unittest.TestCase):
         self.assertFalse(out[0]["result"]["isError"])
         argv = self.calls()[0]
         self.assertEqual(argv[:2], ["-s", "/tmp/sock"])
-        self.assertTrue(argv[-1].startswith("(agent-shell-crew-rpc \""))
+        self.assertTrue(argv[-1].startswith("(arc-crew-rpc \""))
         req = self.request(argv)
         self.assertEqual(req["actor"], "owner@my-app")
         self.assertEqual(req["project"], "/tmp/my-app/")

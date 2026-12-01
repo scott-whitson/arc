@@ -1,27 +1,27 @@
-;;; agent-shell-crew-rpc-test.el --- RPC tests -*- lexical-binding: t; -*-
+;;; arc-crew-rpc-test.el --- RPC tests -*- lexical-binding: t; -*-
 ;;; Commentary:
-;; Drives `agent-shell-crew-rpc' exactly as the MCP program does.
+;; Drives `arc-crew-rpc' exactly as the MCP program does.
 ;;; Code:
 (require 'ert)
 (require 'json)
-(require 'agent-shell-crew-rpc)
+(require 'arc-crew-rpc)
 
 (defmacro crew-rpc-test--with (root &rest body)
   "Fresh queue dir and project ROOT; notifications captured in `crew-rpc-test--notified'."
   (declare (indent 1))
-  `(let* ((agent-shell-crew-directory (file-name-as-directory (make-temp-file "crew-r" t)))
+  `(let* ((arc-crew-directory (file-name-as-directory (make-temp-file "crew-r" t)))
           (,root (let ((d (expand-file-name "my-app/" (make-temp-file "crew-root" t))))
                    (make-directory d t) d))
           (crew-rpc-test--notified nil)
-          (agent-shell-crew-rpc-notify-function
+          (arc-crew-rpc-notify-function
            (lambda (m r tx &optional urgent) (push (list m r tx urgent) crew-rpc-test--notified)))
-          (agent-shell-crew-rpc-members-function
+          (arc-crew-rpc-members-function
            (lambda (_r) '("human" "owner@my-app" "check@my-app"))))
      (ignore crew-rpc-test--notified)
      (unwind-protect (progn ,@body)
        (dolist (b (buffer-list))
          (when (and (buffer-file-name b)
-                    (string-prefix-p agent-shell-crew-directory (buffer-file-name b)))
+                    (string-prefix-p arc-crew-directory (buffer-file-name b)))
            (kill-buffer b))))))
 
 (defvar crew-rpc-test--notified nil)
@@ -30,7 +30,7 @@
   "Call the RPC as ACTOR in ROOT with VERB and ARGS; return the decoded reply."
   (let* ((req `((actor . ,actor) (project . ,root) (verb . ,verb) (args . ,(or args (make-hash-table)))))
          (payload (base64-encode-string (encode-coding-string (json-encode req) 'utf-8) t)))
-    (json-parse-string (decode-coding-string (base64-decode-string (agent-shell-crew-rpc payload)) 'utf-8)
+    (json-parse-string (decode-coding-string (base64-decode-string (arc-crew-rpc payload)) 'utf-8)
                        :object-type 'alist :null-object nil :false-object :false)))
 
 (ert-deftest crew-rpc-create-show-list ()
@@ -56,7 +56,7 @@
                                                                      '((title . "Open") (brief . "b") (owner . "owner@my-app")))))))
       (let ((closed (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                         '((title . "Closed") (brief . "b") (owner . "owner@my-app")))))))
-        (agent-shell-crew-queue-done root "owner@my-app" closed "done" t))
+        (arc-crew-queue-done root "owner@my-app" closed "done" t))
       (dolist (verb '("mine" "list"))
         (let ((items (alist-get 'result (crew-rpc-test--call "owner@my-app" root verb))))
           (should (equal (mapcar (lambda (i) (alist-get 'id i)) items) (list open)))
@@ -107,7 +107,7 @@
   (dolist (payload (list "!!!not base64!!!"
                          (base64-encode-string "not json" t)
                          (base64-encode-string "{\"verb\":\"list\"}" t)))
-    (let ((reply (json-parse-string (base64-decode-string (agent-shell-crew-rpc payload))
+    (let ((reply (json-parse-string (base64-decode-string (arc-crew-rpc payload))
                                     :object-type 'alist :false-object :false)))
       (should (eq (alist-get 'ok reply) :false))
       (should (stringp (alist-get 'error reply))))))
@@ -140,14 +140,14 @@
       (should (equal (alist-get 'id (alist-get 'result again))
                      (alist-get 'id (alist-get 'result first))))
       (should (eq (alist-get 'duplicate (alist-get 'result again)) t))
-      (should (= (length (agent-shell-crew-queue-list root)) 1))
+      (should (= (length (arc-crew-queue-list root)) 1))
       (should (= (length crew-rpc-test--notified) 1)))))
 
 (ert-deftest crew-rpc-the-same-request-id-from-another-actor-is-a-new-item ()
   (crew-rpc-test--with root
     (crew-rpc-test--create "owner@my-app" root "check@my-app" '(request_id . "r-1"))
     (crew-rpc-test--create "check@my-app" root "owner@my-app" '(request_id . "r-1"))
-    (should (= (length (agent-shell-crew-queue-list root)) 2))))
+    (should (= (length (arc-crew-queue-list root)) 2))))
 
 (ert-deftest crew-rpc-a-repeated-handoff-is-not-handed-twice ()
   (crew-rpc-test--with root
@@ -159,7 +159,7 @@
         (should (eq (alist-get 'ok two) t))
         (should (equal (alist-get 'id (alist-get 'result two))
                        (alist-get 'id (alist-get 'result one))))
-        (should (= (length (agent-shell-crew-queue-list root)) 2))))))
+        (should (= (length (arc-crew-queue-list root)) 2))))))
 
 (ert-deftest crew-rpc-the-creator-may-cancel-and-the-owner-is-told ()
   (crew-rpc-test--with root
@@ -168,7 +168,7 @@
       (let ((reply (crew-rpc-test--call "owner@my-app" root "done"
                                         `((id . ,id) (reason . "withdrawn") (canceled . t)))))
         (should (eq (alist-get 'ok reply) t)))
-      (should (equal (plist-get (agent-shell-crew-queue-get root id) :state) "CANCELED"))
+      (should (equal (plist-get (arc-crew-queue-get root id) :state) "CANCELED"))
       (should (equal (car (car crew-rpc-test--notified)) "check@my-app"))
       (should (string-match-p "canceled by owner@my-app" (nth 2 (car crew-rpc-test--notified)))))))
 
@@ -199,10 +199,10 @@
              (children (append (alist-get 'canceled_children (alist-get 'result reply)) nil)))
         (should (equal children (list grandchild child))))
       (dolist (id (list top child grandchild))
-        (should (equal (plist-get (agent-shell-crew-queue-get root id) :state) "CANCELED")))
-      (should (equal (plist-get (agent-shell-crew-queue-get root closed) :state) "DONE"))
+        (should (equal (plist-get (arc-crew-queue-get root id) :state) "CANCELED")))
+      (should (equal (plist-get (arc-crew-queue-get root closed) :state) "DONE"))
       (should (seq-find (lambda (line) (string-match-p (format "canceled with parent %s" top) line))
-                        (plist-get (agent-shell-crew-queue-get root child) :log))))))
+                        (plist-get (arc-crew-queue-get root child) :log))))))
 
 (ert-deftest crew-rpc-checkpoint-replaces-and-is-shown ()
   (crew-rpc-test--with root
@@ -218,7 +218,7 @@
 (ert-deftest crew-rpc-closing-tells-the-session-side ()
   (crew-rpc-test--with root
     (let* ((closed nil)
-           (agent-shell-crew-rpc-closed-function (lambda (a r i) (push (list a r i) closed)))
+           (arc-crew-rpc-closed-function (lambda (a r i) (push (list a r i) closed)))
            (id (crew-rpc-test--create "human" root "owner@my-app")))
       (crew-rpc-test--call "owner@my-app" root "done" `((id . ,id) (reason . "built")))
       (should (equal closed (list (list "owner@my-app" root id)))))))
@@ -235,9 +235,9 @@
 (ert-deftest crew-rpc-usage-adds-up-on-the-item ()
   (crew-rpc-test--with root
     (let ((id (crew-rpc-test--create "human" root "owner@my-app")))
-      (agent-shell-crew-queue-record-usage root id 1.234 45863)
-      (agent-shell-crew-queue-record-usage root id 0.5)
-      (let ((item (agent-shell-crew-queue-get root id)))
+      (arc-crew-queue-record-usage root id 1.234 45863)
+      (arc-crew-queue-record-usage root id 0.5)
+      (let ((item (arc-crew-queue-get root id)))
         (should (= (plist-get item :cost) 1.73))
         (should (seq-find (lambda (l) (string-match-p "usage: 1.23, context 46k" l))
                           (plist-get item :log)))))))
@@ -268,7 +268,7 @@
 
 (ert-deftest crew-rpc-a-long-brief-is-cut-and-points-at-crew-show ()
   (crew-rpc-test--with root
-    (let* ((agent-shell-crew-nudge-max-chars 20)
+    (let* ((arc-crew-nudge-max-chars 20)
            (id (alist-get 'id (alist-get 'result
                 (crew-rpc-test--call "human" root "create"
                                      `((title . "T") (brief . ,(make-string 100 ?x))
@@ -280,14 +280,14 @@
 
 (ert-deftest crew-rpc-a-nudge-carries-the-checkpoint ()
   (crew-rpc-test--with root
-    (let ((id (agent-shell-crew-queue-create root "human" :title "T" :owner "owner@my-app"
+    (let ((id (arc-crew-queue-create root "human" :title "T" :owner "owner@my-app"
                                              :brief "b")))
-      (agent-shell-crew-queue-claim root "owner@my-app" id)
-      (agent-shell-crew-queue-checkpoint root "owner@my-app" id "phase 2 | next: tests")
+      (arc-crew-queue-claim root "owner@my-app" id)
+      (arc-crew-queue-checkpoint root "owner@my-app" id "phase 2 | next: tests")
       (should (string-match-p "Checkpoint: phase 2 | next: tests"
-                              (agent-shell-crew--nudge-text root id))))))
+                              (arc-crew--nudge-text root id))))))
 
-(provide 'agent-shell-crew-rpc-test)
+(provide 'arc-crew-rpc-test)
 ;;; One open item per ref
 
 (ert-deftest crew-rpc-create-refuses-a-second-open-item-for-a-ref ()
@@ -300,7 +300,7 @@
       (should (eq (alist-get 'ok again) :false))
       (should (string-match-p (regexp-quote first) (alist-get 'error again)))
       (should (string-match-p "owner@my-app" (alist-get 'error again)))
-      (should (= (length (agent-shell-crew-queue-list root)) 1)))))
+      (should (= (length (arc-crew-queue-list root)) 1)))))
 
 (ert-deftest crew-rpc-create-ref-allowed-by-override-parent-or-closed-item ()
   (crew-rpc-test--with root
@@ -316,7 +316,7 @@
     ;; A closed item does not count.
     (let ((done (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                      '((title . "31") (owner . "owner@my-app") (ref . "31")))))))
-      (agent-shell-crew-queue-done root "human" done "dropped" t)
+      (arc-crew-queue-done root "human" done "dropped" t)
       (should (eq (alist-get 'ok (crew-rpc-test--call "human" root "create"
                                                      '((title . "31") (owner . "owner@my-app") (ref . "31"))))
                   t)))))
@@ -334,11 +334,11 @@
   (crew-rpc-test--with root
     (let ((id (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                    '((title . "29") (owner . "owner@my-app") (ref . "29")))))))
-      (agent-shell-crew-queue-claim root "owner@my-app" id)
+      (arc-crew-queue-claim root "owner@my-app" id)
       (let ((reply (crew-rpc-test--call "owner@my-app" root "handoff"
                                         `((id . ,id) (to . "check@my-app") (summary . "ITEM t | HANDED | branch crew/x | sha 1 | tests 1p/0f | next: check")))))
         (should (eq (alist-get 'ok reply) t))
-        (should (equal (plist-get (agent-shell-crew-queue-get root (alist-get 'id (alist-get 'result reply))) :ref)
+        (should (equal (plist-get (arc-crew-queue-get root (alist-get 'id (alist-get 'result reply))) :ref)
                        "29"))))))
 
 ;;; The hand-off line
@@ -360,7 +360,7 @@
       (should (string-match-p "ITEM <id> | <DONE|HANDED|PARKED>" (alist-get 'error reply)))
       (should (string-match-p "I built the thing" (alist-get 'error reply)))
       ;; Nothing happened: still the owner's, still ACTIVE, nobody told.
-      (should (equal (plist-get (agent-shell-crew-queue-get root id) :state) "ACTIVE"))
+      (should (equal (plist-get (arc-crew-queue-get root id) :state) "ACTIVE"))
       (should-not (assoc "check@my-app" crew-rpc-test--notified)))))
 
 (ert-deftest crew-rpc-a-two-line-summary-is-refused ()
@@ -382,7 +382,7 @@
 (ert-deftest crew-rpc-the-handoff-check-can-be-turned-off ()
   (crew-rpc-test--with root
     (let ((id (crew-rpc-test--active root))
-          (agent-shell-crew-handoff-format nil))
+          (arc-crew-handoff-format nil))
       (should (eq (alist-get 'ok (crew-rpc-test--call "owner@my-app" root "handoff"
                                                      `((id . ,id) (to . "check@my-app") (summary . "built"))))
                   t)))))
@@ -401,7 +401,7 @@
 (ert-deftest crew-rpc-every-request-is-heard-with-the-item-it-names ()
   (crew-rpc-test--with root
     (let* ((heard nil)
-           (agent-shell-crew-rpc-heard-function (lambda (a r id) (push (list a r id) heard)))
+           (arc-crew-rpc-heard-function (lambda (a r id) (push (list a r id) heard)))
            (id (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                     '((title . "T") (brief . "b") (owner . "owner@my-app")))))))
       (should (eq (alist-get 'ok (crew-rpc-test--call "owner@my-app" root "hello")) t))
@@ -416,8 +416,8 @@
   "Expected first, so the nudge's own submission starts its count."
   (crew-rpc-test--with root
     (let* ((events nil)
-           (agent-shell-crew-rpc-expect-function (lambda (m _r id) (push (list 'expect m id) events)))
-           (agent-shell-crew-rpc-notify-function (lambda (m _r _tx &optional _u) (push (list 'notify m) events)))
+           (arc-crew-rpc-expect-function (lambda (m _r id) (push (list 'expect m id) events)))
+           (arc-crew-rpc-notify-function (lambda (m _r _tx &optional _u) (push (list 'notify m) events)))
            (id (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                     '((title . "T") (brief . "b") (owner . "owner@my-app"))))))
            (new (progn
@@ -433,7 +433,7 @@
 (ert-deftest crew-rpc-a-cancel-notice-is-not-expected-to-be-acted-on ()
   (crew-rpc-test--with root
     (let* ((expected nil)
-           (agent-shell-crew-rpc-expect-function (lambda (m _r id) (push (list m id) expected)))
+           (arc-crew-rpc-expect-function (lambda (m _r id) (push (list m id) expected)))
            (id (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                     '((title . "T") (brief . "b") (owner . "owner@my-app")))))))
       (setq expected nil)
@@ -465,30 +465,30 @@ Returns (ITEM-ID-HELD-BY-CHECK . LAST-REPLY)."
 
 (ert-deftest crew-rpc-a-branch-may-come-back-to-its-owner-up-to-the-limit ()
   (crew-rpc-test--with root
-    (let ((agent-shell-crew-max-returns 4))
+    (let ((arc-crew-max-returns 4))
       (should (eq (alist-get 'ok (cdr (crew-rpc-test--loop root 4 "crew/1-x"))) t)))))
 
 (ert-deftest crew-rpc-a-loop-past-the-limit-is-refused-and-told-to-park ()
   "Pearl's crew/215 went back to its owner 11 times."
   (crew-rpc-test--with root
-    (let* ((agent-shell-crew-max-returns 4)
+    (let* ((arc-crew-max-returns 4)
            (loop (crew-rpc-test--loop root 5 "crew/1-x"))
            (reply (cdr loop)))
       (should (eq (alist-get 'ok reply) :false))
       (should (string-match-p "already had branch crew/1-x 5 times" (alist-get 'error reply)))
       (should (string-match-p (format "Park item %s" (regexp-quote (car loop))) (alist-get 'error reply)))
       ;; Nothing was handed: check still holds it, ACTIVE.
-      (should (equal (plist-get (agent-shell-crew-queue-get root (car loop)) :state) "ACTIVE"))
-      (should (equal (plist-get (agent-shell-crew-queue-get root (car loop)) :owner) "check@my-app")))))
+      (should (equal (plist-get (arc-crew-queue-get root (car loop)) :state) "ACTIVE"))
+      (should (equal (plist-get (arc-crew-queue-get root (car loop)) :owner) "check@my-app")))))
 
 (ert-deftest crew-rpc-a-human-decision-starts-the-count-again ()
   (crew-rpc-test--with root
-    (let* ((agent-shell-crew-max-returns 4)
+    (let* ((arc-crew-max-returns 4)
            (id (car (crew-rpc-test--loop root 5 "crew/1-x"))))
       (should (eq (alist-get 'ok (crew-rpc-test--call "check@my-app" root "park"
                                                       `((id . ,id) (question . "Loop. (1) go on; (2) stop"))))
                   t))
-      (agent-shell-crew-queue-decide root id "(1) go on")
+      (arc-crew-queue-decide root id "(1) go on")
       (should (eq (alist-get 'ok (crew-rpc-test--call
                                   "check@my-app" root "handoff"
                                   `((id . ,id) (to . "owner@my-app")
@@ -497,9 +497,9 @@ Returns (ITEM-ID-HELD-BY-CHECK . LAST-REPLY)."
 
 (ert-deftest crew-rpc-returns-are-not-checked-to-the-human-without-a-branch-or-when-off ()
   (crew-rpc-test--with root
-    (let ((agent-shell-crew-max-returns 1))
+    (let ((arc-crew-max-returns 1))
       (should (eq (alist-get 'ok (cdr (crew-rpc-test--loop root 3))) t))
-      (let ((agent-shell-crew-max-returns nil))
+      (let ((arc-crew-max-returns nil))
         (should (eq (alist-get 'ok (cdr (crew-rpc-test--loop root 3 "crew/2-y"))) t)))
       (let ((id (car (crew-rpc-test--loop root 2 "crew/3-z"))))
         (should (eq (alist-get 'ok (crew-rpc-test--call
@@ -509,7 +509,7 @@ Returns (ITEM-ID-HELD-BY-CHECK . LAST-REPLY)."
 
 (ert-deftest crew-rpc-the-handoffs-own-branch-is-the-one-counted ()
   (crew-rpc-test--with root
-    (let* ((agent-shell-crew-max-returns 1)
+    (let* ((arc-crew-max-returns 1)
            (id (car (crew-rpc-test--loop root 2))))
       ;; No branch on the item, but the hand-off names one owner has held twice.
       (crew-rpc-test--call "owner@my-app" root "create"
@@ -522,4 +522,4 @@ Returns (ITEM-ID-HELD-BY-CHECK . LAST-REPLY)."
                       (summary . "ITEM x | HANDED | branch b | sha 1 | tests 1p/1f | next: fix")))))
         (should (eq (alist-get 'ok reply) :false))))))
 
-;;; agent-shell-crew-rpc-test.el ends here
+;;; arc-crew-rpc-test.el ends here

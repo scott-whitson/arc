@@ -1,4 +1,4 @@
-# agent-shell-crew
+# arc-crew
 
 A small crew of [agent-shell](https://github.com/xenodium/agent-shell)
 sessions sharing a work queue. One agent builds, another checks the work, a
@@ -24,36 +24,36 @@ See [docs/design.md](docs/design.md) for the design and the reasoning.
 Clone and add to `load-path`, or with `use-package`:
 
 ```elisp
-(use-package agent-shell-crew
-  :load-path "~/src/agent-shell-crew"
+(use-package arc-crew
+  :load-path "~/src/arc-crew"
   :after agent-shell
   :config
-  (require 'agent-shell-crew-list)       ; the health dot
-  (agent-shell-crew-mode-line-mode 1)    ; dot + "crew:N" in the mode line
-  (agent-shell-crew-watch-mode 1))       ; warn when a member is stuck
+  (require 'arc-crew-list)       ; the health dot
+  (arc-crew-mode-line-mode 1)    ; dot + "crew:N" in the mode line
+  (arc-crew-watch-mode 1))       ; warn when a member is stuck
 ```
 
 ## Five minutes
 
-1. `M-x agent-shell-crew-start` in a project: pick `owner` and `check`.
+1. `M-x arc-crew-start` in a project: pick `owner` and `check`.
    Two sessions open, `owner@PROJECT` and `check@PROJECT`, each briefed.
-2. `M-x agent-shell-crew-new`: give `owner@PROJECT` something to do.
+2. `M-x arc-crew-new`: give `owner@PROJECT` something to do.
 3. Watch it claim the item, build, and hand it to `check@PROJECT`.
 4. When a member parks a question on you, the mode line shows `crew:1`.
-   `M-x agent-shell-crew-decide` opens the evidence and offers the options.
-5. `M-x agent-shell-crew-list` shows the whole crew in one buffer: every
+   `M-x arc-crew-decide` opens the evidence and offers the options.
+5. `M-x arc-crew-list` shows the whole crew in one buffer: every
    member with its live status (working, blocked, ready, not running), the
    items it owns and their state, and anything waiting on you. `RET` goes to a
    member's session, `d` answers a parked item, `n` creates one, `o` opens the
    queue, `g` refreshes. It updates itself as the crew works.
-6. `M-x agent-shell-crew-open` shows the queue file — it is just Org.
-7. `M-x agent-shell-crew-board` shows what got done: one row per piece of
+6. `M-x arc-crew-open` shows the queue file — it is just Org.
+7. `M-x arc-crew-board` shows what got done: one row per piece of
    work, its state, whether it merged, and one sentence on where it stands.
 
 ## Seeing how the crew is doing
 
-**The dot.** `agent-shell-crew-status-segment` returns one dot for every
-running crew's worst state; `agent-shell-crew-mode-line-mode` puts it in the
+**The dot.** `arc-crew-status-segment` returns one dot for every
+running crew's worst state; `arc-crew-mode-line-mode` puts it in the
 mode line, or add the function to your own status bar. Hover for the reason,
 click for the board.
 
@@ -66,10 +66,10 @@ click for the board.
 
 **Stuck members.** A turn whose end never reaches its buffer leaves a session
 "busy" forever, and every message sent to it waits behind that turn. A member
-busy with no activity for `agent-shell-crew-stall-minutes` (10), or idle with
-a paused queue, is *stuck*: the dot goes red and `agent-shell-crew-watch-mode`
+busy with no activity for `arc-crew-stall-minutes` (10), or idle with
+a paused queue, is *stuck*: the dot goes red and `arc-crew-watch-mode`
 warns you once, in the echo area, saying what to do. Set
-`agent-shell-crew-auto-recover` and it does it for you, only when messages are
+`arc-crew-auto-recover` and it does it for you, only when messages are
 waiting: it interrupts the member, then resumes its queue. A member at a
 permission prompt is never touched.
 
@@ -78,12 +78,12 @@ session limit · resets 5:50pm") is stuck too, once that time has passed:
 nothing restarts a cut-off turn by itself. Auto-recover tells it to resume, at
 most every 30 minutes.
 
-**The board.** `M-x agent-shell-crew-board`, or click the dot. Items sharing a
+**The board.** `M-x arc-crew-board`, or click the dot. Items sharing a
 `ref` are one row: its ref, its state, its title and the one-sentence
 `status` its members last wrote (members are asked for one on every hand-off,
 park and close). Finished work whose `branch` has reached the trunk (`:trunk`
-in a profile, else `agent-shell-crew-trunk`) reads **MERGED**. Every state has
-its own face (`agent-shell-crew-board-parked`, `-active`, `-pending`,
+in a profile, else `arc-crew-trunk`) reads **MERGED**. Every state has
+its own face (`arc-crew-board-parked`, `-active`, `-pending`,
 `-handed`, `-done`, `-merged`, `-canceled`). Columns size themselves to what
 they hold and to the window, so a row fits on one line. Keys: `RET` the item, `e` rewrite the
 sentence, `s` record a stage, `b` record a branch, `a` show housekeeping rows,
@@ -98,12 +98,12 @@ sentence, `s` record a stage, `b` record a branch, `a` show housekeeping rows,
 ```
 
 A check runs in the background and is cached for
-`agent-shell-crew-check-minutes`; nothing waits on it. Stages show; they never
+`arc-crew-check-minutes`; nothing waits on it. Stages show; they never
 act.
 
 ## Deciding
 
-`M-x agent-shell-crew-decide` (or `d` in the list) opens a parked item's
+`M-x arc-crew-decide` (or `d` in the list) opens a parked item's
 evidence and offers the options written at the end of its question —
 `(1) ...; (2) ...`. **Type my own decision…** takes free text instead, for an
 answer the options do not cover. A member whose situation changes calls
@@ -111,18 +111,18 @@ answer the options do not cover. A member whose situation changes calls
 
 ## Stopping
 
-`M-x agent-shell-crew-stop` ends a crew's sessions and refuses, naming why,
+`M-x arc-crew-stop` ends a crew's sessions and refuses, naming why,
 while a member is working, at a prompt or holding messages, or an item is
-ACTIVE (`C-u` to stop anyway). `M-x agent-shell-crew-restart-profile` stops
+ACTIVE (`C-u` to stop anyway). `M-x arc-crew-restart-profile` stops
 and starts a profile — for a change members only see at startup: a brief, the
 tool schema, a directory. The queue is untouched either way.
 
 ## Archive
 
 The queue only grows, and every write parses all of it. Items closed more than
-`agent-shell-crew-archive-days` (7) ago move to `<queue>-archive.org` beside it
--- once a day while `agent-shell-crew-watch-mode` runs, or now with
-`M-x agent-shell-crew-archive`. An item whose ref still has open work stays,
+`arc-crew-archive-days` (7) ago move to `<queue>-archive.org` beside it
+-- once a day while `arc-crew-watch-mode` runs, or now with
+`M-x arc-crew-archive`. An item whose ref still has open work stays,
 so a hand-off chain in progress keeps its history. The board reads both files,
 so archived work is still on it. The archive is written before the queue is
 cut: an interruption leaves an item in both, never in neither.
@@ -131,40 +131,40 @@ cut: an interruption leaves an item in both, never in neither.
 
 | Setting | Default |
 |---|---|
-| `agent-shell-crew-directory` | `~/.emacs.d/agent-shell-crew/` |
-| `agent-shell-crew-roles` | `lead`, `owner`, `check`, with the briefs in `briefs/`, on Claude Code |
-| `agent-shell-crew-mcp-program` | the bundled `bin/agent-shell-crew-mcp` |
-| `agent-shell-crew-python` | `python3` |
-| `agent-shell-crew-protocol` | `briefs/protocol.md`, sent after every member's brief; `nil` sends none |
-| `agent-shell-crew-handoff-format` | the protocol's one-line hand-off; `nil` accepts any summary |
-| `agent-shell-crew-profiles` | none; see Profiles below |
-| `agent-shell-crew-stall-minutes` | `10` |
-| `agent-shell-crew-auto-recover` | `nil` |
-| `agent-shell-crew-trunk` | `"main"` |
-| `agent-shell-crew-stages` | none; or `:stages` in a profile |
-| `agent-shell-crew-check-minutes` | `5` |
-| `agent-shell-crew-archive-days` | `7`; `nil` never archives |
-| `agent-shell-crew-nudge-max-chars` | `4000`: how much of a brief a nudge carries |
+| `arc-crew-directory` | `~/.emacs.d/arc-crew/` |
+| `arc-crew-roles` | `lead`, `owner`, `check`, with the briefs in `briefs/`, on Claude Code |
+| `arc-crew-mcp-program` | the bundled `bin/arc-crew-mcp` |
+| `arc-crew-python` | `python3` |
+| `arc-crew-protocol` | `briefs/protocol.md`, sent after every member's brief; `nil` sends none |
+| `arc-crew-handoff-format` | the protocol's one-line hand-off; `nil` accepts any summary |
+| `arc-crew-profiles` | none; see Profiles below |
+| `arc-crew-stall-minutes` | `10` |
+| `arc-crew-auto-recover` | `nil` |
+| `arc-crew-trunk` | `"main"` |
+| `arc-crew-stages` | none; or `:stages` in a profile |
+| `arc-crew-check-minutes` | `5` |
+| `arc-crew-archive-days` | `7`; `nil` never archives |
+| `arc-crew-nudge-max-chars` | `4000`: how much of a brief a nudge carries |
 
 To show parked items in your agenda:
-`(add-to-list 'org-agenda-files agent-shell-crew-directory)`.
+`(add-to-list 'org-agenda-files arc-crew-directory)`.
 
-For your own status display, use `agent-shell-crew-parked` and
-`agent-shell-crew-changed-hook` instead of the mode-line mode.
+For your own status display, use `arc-crew-parked` and
+`arc-crew-changed-hook` instead of the mode-line mode.
 
 ### Profiles
 
 One crew, one queue, members in several worktrees — for parallel lanes:
 
 ```elisp
-(setq agent-shell-crew-profiles
+(setq arc-crew-profiles
       '(("my-app" :root "~/src/my-app/"
          :members ((:role "owner" :name "owner-1" :directory "~/src/my-app-lane-1/")
                    (:role "check" :name "check-1" :directory "~/src/my-app-lane-1/")
                    (:role "gate" :directory "~/src/my-app-gate/" :brief "~/briefs/gate.md")))))
 ```
 
-`M-x agent-shell-crew-start-profile` starts every member not already running.
+`M-x arc-crew-start-profile` starts every member not already running.
 The package does not create worktrees; that is your setup.
 
 ### Keeping cost down
@@ -184,7 +184,7 @@ call fell from 476k to 75k tokens, and cache reads per closed item from
 11.2M to 2.9M. No session hit its usage limit.
 
 A nudge carries the item's brief and checkpoint, so a member starts work
-without a `crew_show` call; a brief past `agent-shell-crew-nudge-max-chars`
+without a `crew_show` call; a brief past `arc-crew-nudge-max-chars`
 is cut, and the nudge says to call `crew_show` for the rest.
 
 Nudges that reach a busy member wait for its turn to end and go as one

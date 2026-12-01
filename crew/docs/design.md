@@ -1,4 +1,4 @@
-# agent-shell-crew — design
+# arc-crew — design
 
 **Status:** 0.2.0. The queue, hand-offs, decisions and profiles (0.1.0), then
 the health dot, stuck-member detection and recovery, the board with stages,
@@ -30,7 +30,7 @@ Existing tools cover half of this each:
   place, but coordinates them with free-form messages and notes: no owners, no
   hand-off, no "waiting on the human" state.
 
-agent-shell-crew is the queue model, native to agent-shell. It adds only the
+arc-crew is the queue model, native to agent-shell. It adds only the
 queue and the few commands around it; visibility and permissions stay with
 agent-shell and the packages that already do them well.
 
@@ -62,8 +62,8 @@ configuration is a consumer like any other.
 
 ## The queue file
 
-One Org file per project in `agent-shell-crew-directory` (default:
-`(locate-user-emacs-file "agent-shell-crew/")`), named after the project and a
+One Org file per project in `arc-crew-directory` (default:
+`(locate-user-emacs-file "arc-crew/")`), named after the project and a
 short hash of its full path: `my-app-1a2b3c.org`, so two projects in folders
 with the same name never share a queue. It lives outside the project, so
 nothing is written into the repository.
@@ -109,7 +109,7 @@ Rules:
 
 ## The MCP tool
 
-`bin/agent-shell-crew-mcp`: Python, standard library only, speaking MCP over
+`bin/arc-crew-mcp`: Python, standard library only, speaking MCP over
 stdio. Each crew session starts its own instance, attached through
 agent-shell's per-session `:mcp-servers`, with its environment computed when
 the session starts:
@@ -148,17 +148,17 @@ item (`parent`, a lead splitting it) and `allow_duplicate_ref` are allowed;
 a hand-off closes its source before it opens the new item.
 
 **The hand-off line.** The crew's protocol (`briefs/protocol.md`, sent after
-every member's brief; `agent-shell-crew-protocol`) makes agent-to-agent text
+every member's brief; `arc-crew-protocol`) makes agent-to-agent text
 one line of fields: `ITEM <id> | <STATE> | branch … | sha … | tests … |
 next: …`. `crew_handoff` to another member refuses a summary that is not in
-that shape (`agent-shell-crew-handoff-format`; nil turns it off) and the
+that shape (`arc-crew-handoff-format`; nil turns it off) and the
 refusal shows the shape, so the agent sends it again in it. A rule the tool
 holds costs no prompt and survives a model that drifts; seven briefs once
 carried their own copies of the protocol, and the copies drifted apart. A
 summary for the human is prose and is never checked.
 
 **A loop goes to the human.** `crew_handoff` refuses to give a member a
-branch it has already held more than `agent-shell-crew-max-returns` (4)
+branch it has already held more than `arc-crew-max-returns` (4)
 times since the human last decided on that branch, and tells the sender to
 park the item instead (from CopilotKit's OpenBot, which caps bot hand-off
 chains with `BOT_HANDOFF_MAX_DEPTH`). In pearl's queue and archive 8 of 459
@@ -176,7 +176,7 @@ deepest first, each logged "canceled with parent"; every owner who lost
 work is told. Closed items are never touched.
 
 **Into Emacs.** Each call becomes one `emacsclient` invocation of a single fixed
-function, `agent-shell-crew-rpc`, whose one argument is the request as
+function, `arc-crew-rpc`, whose one argument is the request as
 **base64-encoded JSON**. No Lisp is constructed from text, and nothing needs
 escaping. Emacs decodes the request, checks the verb against a fixed table,
 and dispatches.
@@ -199,11 +199,11 @@ correct itself.
 
 ## Sessions
 
-`agent-shell-crew-roles` maps each role to a brief (file or string) and an
+`arc-crew-roles` maps each role to a brief (file or string) and an
 agent-shell config maker (default: Claude Code). Any ACP agent that accepts MCP
 servers works.
 
-**`agent-shell-crew-start`** — pick a directory (a project root, or a worktree
+**`arc-crew-start`** — pick a directory (a project root, or a worktree
 you made) and roles. For each role it calls `agent-shell-start` with a config
 from the role's maker, setting `:buffer-name` to `ROLE@PROJECT` and adding the
 crew MCP server to `:mcp-servers`; then sends the role's brief as the first
@@ -226,7 +226,7 @@ When an item is created for, or handed to, a member, Emacs sends that session
 the item: *"New crew item c-… for you: TITLE."*, then its brief and its
 checkpoint, so the member starts without a `crew_show` call (about one per
 item before, measured 2026-10-16). A brief longer than
-`agent-shell-crew-nudge-max-chars` (4000) is cut there with "Call crew_show
+`arc-crew-nudge-max-chars` (4000) is cut there with "Call crew_show
 with id c-… for the rest." A decision nudge carries the question it answers.
 
 - **Busy session:** held by the crew until the turn ends, then everything
@@ -243,7 +243,7 @@ with id c-… for the rest." A decision nudge carries the question it answers.
 - **Idle session whose input is not empty** (a human is mid-draft): queue it
   instead. `agent-shell-insert` appends at the end of the input and would submit
   the draft with it.
-- **No such session:** the item waits `PENDING`; `agent-shell-crew-start` tells
+- **No such session:** the item waits `PENDING`; `arc-crew-start` tells
   each member what it already owns when it starts.
 
 ## Profiles: one crew across several worktrees
@@ -259,7 +259,7 @@ see each other.
 **A profile** is a named list of member specs:
 
 ```elisp
-(setq agent-shell-crew-profiles
+(setq arc-crew-profiles
       '(("my-app"
          :root "~/src/my-app/"
          :members ((:role "lead"  :directory "~/src/my-app-lead/")
@@ -274,14 +274,14 @@ see each other.
 - `:name` defaults to `:role`, so a lane member is `owner-1@my-app`.
 - `:brief` overrides the role's brief for this member only, so a profile can
   carry project-specific instructions without the package knowing the project.
-  A role not in `agent-shell-crew-roles` is allowed when the member has its own
+  A role not in `arc-crew-roles` is allowed when the member has its own
   `:brief` (the example's `gate`).
 - **Membership** of a profiled crew is `human` plus the members of every
   profile with that root (a one-lane dry-run profile is usually a subset of
   the full one); hand-offs and new items may target any of them.
 
-**`agent-shell-crew-start-profile`** starts every member of a profile that is
-not already running. `agent-shell-crew-start` is unchanged: a crew without a
+**`arc-crew-start-profile`** starts every member of a profile that is
+not already running. `arc-crew-start` is unchanged: a crew without a
 profile behaves exactly as before, every member in the root.
 
 The package still does not manage git. Creating the worktrees, and anything
@@ -311,7 +311,7 @@ event instead. The human can rewrite any row's sentence from the board.
 **Each item may record its branch.** The same tools take an optional `branch`,
 stored as `BRANCH` and carried across hand-offs. With a branch, the board asks
 git whether it has reached the crew's trunk (`:trunk` in a profile, otherwise
-`agent-shell-crew-trunk`, default `main`).
+`arc-crew-trunk`, default `main`).
 
 **Stages, later.** A crew will be able to declare further stages -- some
 recorded by a member or the human with evidence (`crew_stage`), some answered
@@ -395,7 +395,7 @@ reread only when its file changes, and stage checks never run in the redraw.
 agent-shell. Measured 2026-09-30: a gate's turn ended at 22:10, the end never
 reached its buffer, and the buffer read "busy" until 07:49 -- with two of the
 human's decisions queued behind it and the dot green. A member busy and
-silent past `agent-shell-crew-stall-minutes`, or idle with a queue an
+silent past `arc-crew-stall-minutes`, or idle with a queue an
 interrupt paused, is stuck. The watcher warns once per episode, in the echo
 area as well as `*Warnings*`. Recovery (opt-in) is the two steps that fixed
 it by hand -- interrupt, then resume the queue -- and only when messages are
@@ -419,7 +419,7 @@ prove that a model has answered"):
   expected: the item counts the member's turns from the first prompt
   submitted after the nudge (a nudge held behind a busy turn has not been
   seen yet), and any crew request naming the item clears it. Past
-  `agent-shell-crew-ack-turns`, while the member is idle and has no other
+  `arc-crew-ack-turns`, while the member is idle and has no other
   item `ACTIVE` -- an owner working A over several turns may leave B -- it
   is stuck. Cancel notices are not expected; closed items are forgotten.
 
@@ -434,35 +434,35 @@ settings, because it is a log line and changes nothing a member does.
 
 | Command | Does |
 |---|---|
-| `agent-shell-crew-new` | Create an item for a member: title, brief, optional evidence |
-| `agent-shell-crew-decide` | Answer a `PARKED` item: evidence opened alongside, the item's numbered options offered as completions, free text allowed |
-| `agent-shell-crew-open` | Open the project's queue file |
+| `arc-crew-new` | Create an item for a member: title, brief, optional evidence |
+| `arc-crew-decide` | Answer a `PARKED` item: evidence opened alongside, the item's numbered options offered as completions, free text allowed |
+| `arc-crew-open` | Open the project's queue file |
 
 ## Integration points
 
 The package draws nothing by default. It exposes:
 
-- `agent-shell-crew-parked` — the items waiting on a human, across projects
-- `agent-shell-crew-changed-hook` — run after every queue change
+- `arc-crew-parked` — the items waiting on a human, across projects
+- `arc-crew-changed-hook` — run after every queue change
 
-and ships one optional display, `agent-shell-crew-mode-line-mode` (off by
+and ships one optional display, `arc-crew-mode-line-mode` (off by
 default), showing `crew:N` in the mode line when N items wait. Users with their
 own status display use the function and hook instead. `PARKED` items appear in
-`org-agenda` once `agent-shell-crew-directory` is in `org-agenda-files`.
+`org-agenda` once `arc-crew-directory` is in `org-agenda-files`.
 
 ## Settings
 
 | Setting | Default |
 |---|---|
-| `agent-shell-crew-directory` | `(locate-user-emacs-file "agent-shell-crew/")` |
-| `agent-shell-crew-roles` | `lead`, `owner`, `check` with shipped briefs, Claude Code |
-| `agent-shell-crew-mcp-program` | the package's `bin/agent-shell-crew-mcp` |
-| `agent-shell-crew-python` | `"python3"` |
-| `agent-shell-crew-protocol` | the package's `briefs/protocol.md`, sent after every brief |
-| `agent-shell-crew-handoff-format` | the protocol's line of fields; nil turns the check off |
-| `agent-shell-crew-max-returns` | `4`; times a branch may return to one member before the human decides; nil never checks |
-| `agent-shell-crew-ack-turns` | `2`; turns a member may leave told-about work untouched; nil never checks |
-| `agent-shell-crew-log-permissions` | `t`; log each answered permission on the member's working item |
+| `arc-crew-directory` | `(locate-user-emacs-file "arc-crew/")` |
+| `arc-crew-roles` | `lead`, `owner`, `check` with shipped briefs, Claude Code |
+| `arc-crew-mcp-program` | the package's `bin/arc-crew-mcp` |
+| `arc-crew-python` | `"python3"` |
+| `arc-crew-protocol` | the package's `briefs/protocol.md`, sent after every brief |
+| `arc-crew-handoff-format` | the protocol's line of fields; nil turns the check off |
+| `arc-crew-max-returns` | `4`; times a branch may return to one member before the human decides; nil never checks |
+| `arc-crew-ack-turns` | `2`; turns a member may leave told-about work untouched; nil never checks |
+| `arc-crew-log-permissions` | `t`; log each answered permission on the member's working item |
 
 ## Packaging
 

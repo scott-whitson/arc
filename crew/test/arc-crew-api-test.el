@@ -1,4 +1,4 @@
-;;; agent-shell-crew-api-test.el --- Guard the real agent-shell API -*- lexical-binding: t; -*-
+;;; arc-crew-api-test.el --- Guard the real agent-shell API -*- lexical-binding: t; -*-
 ;;; Commentary:
 ;; Run with `make api-check DEPS="-L <agent-shell> -L <acp> -L <shell-maker> ..."'.
 ;; Fails when agent-shell renames or drops anything crew relies on.
@@ -39,7 +39,7 @@
   (should (boundp 'agent-shell-mcp-servers)))
 
 (ert-deftest crew-api-session-strategy-new ()
-  "`agent-shell-crew-start' binds the strategy to `new' for every member."
+  "`arc-crew-start' binds the strategy to `new' for every member."
   (should (boundp 'agent-shell-session-strategy))
   (should (string-match-p "\\_<new\\_>"
                           (format "%S" (get 'agent-shell-session-strategy 'custom-type)))))
@@ -83,5 +83,5 @@
                             (insert-file-contents (find-library-name "agent-shell"))
                             (buffer-string)))))
 
-(provide 'agent-shell-crew-api-test)
-;;; agent-shell-crew-api-test.el ends here
+(provide 'arc-crew-api-test)
+;;; arc-crew-api-test.el ends here
