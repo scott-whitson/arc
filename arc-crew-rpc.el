@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Whitson
 
 ;; Author: Scott Whitson <scott@scottwhitson.com>
-;; URL: https://github.com/scott-whitson/arc-crew
+;; URL: http://github.com/scott-whitson/arc
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is part of arc-crew.

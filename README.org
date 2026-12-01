@@ -279,6 +279,23 @@ ARC_LIVE_AGENTS=1 emacs -Q -batch -L . -l test/test-arc-agents-live.el \
   -f ert-run-tests-batch-and-exit
 #+end_src
 
+** Crew
+
+The crew is a work queue shared by several ARC sessions. One session builds,
+another checks, a lead can split work up, and anything that needs a human
+decision is parked for you with the evidence attached. Each piece of work has
+one owner, and hand-offs are recorded in an Org file per project under
+~arc-crew-directory~, so they show up in your agenda. Members reach the queue
+through ~arc crew-mcp~, which knows which session is calling (see
+[[file:docs/mcp.md][docs/mcp.md]]).
+
+It is optional and needs no agent-shell: ARC's core loads without it. Load it
+with ~(require 'arc-crew)~, then ~M-x arc-crew-start~ in a project to pick
+roles. ~arc-crew-new~ adds an item, ~arc-crew-list~ shows the crew,
+~arc-crew-decide~ answers a parked item and ~arc-crew-board~ shows what got
+done. The design is in [[file:docs/crew-design.md][docs/crew-design.md]]; the role briefs are in
+~crew/briefs/~.
+
 ** Models
 
 The retrieval engine does not require a chat model. The default embedding

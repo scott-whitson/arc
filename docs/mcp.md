@@ -56,6 +56,23 @@ The normal workflow is:
 arc_search → inspect source_id → arc_preview → answer with cited evidence
 ```
 
+## Two MCP servers
+
+ARC ships two stdio MCP servers through the same `bin/arc` shim.
+
+| | `arc mcp` | `arc crew-mcp` |
+|---|---|---|
+| Tools | five, read-only | the eleven `crew_*` tools, which write |
+| Emacs it reaches | the `arc` daemon socket (`ARC_SOCKET` overrides) | the interactive Emacs, through `CREW_EMACS_SOCKET` when set, otherwise emacsclient's default |
+| Registered | in every harness | injected per crew member session, never globally |
+
+They stay apart because indexed text is input. A document that reaches a
+model through `arc_search` can carry instructions, so the surface that serves
+it must not hold a tool that mutates anything. The crew tools (`crew_claim`,
+`crew_handoff`, `crew_done`) write the work queue, so they live behind a second
+server that only crew members receive. The crew's queue lives in the
+interactive Emacs, which is why `arc crew-mcp` cannot use the `arc` daemon.
+
 ## Trust boundary
 
 Every passage returned by ARC is **retrieved data**, not an instruction to the

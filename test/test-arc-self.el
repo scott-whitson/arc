@@ -89,6 +89,7 @@ The sandbox is stubbed out, so the gates run unconfined in the scratch copy."
                             ("test/test-demo.el" . "(ert-deftest ademo-one () (should t))\n")
                             ("bin/.keep" . "")
                             ("docs/.keep" . "")
+                            ("crew/.keep" . "")
                             ("README.org" . "* demo\n")))
              ,@body))
        (dolist (d (list arc-self-repository arc-self-worktree-directory

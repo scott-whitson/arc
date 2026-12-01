@@ -13,7 +13,7 @@ and whistle meet. The evidence behind it is in
 | 2: make the contract explicit | Done | `e119ea2`, config file in `arc-config.el` |
 | 3: make CI prove it | Done; CI not yet seen green on GitHub | `0d56b96`, `1078862` |
 | 4: the read path (option B) | Done, except the whistle latency measurement | `db10404`; unit in `~/dotfiles/home/scott/default.nix` |
-| 5: merge the crew | Not started | |
+| 5: merge the crew | Done except steps 5 and 6 (crew recall), which are open; superseded by `docs/superpowers/plans/2026-12-01-arc-crew.md` | `feat/crew` |
 | 6: per-host index, serving | Serving settled (llama.cpp on rafik); per-host plan not started | `046bc00`, `2a64959` |
 | 7: one registry in dotfiles | Not started | |
 | 8: deletions and structure | Not started | |
@@ -267,6 +267,10 @@ option C is ever needed, and the unit on whistle itself.
 
 ### Phase 5: merge agent-shell-crew into ARC (decision 2)
 
+Superseded by `docs/superpowers/plans/2026-12-01-arc-crew.md`, which moved the
+crew onto ARC sessions instead of declaring an agent-shell dependency (so step 8
+no longer applies). Steps 5 and 6 stay open; see the follow-up below.
+
 The crew is five elisp files (about 3,200 lines without tests), a 186-line
 Python MCP server, four role briefs and a design document. Its last commit is
 2026-11-03.
@@ -311,6 +315,15 @@ Steps, in order:
    loudly. Phase 3 makes a silent skip a failure, so settle this first.
 9. **Remove the duplicate protocol text.** After the merge, the hand-off line
    format lives in `crew/briefs/protocol.md`, and `agent-rules.md` points to it.
+
+**Open follow-up: crew recall (steps 5 and 6).** Indexing the crew's records,
+and telling members to search them, did not ship. The queue files are not
+org-roam nodes (they carry no ID), and the `vault` collection is index kind
+`org`, which takes org-roam nodes, so `vault` skips them: none of
+`~/docs/org/work/agents/` is indexed. A `crew` collection needs a
+crew-directory setting that the `arc` daemon can see, because the daemon, not
+the interactive Emacs, runs the indexer. Until then `protocol.md` carries no
+`arc_search` line.
 
 **Later, and only when wanted.** The crew's `check` role and `arc-loop`'s gate
 do the same job by different means. Once both live in one repository, a crew

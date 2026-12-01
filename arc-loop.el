@@ -408,10 +408,10 @@ is named for computing a path and is called from tests that should not be
 creating directories."
   (make-directory arc-loop-scratch-directory t))
 
-(defconst arc-loop--gated-directories '("test" "bin" "docs")
+(defconst arc-loop--gated-directories '("test" "bin" "docs" "crew")
   "Directories the scratch copy carries whole, besides the root `arc*.el' files.
-Several suites read bin/arc, README.org and docs/; without them the test
-gate failed every candidate, the null one too.")
+Several suites read bin/arc, README.org, docs/ and the crew briefs;
+without them the test gate failed every candidate, the null one too.")
 
 (defun arc-loop--gated-file-p (file)
   "Non-nil when FILE, relative to the repository, is in the scratch copy.

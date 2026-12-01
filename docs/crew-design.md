@@ -1,5 +1,11 @@
 # arc-crew — design
 
+> **Note, 2026-12-01.** The sections below that mention agent-shell, the
+> Python MCP server or the `agent-shell-crew-` prefix describe the layer before
+> the crew moved into ARC. Members are now ARC sessions, the prefix is
+> `arc-crew-`, and `arc crew-mcp` serves the tools. See
+> `docs/superpowers/plans/2026-12-01-arc-crew.md`.
+
 **Status:** 0.2.0. The queue, hand-offs, decisions and profiles (0.1.0), then
 the health dot, stuck-member detection and recovery, the board with stages,
 re-parking, stop and restart, and archiving -- each run against a live crew of

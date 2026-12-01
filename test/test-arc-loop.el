@@ -664,7 +664,7 @@ whole output."
         (progn
           (write-region "" nil (expand-file-name "arc-x.el" root))
           (write-region "" nil (expand-file-name "README.org" root))
-          (dolist (d '("test" "bin" "docs")) (make-directory (expand-file-name d root)))
+          (dolist (d arc-loop--gated-directories) (make-directory (expand-file-name d root)))
           (setq scratch (arc-loop--scratch-copy root))
           (should (file-exists-p (expand-file-name "arc-x.el" scratch))))
       (delete-directory root t)
@@ -836,3 +836,18 @@ whole output."
 
 (provide 'test-arc-loop)
 ;;; test-arc-loop.el ends here
+
+;;; The crew --------------------------------------------------------------------
+
+(ert-deftest loop-crew-in-gated-directories ()
+  "The briefs are read by the crew suites, so the scratch copy must carry them."
+  (let ((arc-loop-scratch-directory (make-temp-file "arc-loop-scratch" t)))
+    (unwind-protect
+        (should (file-exists-p
+                 (expand-file-name "crew/briefs/protocol.md" (arc-loop--scratch-copy))))
+      (delete-directory arc-loop-scratch-directory t))))
+
+(ert-deftest loop-agent-cannot-target-crew ()
+  "No eval measures the crew, so a class A candidate may not patch it."
+  (should-not (seq-some (lambda (f) (string-match-p "\\`arc-crew" f)) arc-loop-class-a-targets))
+  (should-not (arc-loop--class-a-compatible-p "a" (arc-loop-code "arc-crew.el" ""))))

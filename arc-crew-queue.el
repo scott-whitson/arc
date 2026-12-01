@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Whitson
 
 ;; Author: Scott Whitson <scott@scottwhitson.com>
-;; URL: https://github.com/scott-whitson/arc-crew
+;; URL: http://github.com/scott-whitson/arc
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is part of arc-crew.
@@ -37,7 +37,7 @@
 (require 'subr-x)
 
 (defgroup arc-crew nil
-  "A crew of agent-shell sessions sharing a work queue."
+  "A crew of ARC sessions sharing a work queue."
   :group 'tools
   :prefix "arc-crew-")
 
