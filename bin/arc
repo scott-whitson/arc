@@ -15,6 +15,74 @@ busy() {
   exit 3
 }
 
+# Elisp string literal: escape backslashes first, then quotes.
+elisp_string() {
+  printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# The crew's MCP server: one JSON-RPC message per line, each answered by
+# `arc-crew-mcp-dispatch' in the Emacs that runs the crew.  That is the
+# interactive Emacs, not the `arc' daemon, so this never reads ARC_SOCKET:
+# CREW_EMACS_SOCKET names the socket, and unset or empty means emacsclient's
+# default.  The member and project come from CREW_AGENT and CREW_PROJECT,
+# never from a message.
+crew_mcp() {
+  local client=("${CREW_EMACSCLIENT:-emacsclient}") limit="${CREW_RPC_TIMEOUT:-30}"
+  local line verb form out status tries id hex
+  [ -n "${CREW_EMACS_SOCKET:-}" ] && client+=(-s "$CREW_EMACS_SOCKET")
+  case "$limit" in
+    ''|*[!0-9.]*) die "CREW_RPC_TIMEOUT must be a positive number of seconds, got: $limit" ;;
+  esac
+  command -v jq >/dev/null 2>&1 || die "arc crew-mcp needs jq"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    verb=$(printf '%s' "$line" | jq -r 'if type == "object" and .method == "tools/call" then (.params.name // "" | tostring) else "" end' 2>/dev/null)
+    tries=1
+    case "$verb" in
+      # Safe to send twice: reads, and the two creating verbs, whose
+      # request_id makes a second send find the first one's item.  So the
+      # id is set here, before the first send, for the retry to carry.
+      crew_create|crew_handoff)
+        hex=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        out=$(printf '%s' "$line" | jq -c --arg id "${hex:0:8}-${hex:8:4}-4${hex:13:3}-$(printf %x $(( 0x${hex:16:1} & 3 | 8 )))${hex:17:3}-${hex:20:12}" \
+                 'if (.params.arguments | type) == "object" and (.params.arguments.request_id // "") == "" then .params.arguments.request_id = $id else . end' 2>/dev/null) && line=$out
+        tries=2 ;;
+      crew_mine|crew_list|crew_show) tries=2 ;;
+    esac
+    form="(let ((response (progn (require 'arc-crew-rpc) (arc-crew-mcp-dispatch $(elisp_string "$line") $(elisp_string "${CREW_AGENT:-}") $(elisp_string "${CREW_PROJECT:-}"))))) (if response (decode-coding-string response 'utf-8) \"\"))"
+    # A timeout may come after Emacs did the work, as on 2026-10-07, so
+    # only the verbs above are sent again, once, with the same line.
+    while :; do
+      if command -v timeout >/dev/null 2>&1; then
+        out=$(timeout "$limit" "${client[@]}" -e "$form" 2>&1); status=$?
+      else
+        out=$("${client[@]}" -e "$form" 2>&1); status=$?
+      fi
+      tries=$((tries - 1))
+      [ $status -eq 124 ] && [ $tries -gt 0 ] || break
+    done
+    if [ $status -eq 0 ]; then
+      out=$(printf '%s' "$out" | sed -e 's/^"//' -e 's/"$//' -e 's/\\"/"/g' -e 's/\\\\/\\/g')
+      [ -n "$out" ] && printf '%s\n' "$out"
+      continue
+    fi
+    # Emacs gave no answer: fail this request, not the server.  A
+    # notification gets no reply.
+    id=$(printf '%s' "$line" | jq -r 'if type == "object" and has("id") then (.id | tojson) else "absent" end' 2>/dev/null) || id=null
+    [ -n "$id" ] || id=null
+    [ "$id" = absent ] && continue
+    [ $status -eq 124 ] && out="no answer within ${limit}s"
+    jq -cn --argjson id "$id" --arg message "Could not reach Emacs: ${out%%$'\n'*}" \
+       '{jsonrpc: "2.0", id: $id, error: {code: -32603, message: $message}}'
+  done
+  exit 0
+}
+
+if [ "${1-}" = crew-mcp ]; then
+  [ $# -eq 1 ] || die "crew-mcp takes no options"
+  crew_mcp
+fi
+
 # A daemon that is reindexing, sitting at a minibuffer prompt or in the
 # debugger answers nothing, and without a limit every CLI call and the MCP
 # handshake hang with it. `emacsclient --timeout' does not help: the server
@@ -38,12 +106,17 @@ usage: arc <command> [options]
   arc stats  [--json]
   arc lifecycle [--limit N] [--json]
   arc mcp                         # newline-delimited JSON-RPC over stdio
+  arc crew-mcp                    # the crew's tools, as MCP over stdio
 
 Options must come before `--'; everything after it is the query, so a
 query may start with `-'.  ARC_TIMEOUT (default 30) is the seconds to
 wait for the daemon.  ARC_SOCKET names the daemon's server socket
 (passed as `emacsclient -s'); unset, it is `arc', the serving daemon
 (arc-serve.el).  Set it empty to use emacsclient's default socket.
+
+crew-mcp ignores ARC_*: it talks to CREW_EMACS_SOCKET (unset, emacsclient's
+default) as member CREW_AGENT of CREW_PROJECT, waiting CREW_RPC_TIMEOUT
+(default 30) seconds.
 
 Exit: 0 ok, 1 error, 2 emacs daemon not running, 3 emacs daemon busy.
 USAGE
@@ -178,11 +251,6 @@ while [ $# -gt 0 ]; do
     *) if [ -z "$query" ]; then query="$1"; else query="$query $1"; fi; shift ;;
   esac
 done
-
-# Elisp string literal: escape backslashes first, then quotes.
-elisp_string() {
-  printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-}
 
 elisp_list() {
   local item out="("

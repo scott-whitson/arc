@@ -23,14 +23,17 @@
 
 ;;; Commentary:
 
-;; `arc-crew-rpc' is the only function the MCP program calls.  Its
-;; single argument is a base64-encoded JSON request, so no Lisp is ever
-;; built from text; it always returns base64-encoded JSON and never signals.
+;; `arc-crew-mcp-dispatch' is the crew's MCP server: `arc crew-mcp'
+;; hands it each JSON-RPC line a member's agent sends.  `arc-crew-rpc'
+;; is the older entry point, kept for outside scripts.  Its single
+;; argument is a base64-encoded JSON request, so no Lisp is ever built
+;; from text; it always returns base64-encoded JSON and never signals.
 
 ;;; Code:
 
 (require 'json)
 (require 'seq)
+(require 'org-id)
 (require 'arc-crew-queue)
 
 (defvar arc-crew-rpc-notify-function nil
@@ -357,6 +360,154 @@ Returns base64-encoded JSON, {\"ok\": true, \"result\": ...} or
      (arc-crew-error `((ok . :json-false) (error . ,(cadr err))))
      (error `((ok . :json-false)
               (error . ,(format "Malformed request: %s" (error-message-string err))))))))
+
+;;; The MCP server behind `arc crew-mcp'
+
+(defun arc-crew--mcp-tool (name description &optional properties required)
+  "An MCP tool NAME with DESCRIPTION, PROPERTIES (a plist) and REQUIRED names."
+  (list :name name :description description
+        :inputSchema (list :type "object" :properties properties
+                           :required (vconcat required) :additionalProperties :false)))
+
+(defconst arc-crew--mcp-tools
+  (let ((s '(:type "string"))
+        ;; A status is ONE sentence on where the work stands and whether
+        ;; it worked; the human's board shows it.
+        (status '(:type "string" :description "One sentence: what state the work is in and \
+whether it succeeded, e.g. 'Built and gated, merged to main; live check not reached.'"))
+        (branch '(:type "string" :description "The git branch this work is on, if any."))
+        (request '(:type "string" :description "Optional id for this call; repeating it \
+returns the existing item instead of creating another.")))
+    (list
+     (arc-crew--mcp-tool "crew_mine" "List your OPEN crew items (pending, active, parked), \
+without brief or log; crew_show gives the whole item.")
+     (arc-crew--mcp-tool "crew_list" "List every OPEN crew item in this project, without \
+brief or log; crew_show gives the whole item.")
+     (arc-crew--mcp-tool "crew_show" "Show one crew item: brief, properties and log."
+                         `(:id ,s) '("id"))
+     (arc-crew--mcp-tool
+      "crew_create" "Create a crew item for a crew member, or for `human`."
+      `(:title ,s :brief ,s :owner ,s :evidence ,s :ref ,s :status ,status :branch ,branch
+               :parent (:type "string" :description "Optional id of the item this work \
+belongs to; cancelling that item cancels this one too.")
+               :request_id ,request
+               :allow_duplicate_ref (:type "boolean" :description "Create it even though an \
+open item already carries this ref.")
+               :urgent (:type "boolean" :description "Steer the nudge into the owner's \
+running turn instead of queueing it. Only for work that must change what they are doing \
+now: a declined steer interrupts their turn."))
+      '("title" "brief" "owner"))
+     (arc-crew--mcp-tool "crew_claim" "Claim an item you own: PENDING to ACTIVE."
+                         `(:id ,s) '("id"))
+     (arc-crew--mcp-tool "crew_note" "Append a line to an item's log."
+                         `(:id ,s :text ,s) '("id" "text"))
+     (arc-crew--mcp-tool "crew_handoff" "Close your item as HANDED and open a new item for `to`."
+                         `(:id ,s :to ,s :summary ,s :brief ,s :status ,status :branch ,branch
+                               :request_id ,request)
+                         '("id" "to" "summary"))
+     (arc-crew--mcp-tool "crew_checkpoint" "Record where your item stands, as one line: the \
+phase reached and what is next. Replaces the last checkpoint. If your session restarts, you \
+resume from it, so set one at each task boundary."
+                         `(:id ,s :text ,s) '("id" "text"))
+     (arc-crew--mcp-tool "crew_stage" "Record that your item's work has reached a stage the \
+crew tracks after it closes, such as `deployed` or `live-checked`, with the evidence. Works \
+on a closed item."
+                         `(:id ,s :stage ,s :evidence ,s :status ,status)
+                         '("id" "stage" "evidence"))
+     (arc-crew--mcp-tool "crew_park" "Park your item on the human with a question. End the \
+question with its options, written `(1) ...; (2) ...`, and keep other numbers in parentheses \
+out of it. Point `evidence` at a file the human should read. Call it again on an item that \
+is already parked to REPLACE a question the situation has made stale."
+                         `(:id ,s :question ,s :evidence ,s :status ,status)
+                         '("id" "question"))
+     (arc-crew--mcp-tool "crew_done" "Close your item as DONE, or CANCELED when `canceled` is \
+true. The item's creator and the human may also cancel it. Cancelling also cancels every \
+open item below it (by parent), and their owners are told."
+                         `(:id ,s :reason ,s :canceled (:type "boolean") :status ,status
+                               :branch ,branch)
+                         '("id" "reason"))))
+  "The crew's MCP tools, as `json-serialize' plists.")
+
+(defun arc-crew--mcp-args (name arguments)
+  "ARGUMENTS for tool NAME, with keys its schema lacks dropped.
+A create or hand-off without a request_id gets a fresh one."
+  (let* ((schema (plist-get (seq-find (lambda (tool) (equal (plist-get tool :name) name))
+                                      arc-crew--mcp-tools)
+                            :inputSchema))
+         (allowed (seq-map (lambda (key) (intern (substring (symbol-name key) 1)))
+                           (seq-filter #'keywordp (plist-get schema :properties))))
+         (args (seq-filter (lambda (pair) (memq (car-safe pair) allowed)) arguments)))
+    (when (and (memq 'request_id allowed)
+               (arc-crew--blank-p (alist-get 'request_id args)))
+      (setf (alist-get 'request_id args) (org-id-uuid)))
+    args))
+
+(defun arc-crew--mcp-call (actor root params)
+  "Run tool call PARAMS for ACTOR in ROOT; return the MCP result plist.
+A failure is an `isError' result, which the agent reads, not a protocol error."
+  (let* ((name (alist-get 'name params))
+         (outcome
+          (condition-case err
+              (progn
+                (unless (and (stringp name) (string-prefix-p "crew_" name)
+                             (seq-find (lambda (tool) (equal (plist-get tool :name) name))
+                                       arc-crew--mcp-tools))
+                  (arc-crew--fail "Unknown tool: %s" name))
+                (unless (and (stringp actor) (not (string-empty-p actor)))
+                  (arc-crew--fail "No crew member: CREW_AGENT is not set"))
+                (unless (and (stringp root) (file-directory-p root))
+                  (arc-crew--fail "No valid project: CREW_PROJECT is %S" root))
+                (let* ((args (arc-crew--mcp-args name (alist-get 'arguments params)))
+                       (id (alist-get 'id args)))
+                  (arc-crew--rpc-call arc-crew-rpc-heard-function actor root
+                                      (and (stringp id) (not (string-empty-p id)) id))
+                  (cons nil (json-encode (arc-crew--rpc-dispatch
+                                          actor root (substring name 5) args)))))
+            (arc-crew-error (cons t (cadr err)))
+            (error (cons t (error-message-string err))))))
+    (list :content (vector (list :type "text" :text (cdr outcome)))
+          :isError (if (car outcome) t :false))))
+
+;;;###autoload
+(defun arc-crew-mcp-dispatch (line actor project)
+  "Answer the JSON-RPC message LINE from crew member ACTOR of PROJECT.
+Return the response as a JSON string, or nil for a notification.
+`arc crew-mcp' calls this once per line, with ACTOR and PROJECT from
+its environment, never from the message."
+  (let ((message (condition-case nil
+                     (json-parse-string line :object-type 'alist
+                                        :null-object nil :false-object nil)
+                   (error 'unparsed)))
+        id)
+    (cl-flet ((reply (key value)
+                (json-serialize (list :jsonrpc "2.0" :id (or id :null) key value)))
+              (fail (code text) (list :code code :message text)))
+      (cond
+       ((eq message 'unparsed) (reply :error (fail -32700 "Parse error")))
+       ((not (and (consp message) (seq-every-p #'consp message)))
+        (reply :error (fail -32600 "A JSON-RPC message must be an object")))
+       ((not (assq 'id message)) nil)
+       (t
+        (setq id (alist-get 'id message))
+        (let ((params (alist-get 'params message)))
+          (condition-case err
+              (pcase (alist-get 'method message)
+                ("initialize"
+                 (reply :result
+                        (list :protocolVersion (or (alist-get 'protocolVersion params)
+                                                   "2025-06-18")
+                              :capabilities '(:tools #s(hash-table))
+                              :serverInfo '(:name "arc-crew" :version "0.1.0"))))
+                ("ping" (reply :result #s(hash-table)))
+                ("tools/list"
+                 ;; Shows the member's crew tools loaded before it calls one.
+                 (when (and (stringp actor) (not (string-empty-p actor))
+                            (stringp project) (file-directory-p project))
+                   (arc-crew--rpc-call arc-crew-rpc-heard-function actor project nil))
+                 (reply :result (list :tools (vconcat arc-crew--mcp-tools))))
+                ("tools/call" (reply :result (arc-crew--mcp-call actor project params)))
+                (method (reply :error (fail -32601 (format "Method not found: %s" method)))))
+            (error (reply :error (fail -32603 (error-message-string err)))))))))))
 
 (provide 'arc-crew-rpc)
 ;;; arc-crew-rpc.el ends here
