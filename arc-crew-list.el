@@ -24,10 +24,10 @@
 ;;; Commentary:
 
 ;; `arc-crew-list' shows a project's crew in one buffer: every
-;; member with its live session status (from `agent-shell-status', the
-;; same source agent-shell uses) next to the items it owns and their
-;; state, plus items waiting on the human.  RET goes to a member's
-;; session, d answers a parked item, n creates one, o opens the queue
+;; member with its live session status (from `arc-crew-member-status')
+;; next to the items it owns and their
+;; state, plus items waiting on the human.  RET opens a member's
+;; chat, d answers a parked item, n creates one, o opens the queue
 ;; file, g refreshes.  It refreshes itself when the queue changes or a
 ;; member's status may have changed -- no timer.
 
@@ -36,6 +36,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'arc-chat)
 (require 'arc-crew)
 
 (defconst arc-crew-list--status-labels
@@ -50,16 +51,11 @@
   "The project root this list shows.")
 
 (defun arc-crew-list--member-status (member root)
-  "Return MEMBER's status in ROOT's crew as a symbol."
-  (let ((buffer (arc-crew--member-buffer member root)))
-    (cond
-     ((not buffer) 'not-running)
-     ((arc-crew--member-stuck buffer) 'stuck)
-     (t
-      (pcase (condition-case nil (agent-shell-status :shell-buffer buffer) (error nil))
-        ('busy 'working)
-        ('blocked 'blocked)
-        (_ 'ready))))))
+  "Return MEMBER's status in ROOT's crew, named as in the status labels."
+  (pcase (arc-crew-member-status member root)
+    ('needs-you 'blocked)
+    ('idle 'ready)
+    (status status)))
 
 (defun arc-crew-list--open-p (item)
   "Non-nil when ITEM still needs someone."
@@ -157,10 +153,10 @@ Returns the list buffer."
   (interactive)
   (let* ((row (arc-crew-list--row-at-point))
          (member (plist-get row :member))
-         (buffer (and (not (equal member "human"))
-                      (arc-crew--member-buffer member arc-crew-list--root))))
-    (if buffer
-        (pop-to-buffer buffer)
+         (session (and (not (equal member "human"))
+                       (arc-crew-member-session member arc-crew-list--root))))
+    (if session
+        (pop-to-buffer (arc-chat-open session))
       (user-error "%s has no running session; M-x arc-crew-start" member))))
 
 (defun arc-crew-list-decide ()
@@ -243,11 +239,11 @@ stalled, and the health says which item."
   "Live runs in ROOT's members' directories, as (MEMBER . DESCRIPTION).
 A run is a process whose command line matches `arc-crew-run-regexp'
 and whose working directory is the member's own, or below it."
-  (let ((dirs (delq nil (mapcar (lambda (buffer)
-                                  (let ((dir (buffer-local-value 'default-directory buffer)))
-                                    (and dir (cons (buffer-local-value 'arc-crew--member buffer)
+  (let ((dirs (delq nil (mapcar (lambda (session)
+                                  (let ((dir (arc-session-project session)))
+                                    (and dir (cons (arc-crew--get session :member)
                                                    (file-name-as-directory (file-truename dir))))))
-                                (arc-crew--member-buffers root))))
+                                (arc-crew--member-sessions root))))
         runs)
     (when dirs
       (dolist (pid (list-system-processes))
@@ -323,8 +319,8 @@ REASON is one line saying why.  ALL-ITEMS is as for
     (cond
      (stuck
       (let* ((name (plist-get (car stuck) :member))
-             (buffer (arc-crew--member-buffer name root)))
-        (cons 'stalled (format "%s %s" name (or (and buffer (arc-crew--member-stuck buffer))
+             (session (arc-crew-member-session name root)))
+        (cons 'stalled (format "%s %s" name (or (and session (arc-crew--member-stuck session))
                                                  "is stuck")))))
      (orphaned
       (cons 'stalled (format "%s is owned by %s, which is not running"

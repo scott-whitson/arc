@@ -1,29 +1,50 @@
-;;; arc-crew-list-test.el --- Crew list view tests -*- lexical-binding: t; -*-
+;;; test-arc-crew-list.el --- Crew list view tests -*- lexical-binding: t; -*-
 ;;; Commentary:
-;; Runs against test/stubs, never a real agent.
+;; Members run on `arc-test-backend', never a real agent.  A test drives a
+;; member's status through the public session functions.
 ;;; Code:
 (require 'ert)
+(defvar crew-list-test-root (expand-file-name ".." (file-name-directory
+                                                     (or load-file-name buffer-file-name))))
+(add-to-list 'load-path crew-list-test-root)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
 (require 'cl-lib)
+(require 'arc-test-helpers)
 (require 'arc-crew-list)
 
 (defmacro crew-list-test--with (root &rest body)
-  "Fresh queue dir, project ROOT and clean stub state for BODY."
+  "Fresh queue dir, project ROOT, session store and crew table for BODY.
+Every member gets an `arc-test-backend'."
   (declare (indent 1))
-  `(let* ((arc-crew-directory (file-name-as-directory (make-temp-file "crew-l" t)))
-          (,root (let ((d (expand-file-name "my-app/" (make-temp-file "crew-root" t))))
-                   (make-directory d t) d))
-          (agent-shell-test--calls nil)
-          (agent-shell-test--subscriptions nil)
-          (agent-shell-test--busy nil))
-     (cl-letf (((symbol-function 'arc-crew--server-socket) (lambda () "/tmp/test-socket")))
-       (unwind-protect (progn ,@body)
-         (dolist (b (buffer-list))
-           (when (and (buffer-live-p b)
-                      (or (buffer-local-value 'arc-crew--member b)
-                          (string-prefix-p "*crew: " (buffer-name b))
-                          (and (buffer-file-name b)
-                               (string-prefix-p arc-crew-directory (buffer-file-name b)))))
-             (kill-buffer b)))))))
+  `(arc-test-with-temp-db
+     (let* ((arc-crew-directory (file-name-as-directory (make-temp-file "crew-l" t)))
+            (,root (let ((d (expand-file-name "my-app/" (make-temp-file "crew-root" t))))
+                     (make-directory d t) d))
+            (arc-session-directory (make-temp-file "crew-sessions" t))
+            (arc-crew--members (make-hash-table :test #'equal)))
+       (cl-letf (((symbol-function 'arc-crew--server-socket) (lambda () "/tmp/test-socket"))
+                 ((symbol-function 'arc-session-make-backend)
+                  (lambda (_name) (make-arc-test-backend))))
+         (unwind-protect (progn ,@body)
+           (dolist (b (buffer-list))
+             (when (or (provided-mode-derived-p (buffer-local-value 'major-mode b) 'arc-chat-mode)
+                       (string-prefix-p "*crew: " (buffer-name b))
+                       (and (buffer-file-name b)
+                            (string-prefix-p arc-crew-directory (buffer-file-name b))))
+               (kill-buffer b)))
+           (delete-directory arc-session-directory t))))))
+
+(defun crew-list-test--status (root member status)
+  "Drive MEMBER of ROOT's crew to STATUS: `busy', `blocked' or `ready'."
+  (let ((s (arc-crew-member-session member root)))
+    (pcase status
+      ('busy (arc-session-set-status s 'working))
+      ('blocked (arc-session-request-permission s '(:request r :title "t" :options nil)))
+      ;; The first turn's end is startup's, which sends the intro; the
+      ;; second is the intro's.
+      ('ready (dotimes (_ 2)
+                (arc-session-set-status s 'working)
+                (arc-session-turn-ended s "end_turn"))))))
 
 (defun crew-list-test--rows (root)
   "Return ROOT's list rows as (MEMBER STATUS STATE TITLE) lists."
@@ -35,8 +56,7 @@
 (ert-deftest crew-list-rows-members-with-status-and-items ()
   (crew-list-test--with root
     (arc-crew-start root '("owner" "check"))
-    (with-current-buffer (arc-crew--member-buffer "owner@my-app" root)
-      (setq agent-shell-test--status 'busy))
+    (crew-list-test--status root "owner@my-app" 'busy)
     (let ((id (arc-crew-queue-create root "human" :title "Build it" :owner "owner@my-app")))
       (arc-crew-queue-claim root "owner@my-app" id))
     (let ((rows (crew-list-test--rows root)))
@@ -57,8 +77,7 @@
 (ert-deftest crew-list-rows-blocked-and-human-items ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
-    (with-current-buffer (arc-crew--member-buffer "owner@my-app" root)
-      (setq agent-shell-test--status 'blocked))
+    (crew-list-test--status root "owner@my-app" 'blocked)
     (arc-crew-queue-create root "owner@my-app" :title "Your call" :owner "human")
     (let ((rows (crew-list-test--rows root)))
       (should (member '("owner@my-app" blocked nil nil) rows))
@@ -75,16 +94,24 @@
       (should (string-match-p "decide" (buffer-string)))
       (should (string-match-p "my-app" (buffer-name))))))
 
-(ert-deftest crew-list-ret-goes-to-the-member-session ()
+(ert-deftest crew-list-ret-opens-chat ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
-    (let ((owner (arc-crew--member-buffer "owner@my-app" root)) shown)
+    (let ((owner (arc-crew-member-session "owner@my-app" root)) shown)
       (with-current-buffer (arc-crew-list root)
         (goto-char (point-min))
         (re-search-forward "owner@my-app")
         (cl-letf (((symbol-function 'pop-to-buffer) (lambda (b &rest _) (setq shown b))))
           (arc-crew-list-goto))
-        (should (eq shown owner))))))
+        (should shown)
+        (should (eq shown (arc-chat-buffer owner)))))))
+
+(ert-deftest crew-list-ret-without-a-session-says-so ()
+  (crew-list-test--with root
+    (with-current-buffer (arc-crew-list root)
+      (goto-char (point-min))
+      (re-search-forward "owner@my-app")
+      (should-error (arc-crew-list-goto) :type 'user-error))))
 
 (ert-deftest crew-list-d-decides-the-item-at-point ()
   (crew-list-test--with root
@@ -126,13 +153,7 @@
         (should (member "check-1@my-app" members))
         (should-not (member "lead@my-app" members))))))
 
-(provide 'arc-crew-list-test)
 ;;; Health
-
-(defun crew-list-test--status (root member status)
-  "Set MEMBER of ROOT's crew to STATUS in the stub."
-  (with-current-buffer (arc-crew--member-buffer member root)
-    (setq agent-shell-test--status status)))
 
 (ert-deftest crew-health-working-when-a-member-is-busy-and-nothing-is-stuck ()
   (crew-list-test--with root
@@ -263,11 +284,11 @@
 ;;; Stuck members
 
 (defun crew-list-test--quiet (root member minutes &optional held)
-  "Make MEMBER of ROOT's crew quiet for MINUTES with HELD queued prompts."
-  (with-current-buffer (arc-crew--member-buffer member root)
-    (setq-local agent-shell--state
-                (list (cons :last-activity-time (time-subtract nil (* 60 minutes)))
-                      (cons :pending-prompts held)))))
+  "Make MEMBER of ROOT's crew quiet for MINUTES with HELD messages held.
+Call it after the status is set: a status change counts as activity."
+  (let ((s (arc-crew-member-session member root)))
+    (arc-crew--put s :last-activity (time-subtract nil (* 60 minutes)))
+    (arc-crew--put s :pending held)))
 
 (ert-deftest crew-stuck-when-busy-and-quiet-past-the-limit ()
   "The gate on 2026-09-30: busy for an hour, two decisions held behind it."
@@ -275,36 +296,24 @@
     (arc-crew-start root '("owner"))
     (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 56 '("decision 1" "decision 2"))
-    (let ((agent-shell-test--busy t))
-      (should (member '("owner@my-app" stuck nil nil) (crew-list-test--rows root)))
-      (let ((health (arc-crew-health root)))
-        (should (eq (car health) 'stalled))
-        (should (string-match-p "no activity for 56 min (2 messages waiting)" (cdr health)))))))
+    (should (member '("owner@my-app" stuck nil nil) (crew-list-test--rows root)))
+    (let ((health (arc-crew-health root)))
+      (should (eq (car health) 'stalled))
+      (should (string-match-p "no activity for 56 min (2 messages waiting)" (cdr health))))))
 
 (ert-deftest crew-not-stuck-when-busy-and-recently-active ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
     (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 2)
-    (let ((agent-shell-test--busy t))
-      (should (eq (car (arc-crew-health root)) 'working)))))
-
-(ert-deftest crew-stuck-when-idle-with-a-paused-queue ()
-  "After an interrupt agent-shell pauses its queue, and nothing resumes it."
-  (crew-list-test--with root
-    (arc-crew-start root '("owner"))
-    (crew-list-test--quiet root "owner@my-app" 3 '("a" "b" "c"))
-    (let ((agent-shell-test--busy nil))
-      (should (string-match-p "3 queued messages that are not being sent"
-                              (cdr (arc-crew-health root)))))))
+    (should (eq (car (arc-crew-health root)) 'working))))
 
 (ert-deftest crew-watch-warns-once-per-stuck-episode ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
+    (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 30)
-    (let ((agent-shell-test--busy t)
-          (arc-crew--warned nil)
-          (warnings 0))
+    (let ((arc-crew--warned nil) (warnings 0))
       (cl-letf (((symbol-function 'arc-crew--say) (lambda (&rest _) (cl-incf warnings))))
         (arc-crew--watch)
         (arc-crew--watch)
@@ -317,88 +326,80 @@
 
 ;;; Recovering a stuck member
 
-(defun crew-list-test--recover-calls ()
-  "The interrupt and resume calls the stub recorded."
-  (seq-filter (lambda (c) (memq (car c) '(interrupt resume))) agent-shell-test--calls))
+(defun crew-list-test--cancelled (root)
+  "Non-nil when the owner's backend was asked to cancel."
+  (arc-test-backend-methods
+   (arc-session-backend (arc-crew-member-session "owner@my-app" root)) 'cancel))
 
-(ert-deftest crew-recover-interrupts-a-busy-silent-member-with-messages ()
+(ert-deftest crew-recover-cancels-a-busy-silent-member-with-messages ()
   "The gate, 2026-09-30 22:10 to 07:49: busy, silent, a decision waiting."
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
+    (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 30 '("Decision: merge"))
-    (let ((agent-shell-test--busy t) (arc-crew-auto-recover t)
-          (arc-crew--warned nil) (said nil))
+    (let ((arc-crew-auto-recover t) (arc-crew--warned nil) (said nil))
       (cl-letf (((symbol-function 'arc-crew--say) (lambda (tx) (push tx said))))
         (arc-crew--watch))
-      (should (equal (mapcar #'car (crew-list-test--recover-calls)) '(interrupt)))
-      (should (string-match-p "owner@my-app was stuck .*; interrupted it" (car said)))
+      (should (crew-list-test--cancelled root))
+      (should (string-match-p "owner@my-app was stuck .*; cancelled its turn" (car said)))
       ;; It is told its last action may not have finished.
       (should (member arc-crew--interrupted-text
-                      (buffer-local-value 'arc-crew--pending
-                                          (arc-crew--member-buffer "owner@my-app" root)))))))
-
-(ert-deftest crew-recover-resumes-a-paused-queue ()
-  (crew-list-test--with root
-    (arc-crew-start root '("owner"))
-    (crew-list-test--quiet root "owner@my-app" 3 '("a" "b"))
-    (let ((agent-shell-test--busy nil) (arc-crew-auto-recover t) (arc-crew--warned nil))
-      (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
-        (arc-crew--watch))
-      (should (equal (mapcar #'car (crew-list-test--recover-calls)) '(resume))))))
+                      (arc-crew--get (arc-crew-member-session "owner@my-app" root) :pending))))))
 
 (ert-deftest crew-recover-leaves-a-member-at-a-permission-prompt-alone ()
-  "An interrupt rejects the prompt, which is a decision that belongs to the human."
+  "A cancel denies the prompt, which is a decision that belongs to the human."
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
     (crew-list-test--status root "owner@my-app" 'blocked)
     (crew-list-test--quiet root "owner@my-app" 30 '("a"))
-    (let ((agent-shell-test--busy t) (arc-crew-auto-recover t) (arc-crew--warned nil))
+    (let ((arc-crew-auto-recover t) (arc-crew--warned nil))
       (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
         (arc-crew--watch))
-      (should-not (crew-list-test--recover-calls)))))
+      (should-not (crew-list-test--cancelled root)))))
 
 (ert-deftest crew-recover-needs-messages-waiting ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
+    (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 30)
-    (let ((agent-shell-test--busy t) (arc-crew-auto-recover t) (arc-crew--warned nil))
+    (let ((arc-crew-auto-recover t) (arc-crew--warned nil))
       (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
         (arc-crew--watch))
-      (should-not (crew-list-test--recover-calls)))))
+      (should-not (crew-list-test--cancelled root)))))
 
 (ert-deftest crew-recover-is-off-by-default ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
+    (crew-list-test--status root "owner@my-app" 'busy)
     (crew-list-test--quiet root "owner@my-app" 30 '("a"))
-    (let ((agent-shell-test--busy t) (arc-crew--warned nil))
+    (let ((arc-crew--warned nil))
       (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
         (arc-crew--watch))
-      (should-not (crew-list-test--recover-calls)))))
+      (should-not (crew-list-test--cancelled root)))))
+
+(ert-deftest crew-recover-counts-held-nudges-as-messages-waiting ()
+  (crew-list-test--with root
+    (arc-crew-start root '("owner"))
+    (crew-list-test--status root "owner@my-app" 'busy)
+    (crew-list-test--quiet root "owner@my-app" 30 '("Decision: merge"))
+    (let ((arc-crew-auto-recover t) (arc-crew--warned nil))
+      (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
+        (arc-crew--watch))
+      (should (crew-list-test--cancelled root)))))
 
 ;;; Held nudges
 
 (ert-deftest crew-watch-delivers-nudges-stranded-by-a-missed-turn-end ()
   (crew-list-test--with root
     (arc-crew-start root '("owner"))
-    (let ((b (arc-crew--member-buffer "owner@my-app" root))
-          (agent-shell-test--busy nil) (arc-crew--warned nil))
-      (with-current-buffer b (setq arc-crew--ready t arc-crew--pending '("a" "b")))
-      (setq agent-shell-test--calls nil)
-      (cl-letf (((symbol-function 'arc-crew--input-empty-p) (lambda (_b) t))
-                ((symbol-function 'arc-crew--say) #'ignore))
-        (arc-crew--watch))
-      (should (= (length (seq-filter (lambda (c) (eq (car c) 'insert)) agent-shell-test--calls)) 1))
-      (should (null (buffer-local-value 'arc-crew--pending b))))))
-
-(ert-deftest crew-recover-counts-held-nudges-as-messages-waiting ()
-  (crew-list-test--with root
-    (arc-crew-start root '("owner"))
-    (crew-list-test--quiet root "owner@my-app" 30)
-    (with-current-buffer (arc-crew--member-buffer "owner@my-app" root)
-      (setq arc-crew--pending '("Decision: merge")))
-    (let ((agent-shell-test--busy t) (arc-crew-auto-recover t) (arc-crew--warned nil))
+    (let* ((s (arc-crew-member-session "owner@my-app" root))
+           before)
+      (crew-list-test--status root "owner@my-app" 'ready)
+      (setq before (length (arc-test-backend-methods (arc-session-backend s) 'prompt)))
+      (arc-crew--put s :pending '("a" "b"))
       (cl-letf (((symbol-function 'arc-crew--say) #'ignore))
         (arc-crew--watch))
-      (should (equal (mapcar #'car (crew-list-test--recover-calls)) '(interrupt))))))
+      (should (null (arc-crew--get s :pending)))
+      (should (= (- (length (arc-test-backend-methods (arc-session-backend s) 'prompt)) before) 1)))))
 
-;;; arc-crew-list-test.el ends here
+;;; test-arc-crew-list.el ends here

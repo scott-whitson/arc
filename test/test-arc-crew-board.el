@@ -1,4 +1,4 @@
-;;; arc-crew-board-test.el --- Crew board tests -*- lexical-binding: t; -*-
+;;; test-arc-crew-board.el --- Crew board tests -*- lexical-binding: t; -*-
 ;;; Commentary:
 ;; Hermetic: a fresh queue directory and project root per test; the merge
 ;; tests build a real git repository there.
@@ -329,5 +329,4 @@
       (should (string-match-p "38" (buffer-string)))
       (should (string-match-p "Merged; not deployed\\." (buffer-string))))))
 
-(provide 'arc-crew-board-test)
-;;; arc-crew-board-test.el ends here
+;;; test-arc-crew-board.el ends here
