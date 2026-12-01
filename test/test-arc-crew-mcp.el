@@ -26,6 +26,7 @@
 (defconst crew-mcp-test-setup
   '(progn
      (require 'arc-crew-rpc)
+     (setq arc-crew-directory (file-name-as-directory (expand-file-name "crew" (getenv "FAKE_DIR"))))
      (defun crew-mcp-fake-log (entry)
        (let ((coding-system-for-write 'utf-8))
          (write-region (concat (prin1-to-string entry) "\n") nil

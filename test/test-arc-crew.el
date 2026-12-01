@@ -126,19 +126,19 @@ The first one is the end of startup, which sends the intro."
         (should (string-match-p "You build" (car prompts)))))))
 
 (ert-deftest crew-intro-carries-the-protocol-once-after-the-brief ()
-  (let ((intro (arc-crew--intro "owner" "owner@my-app" (make-temp-file "crew-root" t))))
-    (should (string-match-p "You build" intro))
-    (should (= (with-temp-buffer (insert intro) (goto-char (point-min)) (how-many "^HAND-OFFS\\."))
-               1))
-    (should (< (string-match "You build" intro) (string-match "HAND-OFFS" intro)))))
+  (crew-main-test--with root
+    (let ((intro (arc-crew--intro "owner" "owner@my-app" root)))
+      (should (string-match-p "You build" intro))
+      (should (= (with-temp-buffer (insert intro) (goto-char (point-min)) (how-many "^HAND-OFFS\\."))
+                 1))
+      (should (< (string-match "You build" intro) (string-match "HAND-OFFS" intro))))))
 
 (ert-deftest crew-intro-without-protocol ()
-  (let ((arc-crew-protocol nil))
-    (should-not (string-match-p "HAND-OFFS"
-                                (arc-crew--intro "owner" "owner@my-app" (make-temp-file "crew-root" t)))))
-  (let ((arc-crew-protocol "Our own rules."))
-    (should (string-match-p "Our own rules\\.\\'"
-                            (arc-crew--intro "owner" "owner@my-app" (make-temp-file "crew-root" t))))))
+  (crew-main-test--with root
+    (let ((arc-crew-protocol nil))
+      (should-not (string-match-p "HAND-OFFS" (arc-crew--intro "owner" "owner@my-app" root))))
+    (let ((arc-crew-protocol "Our own rules."))
+      (should (string-match-p "Our own rules\\.\\'" (arc-crew--intro "owner" "owner@my-app" root))))))
 
 (ert-deftest crew-shipped-briefs-leave-the-protocol-to-the-package ()
   "Seven briefs carried their own copies, and the copies drifted."

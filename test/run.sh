@@ -36,6 +36,14 @@ emacs_args=(-Q -batch -L . --eval "(progn (require 'package) (package-initialize
 scratch_db="$(mktemp -d)"
 emacs_args+=(--eval "(setq arc-db-directory \"$scratch_db\")")
 
+# The crew's queue files get the same treatment.  `arc-crew-directory'
+# defaults to ~/.config/emacs/arc-crew/, and a suite that creates an item
+# without binding it writes crew-root*.org there.  The scratch directory is
+# exported too, for the batch Emacs a suite starts itself (test-arc-crew-mcp).
+scratch_crew="$(mktemp -d)"
+export ARC_CREW_TEST_DIRECTORY="$scratch_crew"
+emacs_args+=(--eval "(setq arc-crew-directory \"$scratch_crew/\")")
+
 # Likewise no suite may read the operator's configuration file
 # (~/.config/arc/config.eld, see `arc-config-file'): it would replace the
 # index plan, collections, scopes and embedder the suites assume with
@@ -63,7 +71,7 @@ total_tests=0
 unisolated=()
 skipped=0
 log="$(mktemp)"
-trap 'rm -f "$log"; rm -rf "$scratch_db"' EXIT
+trap 'rm -f "$log"; rm -rf "$scratch_db" "$scratch_crew"' EXIT
 for f in test/test-*.el; do
   echo "== $f"
   emacs "${emacs_args[@]}" -l test/stub-embedder.el -l "$f" -f ert-run-tests-batch-and-exit 2>&1 | tee "$log"
@@ -74,6 +82,12 @@ for f in test/test-*.el; do
     unisolated+=("$f")
     fail=1
     rm -rf "${scratch_db:?}"/*
+  fi
+  if [ -n "$(ls -A "$scratch_crew")" ]; then
+    echo "$f wrote to the default crew directory (bind arc-crew-directory)" >&2
+    unisolated+=("$f")
+    fail=1
+    rm -rf "${scratch_crew:?}"/*
   fi
   if grep -q '^SKIP:' "$log"; then
     skipped=$((skipped + 1))
