@@ -144,6 +144,11 @@ entry stays, so the nudges it held go to the member's next session.")
   "Return KEY of the crew's state for SESSION."
   (plist-get (gethash (arc-session-id session) arc-crew--members) key))
 
+(defun arc-crew-session-member (session)
+  "Return the crew member name (MEMBER@PROJECT) of SESSION, or nil.
+Nil for a session that is not a crew member's."
+  (arc-crew--get session :member))
+
 (defun arc-crew--put (session key value)
   "Set KEY of the crew's state for SESSION to VALUE."
   (let ((id (arc-session-id session)))

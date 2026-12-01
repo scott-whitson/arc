@@ -879,6 +879,13 @@ The first one is the end of startup, which sends the intro."
         (crew-test--ready new)
         (should (member "do not lose me" (crew-test--prompts new)))))))
 
+(ert-deftest crew-session-member-names-a-crew-session-only ()
+  (crew-main-test--with root
+    (let ((s (crew-fresh-test--start root))
+          (plain (arc-session-create (make-arc-test-backend) root "plain")))
+      (should (equal (arc-crew-session-member s) "owner@my-app"))
+      (should-not (arc-crew-session-member plain)))))
+
 (ert-deftest crew-member-status-reads-the-session ()
   (crew-main-test--with root
     (should (eq (arc-crew-member-status "owner@my-app" root) 'not-running))
