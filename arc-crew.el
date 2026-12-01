@@ -1,11 +1,8 @@
-;;; arc-crew.el --- A crew of agent-shell sessions sharing a work queue -*- lexical-binding: t; -*-
+;;; arc-crew.el --- A crew of ARC sessions sharing a work queue -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Scott Whitson
 
 ;; Author: Scott Whitson <scott@scottwhitson.com>
-;; URL: https://github.com/scott-whitson/arc-crew
-;; Version: 0.2.0
-;; Package-Requires: ((emacs "29.1") (agent-shell "0.81.1"))
 ;; Keywords: tools, convenience
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -24,24 +21,28 @@
 
 ;;; Commentary:
 
-;; A small crew of agent-shell sessions -- a lead, a builder, a checker --
-;; sharing a work queue.  Every item has one owner, hand-offs are recorded,
-;; and anything that needs a human decision is parked, with its evidence,
-;; for `arc-crew-decide'.  See docs/design.md.
+;; A small crew of ARC sessions -- a lead, a builder, a checker -- sharing
+;; a work queue.  Every item has one owner, hand-offs are recorded, and
+;; anything that needs a human decision is parked, with its evidence, for
+;; `arc-crew-decide'.  See crew/docs/design.md.
+;;
+;; A member is an ordinary `arc-session' titled MEMBER@PROJECT.  The crew
+;; learns what its members do only through `arc-session-events-functions'
+;; and the sessions' public slots, and keeps its own state per session in
+;; `arc-crew--members'.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'map)
 (require 'project)
 (require 'seq)
 (require 'subr-x)
 (require 'server)
-(require 'agent-shell)
+(require 'arc-session)
+(require 'arc-acp)
+(require 'arc-chat)
 (require 'arc-crew-queue)
 (require 'arc-crew-rpc)
-
-(declare-function agent-shell-anthropic-make-claude-code-config "agent-shell-anthropic")
 
 (defconst arc-crew--package-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
@@ -50,34 +51,24 @@
 (defcustom arc-crew-roles
   (mapcar (lambda (role)
             (list role
-                  :brief (expand-file-name (format "briefs/%s.md" role) arc-crew--package-dir)
-                  :config-maker #'agent-shell-anthropic-make-claude-code-config))
+                  :brief (expand-file-name (format "crew/briefs/%s.md" role) arc-crew--package-dir)
+                  :backend "claude"))
           '("lead" "owner" "check"))
   "Crew roles.
 Each element is (ROLE . PLIST).  PLIST has :brief, a file name or the
-brief text itself, and :config-maker, a function returning an
-agent-shell config (see `agent-shell-make-agent-config')."
+brief text itself; :backend, the name in `arc-session-backends' of the
+agent a member runs (default `arc-session-default-backend'); and
+optionally :model, the model id its session asks the agent for."
   :type '(alist :key-type string :value-type plist)
   :group 'arc-crew)
 
 (defcustom arc-crew-protocol
-  (expand-file-name "briefs/protocol.md" arc-crew--package-dir)
+  (expand-file-name "crew/briefs/protocol.md" arc-crew--package-dir)
   "How every member hands off, checkpoints and reaches the others.
 A file name or the text itself, sent after each member's brief, so the
 briefs need not repeat it; nil sends none.  Seven briefs once carried
 their own copies, and the copies drifted apart."
   :type '(choice (const :tag "None" nil) file string)
-  :group 'arc-crew)
-
-(defcustom arc-crew-mcp-program
-  (expand-file-name "bin/arc-crew-mcp" arc-crew--package-dir)
-  "The crew MCP program each session starts."
-  :type 'file
-  :group 'arc-crew)
-
-(defcustom arc-crew-python "python3"
-  "Python interpreter that runs `arc-crew-mcp-program'."
-  :type 'string
   :group 'arc-crew)
 
 (defcustom arc-crew-profiles nil
@@ -104,51 +95,6 @@ session after each item it closes; see `arc-crew--maybe-refresh'."
   "Return the member name of profile member SPEC, without @PROJECT."
   (or (plist-get spec :name) (plist-get spec :role)))
 
-(defvar-local arc-crew--member nil
-  "The crew member name of this agent-shell buffer, or nil.")
-(put 'arc-crew--member 'permanent-local t)
-
-(defvar-local arc-crew--pending nil
-  "Nudges waiting until this session is ready and its input is empty.")
-(put 'arc-crew--pending 'permanent-local t)
-
-(defvar-local arc-crew--root nil
-  "The project root of this crew member's session, or nil.")
-(put 'arc-crew--root 'permanent-local t)
-
-(defvar-local arc-crew--ready t
-  "Nil while a crew session is still starting up.
-Nudges wait until it is ready, so none is lost and none arrives before
-the member's brief.")
-(put 'arc-crew--ready 'permanent-local t)
-
-(defvar-local arc-crew--spec nil
-  "How this member was started, so it can be started again the same way.
-A plist of :role, :name, :directory, :brief, :socket and :fresh.  Nil
-for a session crew did not start.")
-(put 'arc-crew--spec 'permanent-local t)
-
-(defvar-local arc-crew--refresh nil
-  "Non-nil once this member has closed an item and is due a fresh context.")
-(put 'arc-crew--refresh 'permanent-local t)
-
-(defvar-local arc-crew--heard t
-  "Nil until this session's crew MCP program has been heard from.
-Set nil when crew adopts a session, so a session from before this
-variable existed counts as heard.  A member whose tools never load looks
-just like one with nothing to do; see `arc-crew--member-stuck'.")
-(put 'arc-crew--heard 'permanent-local t)
-
-(defvar-local arc-crew--turns 0
-  "How many turns this session has finished since crew adopted it.")
-(put 'arc-crew--turns 'permanent-local t)
-
-(defvar-local arc-crew--expected nil
-  "Alist of (ID . TURNS): items this member was told about and has not named since.
-TURNS is how many turns have ended since the nudge was submitted, nil
-until it is: a nudge held behind a busy turn has not been seen yet.")
-(put 'arc-crew--expected 'permanent-local t)
-
 (defcustom arc-crew-ack-turns 2
   "Turns a member may end without touching an item it was told about.
 Past that, while it is idle and has no other item ACTIVE, it counts as
@@ -159,22 +105,91 @@ crew_* call naming the item does.  Nil never checks."
 
 (defcustom arc-crew-log-permissions t
   "When non-nil, each permission a member answers is logged on its item.
-The line names the tool and the option picked, so an item's log shows
-what its owner was allowed to do.  The member's ACTIVE item most recently
-touched gets it; a member with none logs nothing."
+The line names the tool and the answer, so an item's log shows what its
+owner was allowed to do.  The member's ACTIVE item most recently touched
+gets it; a member with none logs nothing."
   :type 'boolean
   :group 'arc-crew)
 
 (defvar arc-crew-session-changed-hook nil
   "Hook run when a crew session's status may have changed.
 Each function is called with the member's project root.  Runs when a
-member submits input, finishes a turn, or asks for or gets permission.")
+member's session changes status or ends, and when it is first heard from.")
 
-(defvar arc-crew--starting nil
-  "Non-nil while `arc-crew-start' is creating a session.")
+;;; Member sessions
 
-(defvar agent-shell-session-strategy)
-(defvar agent-shell-buffer-name-format)
+(defvar arc-crew--members (make-hash-table :test #'equal)
+  "Session id to the crew's state for that member's session, a plist.
+:member   the member name, MEMBER@PROJECT.
+:root     the crew's project root.
+:spec     how it was started, so it can be started again the same way:
+          a plist of :role, :name, :directory, :brief, :socket and :fresh.
+:pending  nudges held until the session is idle, then sent as one prompt.
+:urgent   non-nil when a held nudge asked to be steered into the turn.
+:refresh  non-nil once it closed an item and is due a fresh session.
+:heard    non-nil once its crew MCP program has been heard from.  A
+          member whose tools never load looks just like one with
+          nothing to do; see `arc-crew--member-stuck'.
+:turns    how many turns it has finished.
+:expected alist of (ID . TURNS): items it was told about and has not
+          named since.  TURNS is how many turns have ended since the
+          nudge was submitted, nil until it is: a nudge held behind a
+          busy turn has not been seen yet.
+:cost-baseline  the session's cost when it last closed an item.
+:last-activity  when an entry of the session was last added or changed.
+An `ended' event removes the session's entry.  A `failed' session's
+entry stays, so the nudges it held go to the member's next session.")
+
+(defun arc-crew--get (session key)
+  "Return KEY of the crew's state for SESSION."
+  (plist-get (gethash (arc-session-id session) arc-crew--members) key))
+
+(defun arc-crew--put (session key value)
+  "Set KEY of the crew's state for SESSION to VALUE."
+  (let ((id (arc-session-id session)))
+    (puthash id (plist-put (gethash id arc-crew--members) key value) arc-crew--members)))
+
+(defun arc-crew--live-p (session)
+  "Non-nil while SESSION has not ended or failed."
+  (not (memq (arc-session-status session) '(done failed))))
+
+(defun arc-crew--busy-p (session)
+  "Non-nil while SESSION runs a turn, waiting at a permission prompt included."
+  (memq (arc-session-status session) '(working needs-you)))
+
+(defun arc-crew--member-sessions (&optional root)
+  "Every running member session, of ROOT's crew when ROOT is non-nil.
+The most recently started comes first."
+  (let ((root (and root (arc-crew--normal-root root)))
+        sessions)
+    (maphash (lambda (id state)
+               (let ((session (arc-session-get id)))
+                 (when (and session (arc-crew--live-p session)
+                            (or (null root) (equal (plist-get state :root) root)))
+                   (push session sessions))))
+             arc-crew--members)
+    sessions))
+
+(defun arc-crew-member-session (member &optional root)
+  "Return the running session of crew MEMBER, of the project at ROOT if given.
+Nil when MEMBER has none.  Two projects in folders with the same name
+have members with the same name; ROOT tells them apart."
+  (seq-find (lambda (session) (equal (arc-crew--get session :member) member))
+            (arc-crew--member-sessions root)))
+
+(defun arc-crew--take-dead-pending (member root)
+  "Forget MEMBER of ROOT's sessions that failed, and return what they held."
+  (let ((root (arc-crew--normal-root root)) dead held)
+    (maphash (lambda (id state)
+               (let ((session (arc-session-get id)))
+                 (when (and (equal (plist-get state :member) member)
+                            (equal (plist-get state :root) root)
+                            (not (and session (arc-crew--live-p session))))
+                   (push id dead)
+                   (setq held (append held (plist-get state :pending))))))
+             arc-crew--members)
+    (dolist (id dead) (remhash id arc-crew--members))
+    held))
 
 (defun arc-crew-member-name (role root)
   "Return the member name for ROLE in the project at ROOT."
@@ -198,6 +213,19 @@ from `arc-crew-roles'."
           (mapcar (lambda (role) (arc-crew-member-name (car role) root))
                   arc-crew-roles))))
 
+(defun arc-crew-member-status (member root)
+  "Return MEMBER's status in ROOT's crew.
+One of `working', `needs-you' (at a permission prompt), `idle', `stuck'
+\(see `arc-crew--member-stuck') or `not-running'.  A session still
+starting is `idle': nudges wait for it either way."
+  (let ((session (arc-crew-member-session member root)))
+    (cond ((not session) 'not-running)
+          ((arc-crew--member-stuck session) 'stuck)
+          (t (pcase (arc-session-status session)
+               ('working 'working)
+               ('needs-you 'needs-you)
+               (_ 'idle))))))
+
 (defun arc-crew--server-socket ()
   "Return the Emacs server socket, starting the server when needed."
   (unless (server-running-p) (server-start))
@@ -206,32 +234,19 @@ from `arc-crew-roles'."
   (expand-file-name server-name server-socket-dir))
 
 (defun arc-crew--mcp-server (member root socket)
-  "Return the crew MCP server entry for MEMBER of ROOT, reaching SOCKET."
-  `((name . "arc-crew")
-    (command . ,arc-crew-python)
-    (args . (,arc-crew-mcp-program))
-    (env . (((name . "CREW_AGENT") (value . ,member))
-            ((name . "CREW_PROJECT") (value . ,(file-name-as-directory (expand-file-name root))))
-            ((name . "CREW_EMACS_SOCKET") (value . ,socket))))))
+  "Return the crew MCP server entry for MEMBER of ROOT, reaching SOCKET.
+It runs this checkout's `bin/arc', so the tool server always matches
+the Lisp that answers it."
+  (list :name "crew"
+        :command (expand-file-name "bin/arc" arc-crew--package-dir)
+        :args '("crew-mcp")
+        :env `(("CREW_AGENT" . ,member)
+               ("CREW_PROJECT" . ,(arc-crew--normal-root root))
+               ("CREW_EMACS_SOCKET" . ,(or socket "")))))
 
 (defun arc-crew--role (role)
   "Return ROLE's plist from `arc-crew-roles', or nil."
   (cdr (assoc role arc-crew-roles)))
-
-(defun arc-crew--session-config (role root socket &optional name)
-  "Return the agent-shell config for ROLE in ROOT, reaching SOCKET.
-NAME, when non-nil, is the member's name instead of ROLE."
-  (let* ((maker (or (plist-get (arc-crew--role role) :config-maker)
-                    #'agent-shell-anthropic-make-claude-code-config))
-         (member (arc-crew-member-name (or name role) root))
-         (config (progn
-                   (unless (fboundp maker) (require 'agent-shell-anthropic nil t))
-                   (copy-alist (funcall maker)))))
-    (setf (alist-get :buffer-name config) member)
-    (setf (alist-get :mcp-servers config)
-          (append (or (alist-get :mcp-servers config) agent-shell-mcp-servers)
-                  (list (arc-crew--mcp-server member root socket))))
-    config))
 
 (defun arc-crew--text (text)
   "Return TEXT, or the contents of the file it names when it is one."
@@ -266,74 +281,53 @@ BRIEF overrides ROLE's brief."
                                    owned "; "))
               ""))))
 
-(defun arc-crew--member-buffer (member &optional root)
-  "Return the live buffer of crew MEMBER, of the project at ROOT if given.
-Two projects in folders with the same name have members with the same
-name; ROOT tells them apart."
-  (let ((root (and root (arc-crew--normal-root root))))
-    (seq-find (lambda (buffer)
-                (and (equal (buffer-local-value 'arc-crew--member buffer) member)
-                     (or (null root)
-                         (equal (buffer-local-value 'arc-crew--root buffer) root))))
-              (buffer-list))))
+(defun arc-crew--introduce (session)
+  "Send SESSION's member its intro, now that its agent has started.
+Not when the session is created: the intro lists the items the member
+owns, and an item created while the agent starts must be on it."
+  (let ((spec (arc-crew--get session :spec)))
+    (arc-session-send session (arc-crew--intro (plist-get spec :role)
+                                               (arc-crew--get session :member)
+                                               (arc-crew--get session :root)
+                                               (plist-get spec :brief)))))
 
-(defun arc-crew--input-empty-p (buffer)
-  "Non-nil when BUFFER's shell input is empty.
-Anything uncertain counts as not empty, so a draft is never submitted."
-  (with-current-buffer buffer
-    (condition-case nil
-        (string-empty-p
-         (string-trim (buffer-substring-no-properties
-                       (process-mark (get-buffer-process buffer)) (point-max))))
-      (error nil))))
+;;; Delivering nudges
 
-(defun arc-crew--steerable-p (buffer)
-  "Non-nil when TEXT can be steered into the turn BUFFER is running.
-Only a ready, busy session whose agent supports steering, and never one
-waiting on a permission answer: a declined steer interrupts the turn,
-which would reject that permission with it."
-  (with-current-buffer buffer
-    (and arc-crew--ready
-         (shell-maker-busy)
-         (fboundp 'agent-shell-prompt-steer)
-         (condition-case nil (agent-shell-steering-supported-p :shell-buffer buffer) (error nil))
-         (not (eq (condition-case nil (agent-shell-status :shell-buffer buffer) (error nil))
-                  'blocked)))))
+(defun arc-crew--steer (session text)
+  "Steer TEXT into SESSION's running turn; non-nil when its agent took it.
+Never at a permission prompt: `arc-session-steer' there denies the
+permission.  Only the agent's own steer is used, never the cancel that
+`arc-session-steer' falls back on, so a member whose agent cannot steer
+finishes its turn and gets TEXT after it."
+  (when (and (eq (arc-session-status session) 'working)
+             (condition-case nil
+                 (arc-backend-steer (arc-session-backend session) session text)
+               (error nil)))
+    (arc-session-add-entry session (list :type 'user :text text))
+    t))
 
-(defun arc-crew--deliver (buffer text &optional urgent)
-  "Send TEXT to the session in BUFFER without disturbing it.
-Held back while the session is starting up.  URGENT non-nil steers TEXT
-into the turn already running instead of queueing it behind that turn,
-when `arc-crew--steerable-p' allows; otherwise it is delivered
-as usual.  Used for \"stop work on this\": on 2026-10-07 a rule change
-reached two members only after they had built what it forbade.  Steering
-may interrupt the turn if the agent declines it, so it is kept for
-messages where stopping is the point."
-  (if (and urgent (arc-crew--steerable-p buffer)
-           (condition-case nil
-               (progn (with-current-buffer buffer (agent-shell-prompt-steer text)) t)
-             (error nil)))
-      nil
-    (arc-crew--deliver-1 buffer text)))
+(defun arc-crew--deliver (session text &optional urgent)
+  "Send TEXT to SESSION without disturbing it.
+Held while the session is starting or busy.  URGENT non-nil steers TEXT
+into the turn already running instead of holding it until the turn ends,
+when the agent can steer (see `arc-crew--steer'); a member at a
+permission prompt gets it steered once the prompt is answered.  Used for
+\"stop work on this\": on 2026-10-07 a rule change reached two members
+only after they had built what it forbade."
+  (unless (and urgent (arc-crew--steer session text))
+    (arc-crew--send session text urgent)))
 
-(defun arc-crew--deliver-1 (buffer text)
-  "Deliver TEXT to BUFFER as a normal nudge."
-  (if (buffer-local-value 'arc-crew--ready buffer)
-      (arc-crew--send buffer text)
-    (with-current-buffer buffer
-      (setq arc-crew--pending (append arc-crew--pending (list text))))))
-
-(defun arc-crew--send (buffer text)
-  "Send TEXT to the ready session in BUFFER without disturbing it.
-A busy session holds TEXT until its turn ends, when everything it holds
-goes as one prompt (see `arc-crew--flush').  agent-shell's own
-busy queue would make each nudge a turn of its own: a gate that claims
-every ready item at once spent the rest of a bundle's nudges on turns
-that found nothing, each re-reading its whole context."
-  (with-current-buffer buffer
-    (if (and (not (shell-maker-busy)) (arc-crew--input-empty-p buffer))
-        (agent-shell-insert :text text :submit t :no-focus t :shell-buffer buffer)
-      (setq arc-crew--pending (append arc-crew--pending (list text))))))
+(defun arc-crew--send (session text &optional urgent)
+  "Send TEXT to SESSION if it is idle, else hold it until its turn ends.
+URGENT marks a held TEXT as one to steer in when it can be.  Held
+nudges go as one prompt (see `arc-crew--flush').  The session's own
+queue would make each nudge a turn of its own: a gate that claims every
+ready item at once spent the rest of a bundle's nudges on turns that
+found nothing, each re-reading its whole context."
+  (if (eq (arc-session-status session) 'idle)
+      (arc-session-send session text)
+    (arc-crew--put session :pending (append (arc-crew--get session :pending) (list text)))
+    (when urgent (arc-crew--put session :urgent t))))
 
 (defun arc-crew--combine (texts)
   "Return TEXTS, a list of nudges, as one prompt."
@@ -342,81 +336,83 @@ that found nothing, each re-reading its whole context."
               (length texts) (mapconcat #'identity texts "\n\n---\n\n"))
     (car texts)))
 
-(defun arc-crew--flush (buffer)
-  "Deliver the nudges BUFFER was holding, as one prompt."
-  (when (buffer-live-p buffer)
-    (let ((texts (buffer-local-value 'arc-crew--pending buffer)))
-      (when texts
-        (with-current-buffer buffer (setq arc-crew--pending nil))
-        (arc-crew--deliver buffer (arc-crew--combine texts))))))
+(defun arc-crew--flush (session)
+  "Deliver the nudges SESSION was holding, as one prompt."
+  (when-let* ((texts (arc-crew--get session :pending)))
+    (let ((urgent (arc-crew--get session :urgent)))
+      (arc-crew--put session :pending nil)
+      (arc-crew--put session :urgent nil)
+      (arc-crew--deliver session (arc-crew--combine texts) urgent))))
 
-(defun arc-crew--turn-ended (buffer)
-  "Refresh BUFFER if due now its turn has ended, else deliver its held nudges.
+(defun arc-crew--steer-held (session)
+  "Steer SESSION's held nudges into its turn when one of them is urgent.
+For a member that was at a permission prompt when an urgent one came."
+  (when-let* (((arc-crew--get session :urgent))
+              (texts (arc-crew--get session :pending)))
+    (when (arc-crew--steer session (arc-crew--combine texts))
+      (arc-crew--put session :pending nil)
+      (arc-crew--put session :urgent nil))))
+
+(defun arc-crew--turn-ended (session)
+  "Refresh SESSION if due now its turn has ended, else deliver its held nudges.
 A refresh carries the held nudges into the new session, so new work
 starts in a fresh context rather than at the end of the old one."
-  (when (buffer-live-p buffer)
-    (arc-crew--count-turn buffer))
-  (unless (arc-crew--maybe-refresh buffer)
-    (arc-crew--flush buffer)))
+  (arc-crew--count-turn session)
+  (unless (arc-crew--maybe-refresh session)
+    (arc-crew--flush session)))
 
 ;;; Heard from, and acted on
 
-(defun arc-crew--count-turn (buffer)
-  "Count a finished turn in BUFFER, and against each item it was told about."
-  (with-current-buffer buffer
-    (setq arc-crew--turns (1+ arc-crew--turns))
-    (dolist (entry arc-crew--expected)
-      (when (cdr entry) (setcdr entry (1+ (cdr entry)))))))
+(defun arc-crew--count-turn (session)
+  "Count a finished turn of SESSION, and against each item it was told about."
+  (arc-crew--put session :turns (1+ (or (arc-crew--get session :turns) 0)))
+  (dolist (entry (arc-crew--get session :expected))
+    (when (cdr entry) (setcdr entry (1+ (cdr entry))))))
 
-(defun arc-crew--input-submitted (buffer)
-  "Start counting turns for each item BUFFER was told about but had not seen."
-  (with-current-buffer buffer
-    (dolist (entry arc-crew--expected)
-      (unless (cdr entry) (setcdr entry 0)))))
+(defun arc-crew--input-submitted (session)
+  "Start counting turns for each item SESSION was told about but had not seen."
+  (dolist (entry (arc-crew--get session :expected))
+    (unless (cdr entry) (setcdr entry 0))))
 
 (defun arc-crew--expect (member root id)
   "Expect MEMBER of ROOT's crew to act on item ID it is about to be told about."
-  (when-let* ((buffer (arc-crew--member-buffer member root)))
-    (with-current-buffer buffer
-      (setq arc-crew--expected
-            (cons (cons id nil) (assoc-delete-all id arc-crew--expected))))))
+  (when-let* ((session (arc-crew-member-session member root)))
+    (arc-crew--put session :expected
+                   (cons (cons id nil) (assoc-delete-all id (arc-crew--get session :expected))))))
 
 (defun arc-crew--heard (actor root id)
   "Note a request from ACTOR of ROOT's crew, naming item ID or nil.
 Any request shows ACTOR's crew tools work; one naming an item it was
 told about shows it acted on it."
-  (when-let* ((buffer (arc-crew--member-buffer actor root)))
-    (let ((first (not (buffer-local-value 'arc-crew--heard buffer))))
-      (with-current-buffer buffer
-        (setq arc-crew--heard t)
-        (when id
-          (setq arc-crew--expected (assoc-delete-all id arc-crew--expected))))
+  (when-let* ((session (arc-crew-member-session actor root)))
+    (let ((first (not (arc-crew--get session :heard))))
+      (arc-crew--put session :heard t)
+      (when id
+        (arc-crew--put session :expected (assoc-delete-all id (arc-crew--get session :expected))))
       (when first
-        (run-hook-with-args 'arc-crew-session-changed-hook
-                            (buffer-local-value 'arc-crew--root buffer))))))
+        (arc-crew--session-changed (arc-crew--get session :root))))))
 
-(defun arc-crew--unacted (buffer)
-  "The (ID . TURNS) BUFFER's member was told about and has left alone, or nil.
+(defun arc-crew--unacted (session)
+  "The (ID . TURNS) SESSION's member was told about and has left alone, or nil.
 Only past `arc-crew-ack-turns', and only while the member has no
 other item ACTIVE: one working an item through several turns may leave
 the next untouched.  Forgets items that closed or changed owner."
-  (with-current-buffer buffer
+  (let ((late (lambda (entry) (and (cdr entry) (>= (cdr entry) arc-crew-ack-turns)))))
     (when (and arc-crew-ack-turns
-               (seq-find (lambda (entry) (and (cdr entry) (>= (cdr entry) arc-crew-ack-turns)))
-                         arc-crew--expected))
+               (seq-find late (arc-crew--get session :expected)))
       (let* ((owned (seq-filter (lambda (item) (member (plist-get item :state)
                                                        arc-crew--open-states))
-                                (arc-crew-queue-list arc-crew--root
-                                                             arc-crew--member)))
-             (owned-ids (mapcar (lambda (item) (plist-get item :id)) owned)))
-        (setq arc-crew--expected
-              (seq-filter (lambda (entry) (member (car entry) owned-ids)) arc-crew--expected))
+                                (arc-crew-queue-list (arc-crew--get session :root)
+                                                     (arc-crew--get session :member))))
+             (owned-ids (mapcar (lambda (item) (plist-get item :id)) owned))
+             (expected (seq-filter (lambda (entry) (member (car entry) owned-ids))
+                                   (arc-crew--get session :expected))))
+        (arc-crew--put session :expected expected)
         (unless (seq-find (lambda (item)
                             (and (equal (plist-get item :state) "ACTIVE")
-                                 (not (assoc (plist-get item :id) arc-crew--expected))))
+                                 (not (assoc (plist-get item :id) expected))))
                           owned)
-          (seq-find (lambda (entry) (and (cdr entry) (>= (cdr entry) arc-crew-ack-turns)))
-                    arc-crew--expected))))))
+          (seq-find late expected))))))
 
 (defun arc-crew--working-item (root member)
   "MEMBER's ACTIVE item in ROOT's queue that was touched last, or nil."
@@ -426,34 +422,29 @@ the next untouched.  Forgets items that closed or changed owner."
                     (seq-filter (lambda (item) (equal (plist-get item :state) "ACTIVE"))
                                 (arc-crew-queue-list root member)))))
 
-(defun arc-crew--permission-answered (buffer data)
-  "Log the permission answered in BUFFER, described by event DATA.
+(defun arc-crew--permission-answered (session entry)
+  "Log SESSION's permission ENTRY, which has just been answered.
 See `arc-crew-log-permissions'."
   (when arc-crew-log-permissions
-    (with-current-buffer buffer
-      (when-let* ((member arc-crew--member)
-                  (root arc-crew--root)
-                  (item (arc-crew--working-item root member)))
-        (let ((call (map-nested-elt (bound-and-true-p agent-shell--state)
-                                    (list :tool-calls (map-elt data :tool-call-id)))))
-          (arc-crew-queue-record-permission
-           root (plist-get item :id) member
-           (or (map-elt call :title) (map-elt call :kind))
-           (if (map-elt data :cancelled) "cancelled" (map-elt data :option-id))))))))
+    (when-let* ((member (arc-crew--get session :member))
+                (root (arc-crew--get session :root))
+                (item (arc-crew--working-item root member)))
+      (arc-crew-queue-record-permission
+       root (plist-get item :id) member
+       (plist-get entry :title) (format "%s" (plist-get entry :answer))))))
 
-(defun arc-crew--held (buffer)
-  "How many messages BUFFER's member has waiting: the crew's and agent-shell's."
-  (with-current-buffer buffer
-    (+ (length arc-crew--pending)
-       (length (map-elt (bound-and-true-p agent-shell--state) :pending-prompts)))))
+(defun arc-crew--held (session)
+  "How many messages SESSION's member has waiting: the crew's and the session's."
+  (+ (length (arc-crew--get session :pending))
+     (length (arc-session-queue session))))
 
 ;;; Stuck members
 
 (defcustom arc-crew-stall-minutes 10
   "Minutes a member may read busy with no activity before it counts as stuck.
-A turn whose end never reaches the buffer leaves it busy forever, and every
-nudge sent to it waits behind that turn.  Seen 2026-09-30: a gate held two
-of the human's decisions for an hour behind a turn that had ended."
+A turn whose end never arrives leaves it busy forever, and every nudge
+sent to it waits behind that turn.  Seen 2026-09-30: a gate held two of
+the human's decisions for an hour behind a turn that had ended."
   :type 'number
   :group 'arc-crew)
 
@@ -466,10 +457,10 @@ of the human's decisions for an hour behind a turn that had ended."
 
 (defun arc-crew--limit-reset (tail &optional now)
   "The reset time in TAIL's last usage-limit error, or nil when TAIL has none.
-TAIL is the end of a member's buffer.  Only the LAST error counts, and only
-when nothing but the prompt follows it: a session that has run since is not
-limited.  The time is today's at NOW (default: the current time), so a reset
-earlier today is in the past."
+TAIL is the end of a member's output.  Only the LAST error counts, and
+only when nothing but the prompt follows it: a session that has run
+since is not limited.  The time is today's at NOW (default: the current
+time), so a reset earlier today is in the past."
   (let ((start nil) (pos 0))
     (while (string-match arc-crew--limit-re tail pos)
       (setq start (match-beginning 0) pos (match-end 0)))
@@ -488,72 +479,65 @@ earlier today is in the past."
                            nil -1 (nth 8 d)))))))
 
 (defvar arc-crew--limit-nudged nil
-  "Alist of (BUFFER . TIME): when a limited member was last told to resume.")
+  "Alist of (SESSION-ID . TIME): when a limited member was last told to resume.")
 
-(defun arc-crew--limited (buffer)
-  "Non-nil when BUFFER's session stopped at a usage limit that has since reset."
-  (with-current-buffer buffer
-    (let ((reset (arc-crew--limit-reset
-                  (buffer-substring-no-properties (max (point-min) (- (point-max) 600))
-                                                  (point-max)))))
-      (and reset (time-less-p reset nil) reset))))
+(defun arc-crew--limited (session)
+  "Non-nil when SESSION stopped at a usage limit that has since reset.
+The error is the agent's last answer, or the notice of its failed
+prompt, and counts only while nobody has said anything since."
+  (when-let* ((entry (seq-find (lambda (e) (memq (plist-get e :type) '(user agent notice)))
+                               (reverse (arc-session-entries session))))
+              ((memq (plist-get entry :type) '(agent notice)))
+              (reset (arc-crew--limit-reset (or (plist-get entry :text) ""))))
+    (and (time-less-p reset nil) reset)))
 
-(defun arc-crew--member-stuck (buffer)
-  "Why the member session in BUFFER is stuck, or nil when it is not.
-Three ways: busy with no activity for `arc-crew-stall-minutes';
-idle with prompts still queued -- agent-shell pauses its queue after an
-interrupt, and nothing resumes it; or idle after a usage-limit error whose
-reset time has passed -- the turn was cut off and nothing restarts it, as on
+(defun arc-crew--member-stuck (session)
+  "Why the member SESSION is stuck, or nil when it is not.
+Two ways that recovery handles: busy with no activity for
+`arc-crew-stall-minutes'; or idle after a usage-limit error whose reset
+time has passed -- the turn was cut off and nothing restarts it, as on
 2026-10-01, when the whole crew sat idle for 40 minutes after the reset.
 Two more need no recovery, only the human: a turn ended and its crew MCP
 program was never heard from, so it has no crew tools; or it left an item
 it was told about untouched (see `arc-crew--unacted').
 Never signals."
   (condition-case nil
-      (with-current-buffer buffer
-        (let* ((state (bound-and-true-p agent-shell--state))
-               (last (map-elt state :last-activity-time))
-               (quiet (and last (/ (float-time (time-subtract nil last)) 60.0)))
-               (held (arc-crew--held buffer))
-               (waiting (if (> held 0)
-                            (format " (%d message%s waiting)" held (if (= held 1) "" "s"))
-                          "")))
-          (cond
-           ((and (not (shell-maker-busy)) (arc-crew--limited buffer))
-            "stopped at a usage limit that has since reset; tell it to resume")
-           ((and (shell-maker-busy) quiet (>= quiet arc-crew-stall-minutes))
-            (format "busy with no activity for %d min%s; interrupt it with C-c C-c"
-                    (round quiet) waiting))
-           ((and (not (shell-maker-busy)) (> (length (map-elt state :pending-prompts)) 0)
-                 quiet (>= quiet 1))
-            (format "idle with %d queued message%s that are not being sent; \
-M-x agent-shell-prompt-queue-resume in its buffer"
-                    (length (map-elt state :pending-prompts))
-                    (if (= (length (map-elt state :pending-prompts)) 1) "" "s")))
-           ((and (not (shell-maker-busy)) arc-crew--ready (not arc-crew--heard)
-                 (> arc-crew--turns 0))
-            "its crew tools never answered: no crew_* call or tool list from its MCP program \
+      (let* ((busy (arc-crew--busy-p session))
+             (last (arc-crew--get session :last-activity))
+             (quiet (and last (/ (float-time (time-subtract nil last)) 60.0)))
+             (held (arc-crew--held session))
+             (waiting (if (> held 0)
+                          (format " (%d message%s waiting)" held (if (= held 1) "" "s"))
+                        "")))
+        (cond
+         ((and (not busy) (arc-crew--limited session))
+          "stopped at a usage limit that has since reset; tell it to resume")
+         ((and busy quiet (>= quiet arc-crew-stall-minutes))
+          (format "busy with no activity for %d min%s; cancel its turn with C-c C-k in its session"
+                  (round quiet) waiting))
+         ((and (not busy) (not (arc-crew--get session :heard))
+               (> (or (arc-crew--get session :turns) 0) 0))
+          "its crew tools never answered: no crew_* call or tool list from its MCP program \
 since it started; check its MCP servers, then restart it")
-           ((and (not (shell-maker-busy)) (zerop held))
-            (when-let* ((late (arc-crew--unacted buffer)))
-              (format "has not touched item %s in %d turn%s since it was told about it"
-                      (car late) (cdr late) (if (= (cdr late) 1) "" "s")))))))
+         ((and (not busy) (zerop held))
+          (when-let* ((late (arc-crew--unacted session)))
+            (format "has not touched item %s in %d turn%s since it was told about it"
+                    (car late) (cdr late) (if (= (cdr late) 1) "" "s"))))))
     (error nil)))
 
 (defvar arc-crew--watch-timer nil
   "The timer `arc-crew-watch-mode' runs.")
 
 (defvar arc-crew--warned nil
-  "Member buffers already warned about for their current stuck episode.")
+  "Ids of member sessions already warned about for their current stuck episode.")
 
 (defcustom arc-crew-auto-recover nil
   "When non-nil, `arc-crew-watch-mode' recovers a stuck member itself.
 Only a member with messages waiting: one that reads busy and silent past
-`arc-crew-stall-minutes' is interrupted, and one left idle with a
-paused queue has the queue resumed.  A member waiting at a permission
-prompt is never touched, because an interrupt rejects the prompt.  It can
-still interrupt a member genuinely silent in a long step, which is why it
-needs messages waiting and why it is off by default."
+`arc-crew-stall-minutes' has its turn cancelled.  A member waiting at a
+permission prompt is never touched, because a cancel denies the prompt.
+It can still cancel a member genuinely silent in a long step, which is
+why it needs messages waiting and why it is off by default."
   :type 'boolean
   :group 'arc-crew)
 
@@ -564,74 +548,74 @@ needs messages waiting and why it is off by default."
   "Sent to a member that recovery interrupted.
 Without it, a member can take an interrupted commit or test run as done.")
 
-(defun arc-crew--recover (buffer)
-  "Unstick the member session in BUFFER; return what was done, or nil."
-  (with-current-buffer buffer
-    (let ((held (arc-crew--held buffer))
-          (queued (length (map-elt agent-shell--state :pending-prompts)))
-          (nudged (alist-get buffer arc-crew--limit-nudged)))
-      (cond
-       ;; Cut off by a usage limit: no queue to resume, so say so. At most
-       ;; every 30 minutes, because a limit that is still on (a weekly one
-       ;; read as today's time) answers the nudge with the same error.
-       ((and (not (shell-maker-busy)) (arc-crew--limited buffer))
-        (unless (and nudged (< (float-time (time-subtract nil nudged)) 1800))
-          (setf (alist-get buffer arc-crew--limit-nudged) (current-time))
-          (arc-crew--deliver
-           buffer (concat "The usage limit that stopped your last turn has reset. Resume: "
-                          "check your open items and carry on from where you stopped, "
-                          "re-running anything that was cut off."))
-          "told it to resume"))
-       ((zerop held) nil)
-       ((eq (condition-case nil (agent-shell-status :shell-buffer buffer) (error nil)) 'blocked)
-        nil)
-       ((shell-maker-busy)
-        (agent-shell-interrupt t)
-        ;; Held with the rest, so it arrives with them when the turn ends.
-        (arc-crew--deliver buffer arc-crew--interrupted-text)
-        "interrupted it; its queue resumes on the next check")
-       ((> queued 0)
-        (agent-shell-prompt-queue-resume)
-        (format "resumed its queue (%d message%s)" queued (if (= queued 1) "" "s")))
-       (t
-        (arc-crew--flush buffer)
-        (format "delivered %d held message%s" held (if (= held 1) "" "s")))))))
+(defun arc-crew--recover (session)
+  "Unstick the member SESSION; return what was done, or nil."
+  (let* ((held (arc-crew--held session))
+         (id (arc-session-id session))
+         (nudged (alist-get id arc-crew--limit-nudged nil nil #'equal)))
+    (cond
+     ;; Cut off by a usage limit: nothing to resume, so say so.  At most
+     ;; every 30 minutes, because a limit that is still on (a weekly one
+     ;; read as today's time) answers the nudge with the same error.
+     ((and (not (arc-crew--busy-p session)) (arc-crew--limited session))
+      (unless (and nudged (< (float-time (time-subtract nil nudged)) 1800))
+        (setf (alist-get id arc-crew--limit-nudged nil nil #'equal) (current-time))
+        (arc-crew--deliver
+         session (concat "The usage limit that stopped your last turn has reset. Resume: "
+                         "check your open items and carry on from where you stopped, "
+                         "re-running anything that was cut off."))
+        "told it to resume"))
+     ((zerop held) nil)
+     ((eq (arc-session-status session) 'needs-you) nil)
+     ((eq (arc-session-status session) 'working)
+      ;; `arc-session-cancel' drops the session's own queue, so it moves
+      ;; to the crew's first and nothing waiting is lost.
+      (arc-crew--put session :pending (append (arc-session-queue session)
+                                              (arc-crew--get session :pending)))
+      (arc-session-cancel session)
+      ;; Held with the rest, so it arrives with them when the turn ends.
+      (arc-crew--deliver session arc-crew--interrupted-text)
+      "cancelled its turn; what it holds goes when the turn ends")
+     (t
+      (arc-crew--flush session)
+      (format "delivered %d held message%s" held (if (= held 1) "" "s"))))))
 
 (defun arc-crew--say (text)
   "Tell the human TEXT where they will see it: a warning and the echo area."
   (display-warning 'arc-crew text :warning)
   (message "%s" text))
 
-(defun arc-crew--deliver-stranded (buffer)
-  "Deliver BUFFER's held nudges if it is ready, idle and its input is empty.
-The backstop for a turn end that never reached the buffer."
-  (when (and (buffer-local-value 'arc-crew--pending buffer)
-             (buffer-local-value 'arc-crew--ready buffer)
-             (not (with-current-buffer buffer (shell-maker-busy)))
-             (arc-crew--input-empty-p buffer))
-    (arc-crew--flush buffer)))
+(defun arc-crew--deliver-stranded (session)
+  "Deliver SESSION's held nudges if it is idle.
+The backstop for a turn end the crew missed."
+  (when (and (arc-crew--get session :pending)
+             (eq (arc-session-status session) 'idle))
+    (arc-crew--flush session)))
 
 (defun arc-crew--watch ()
   "Warn once about each member that has become stuck, recovering it if allowed.
 First delivers nudges held by an idle member whose turn end was missed."
-  (dolist (buffer (buffer-list))
-    (when (buffer-local-value 'arc-crew--member buffer)
-      (condition-case nil (arc-crew--deliver-stranded buffer) (error nil))
-      (let ((why (arc-crew--member-stuck buffer))
-            (name (buffer-local-value 'arc-crew--member buffer)))
+  (let ((sessions (arc-crew--member-sessions)))
+    (dolist (session sessions)
+      (condition-case nil (arc-crew--deliver-stranded session) (error nil))
+      (let ((why (arc-crew--member-stuck session))
+            (id (arc-session-id session))
+            (name (arc-crew--get session :member)))
         (cond
          (why
           (let ((done (and arc-crew-auto-recover
-                           (condition-case err (arc-crew--recover buffer)
+                           (condition-case err (arc-crew--recover session)
                              (error (format "recovery failed: %s" (error-message-string err)))))))
             (cond
              (done (arc-crew--say (format "%s was stuck (%s); %s" name why done)))
-             ((not (memq buffer arc-crew--warned))
-              (push buffer arc-crew--warned)
+             ((not (member id arc-crew--warned))
+              (push id arc-crew--warned)
               (arc-crew--say (format "%s looks stuck: %s" name why))))))
          (t
-          (setq arc-crew--warned (delq buffer arc-crew--warned)))))))
-  (setq arc-crew--warned (seq-filter #'buffer-live-p arc-crew--warned))
+          (setq arc-crew--warned (delete id arc-crew--warned))))))
+    (setq arc-crew--warned
+          (seq-filter (lambda (id) (seq-find (lambda (s) (equal (arc-session-id s) id)) sessions))
+                      arc-crew--warned)))
   (arc-crew--archive-daily))
 
 ;;;###autoload
@@ -651,74 +635,61 @@ Also archives each running crew's long-closed items once a day; see
 (defun arc-crew--notify (member root text &optional urgent)
   "Tell crew MEMBER of the project at ROOT TEXT if its session is running.
 URGENT is as for `arc-crew--deliver'."
-  (when-let* ((buffer (arc-crew--member-buffer member root)))
-    (arc-crew--deliver buffer text urgent)))
+  (when-let* ((session (arc-crew-member-session member root)))
+    (arc-crew--deliver session text urgent)))
 
-(defun arc-crew--adopt (buffer member role root &optional brief)
-  "Make BUFFER crew MEMBER in ROOT.
-Once the session is ready, send ROLE's brief -- unless ROLE is nil, as
-for a restarted session that already has its conversation -- then any
-nudges that arrived meanwhile.  BRIEF overrides ROLE's brief."
-  (with-current-buffer buffer
-    ;; Never `rename-buffer' here: shell-maker finds the session's process
-    ;; by the buffer's ORIGINAL name, so a renamed shell silently stops
-    ;; submitting.  The name comes from `--start-new-session' instead.
-    (setq arc-crew--member member
-          arc-crew--root (arc-crew--normal-root root)
-          arc-crew--ready nil
-          ;; A new session starts a new MCP program, to be heard from anew.
-          arc-crew--heard nil
-          arc-crew--turns 0
-          arc-crew--expected nil))
-  (let ((sent nil))
-    (agent-shell-subscribe-to
-     ;; Not `prompt-ready': agent-shell emits that BEFORE it sets the model,
-     ;; session mode and config options, and a prompt submitted in between
-     ;; is lost while the shell stays busy.  `init-finished' ends startup.
-     :shell-buffer buffer :event 'init-finished
-     :on-event (lambda (_event)
-                 (unless sent
-                   (setq sent t)
-                   (with-current-buffer buffer (setq arc-crew--ready t))
-                   (when role
-                     (arc-crew--send buffer (arc-crew--intro role member root brief)))
-                   (arc-crew--flush buffer))))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'turn-complete
-     ;; Not inside the event: the refresh kills this buffer, and the
-     ;; session may still read busy until the event has run.
-     :on-event (lambda (_event) (run-at-time 0 nil #'arc-crew--turn-ended buffer)))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'input-submitted
-     :on-event (lambda (_event) (arc-crew--input-submitted buffer)))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'permission-response
-     :on-event (lambda (event)
-                 (condition-case err
-                     (arc-crew--permission-answered buffer (map-elt event :data))
-                   (error (message "arc-crew: permission not logged: %s"
-                                   (error-message-string err))))))
-    (dolist (event '(input-submitted turn-complete permission-request permission-response))
-      (agent-shell-subscribe-to
-       :shell-buffer buffer :event event
-       :on-event (lambda (_event)
-                   (condition-case nil
-                       (run-hook-with-args 'arc-crew-session-changed-hook root)
-                     (error nil)))))))
+;;; Session events
+
+(defun arc-crew--session-changed (root)
+  "Run `arc-crew-session-changed-hook' with ROOT.  Never signals."
+  (condition-case nil
+      (run-hook-with-args 'arc-crew-session-changed-hook root)
+    (error nil)))
+
+(defun arc-crew--on-event (session event entry)
+  "Hook function: follow member SESSION through EVENT with ENTRY.
+The first `idle' ends startup and sends the intro; each later one ends a
+turn.  An urgent nudge held at a permission prompt is steered in once
+the turn runs again.  Every entry added or changed is activity, a user
+entry is input submitted, and an answered permission is logged."
+  (when (gethash (arc-session-id session) arc-crew--members)
+    (let ((root (arc-crew--get session :root)))
+      (condition-case err
+          (pcase event
+            ((or 'entry-added 'entry-updated)
+             (arc-crew--put session :last-activity (current-time))
+             (pcase (plist-get entry :type)
+               ('user (when (eq event 'entry-added) (arc-crew--input-submitted session)))
+               ('permission (when (and (eq event 'entry-updated) (plist-get entry :answer))
+                              (arc-crew--permission-answered session entry)))))
+            ('status-changed
+             (pcase (arc-session-status session)
+               ('idle (if (arc-session-last-entry session 'user)
+                          (arc-crew--turn-ended session)
+                        (arc-crew--introduce session)))
+               ('working (arc-crew--steer-held session)))
+             (arc-crew--session-changed root))
+            ('ended
+             (remhash (arc-session-id session) arc-crew--members)
+             (arc-crew--session-changed root)))
+        (error (message "arc-crew: %s: %s" (arc-session-title session)
+                        (error-message-string err)))))))
+
+(add-hook 'arc-session-events-functions #'arc-crew--on-event)
 
 (defun arc-crew--running-roots ()
   "Return the roots of every crew with a running member, most recent first."
-  (delete-dups
-   (delq nil (mapcar (lambda (buffer) (buffer-local-value 'arc-crew--root buffer))
-                     (seq-filter (lambda (buffer) (buffer-local-value 'arc-crew--member buffer))
-                                 (buffer-list))))))
+  (delete-dups (mapcar (lambda (session) (arc-crew--get session :root))
+                       (arc-crew--member-sessions))))
 
 (defun arc-crew--read-root (prompt)
   "Return a crew root, asking with PROMPT only when it is not obvious.
-Inside a member's session, its crew; with one crew running, that one;
-with several, a choice among them; with none, a directory."
-  (let ((roots (arc-crew--running-roots)))
-    (cond (arc-crew--root arc-crew--root)
+Inside a member's session buffer, its crew; with one crew running, that
+one; with several, a choice among them; with none, a directory."
+  (let ((here (seq-find (lambda (session) (eq (arc-chat-buffer session) (current-buffer)))
+                        (arc-crew--member-sessions)))
+        (roots (arc-crew--running-roots)))
+    (cond (here (arc-crew--get here :root))
           ((null roots) (read-directory-name prompt (arc-crew--default-root)))
           ((null (cdr roots)) (car roots))
           (t (completing-read prompt roots nil t nil nil (car roots))))))
@@ -728,28 +699,38 @@ with several, a choice among them; with none, a directory."
   (if-let* ((project (project-current))) (project-root project) default-directory))
 
 (cl-defun arc-crew--start-member (root role &key name directory brief socket fresh)
-  "Start crew member NAME (default ROLE) of ROOT's crew and return its buffer.
+  "Start crew member NAME (default ROLE) of ROOT's crew and return its session.
 The session runs in DIRECTORY (default ROOT) but acts on ROOT's queue.
 BRIEF overrides ROLE's brief.  SOCKET is the Emacs server to reach.
 FRESH non-nil gives the member a new session after each item it closes;
-see `arc-crew--maybe-refresh'.  Returns nil when the member is
-already running."
-  (let ((member (arc-crew-member-name (or name role) root)))
-    (if (arc-crew--member-buffer member root)
+see `arc-crew--maybe-refresh'.  Nudges a failed session of the member
+was holding go to the new one.  Returns nil when the member is already
+running."
+  (let* ((root (arc-crew--normal-root root))
+         (member (arc-crew-member-name (or name role) root)))
+    (if (arc-crew-member-session member root)
         (progn (message "%s is already running" member) nil)
-      (let ((buffer (arc-crew--start-new-session
-                     (arc-crew--normal-root (or directory root))
-                     (arc-crew--session-config role root socket name))))
-        (arc-crew--adopt buffer member role root brief)
-        (with-current-buffer buffer
-          (setq arc-crew--spec (list :role role :name name :directory directory
-                                             :brief brief :socket socket :fresh fresh)))
-        buffer))))
+      (let* ((held (arc-crew--take-dead-pending member root))
+             (plist (arc-crew--role role))
+             (session (arc-session-create
+                       (arc-session-make-backend
+                        (or (plist-get plist :backend) arc-session-default-backend))
+                       (arc-crew--normal-root (or directory root))
+                       member)))
+        (puthash (arc-session-id session)
+                 (list :member member :root root
+                       :spec (list :role role :name name :directory directory
+                                   :brief brief :socket socket :fresh fresh)
+                       :pending held :urgent nil :refresh nil :heard nil :turns 0
+                       :expected nil :cost-baseline 0 :last-activity (current-time))
+                 arc-crew--members)
+        (setf (arc-session-mcp-servers session)
+              (append arc-session-mcp-servers (list (arc-crew--mcp-server member root socket))))
+        (setf (arc-session-model session) (plist-get plist :model))
+        (arc-backend-start (arc-session-backend session) session)
+        session))))
 
 ;;; A fresh context per item
-
-(defvar-local arc-crew--cost-baseline 0
-  "The session's cost when this member last closed an item.")
 
 (defun arc-crew--brief-fingerprint (spec)
   "A short fingerprint of the brief and protocol a member with SPEC is given.
@@ -767,24 +748,24 @@ Records on ID what the member's session spent since its last close (see
 `arc-crew-queue-record-usage') and which brief and model did the
 work (see `arc-crew-queue-record-run'), then marks the member due
 a fresh context (see `arc-crew--fresh-due')."
-  (when-let* ((buffer (arc-crew--member-buffer member root)))
-    (with-current-buffer buffer
-      (let* ((state (bound-and-true-p agent-shell--state))
-             (usage (map-elt state :usage))
-             (cost (or (map-elt usage :cost-amount) 0))
-             (spent (max 0 (- cost arc-crew--cost-baseline))))
-        (setq arc-crew--cost-baseline cost)
-        (when (> spent 0)
-          (condition-case err
-              (arc-crew-queue-record-usage root id spent (map-elt usage :context-used))
-            (error (message "arc-crew: usage for %s not recorded: %s"
-                            id (error-message-string err)))))
+  (when-let* ((session (arc-crew-member-session member root)))
+    ;; The agent's last `usage_update': `used' is the context in tokens,
+    ;; `cost' (:amount :currency) the session's cost so far.
+    (let* ((usage (arc-session-usage session))
+           (cost (or (plist-get (plist-get usage :cost) :amount) 0))
+           (spent (max 0 (- cost (or (arc-crew--get session :cost-baseline) 0)))))
+      (arc-crew--put session :cost-baseline cost)
+      (when (> spent 0)
         (condition-case err
-            (arc-crew-queue-record-run
-             root id (arc-crew--brief-fingerprint arc-crew--spec)
-             (map-nested-elt state '(:session :model-id)))
-          (error (message "arc-crew: brief and model for %s not recorded: %s"
-                          id (error-message-string err)))))))
+            (arc-crew-queue-record-usage root id spent (plist-get usage :used))
+          (error (message "arc-crew: usage for %s not recorded: %s"
+                          id (error-message-string err)))))
+      (condition-case err
+          (arc-crew-queue-record-run
+           root id (arc-crew--brief-fingerprint (arc-crew--get session :spec))
+           (arc-session-model session))
+        (error (message "arc-crew: brief and model for %s not recorded: %s"
+                        id (error-message-string err))))))
   (arc-crew--fresh-due member root))
 
 (defun arc-crew--fresh-due (member root)
@@ -793,47 +774,46 @@ A member started with :fresh-per-item gets a new session once its turn
 ends.  Every call re-reads the whole session, so a member that has done
 twenty items carries all twenty into the twenty-first: on 2026-10-07 the
 pearl crew re-read 1.47 billion tokens, at 258k to 814k per call."
-  (when-let* ((buffer (arc-crew--member-buffer member root))
-              ((plist-get (buffer-local-value 'arc-crew--spec buffer) :fresh)))
-    (with-current-buffer buffer (setq arc-crew--refresh t))))
+  (when-let* ((session (arc-crew-member-session member root))
+              ((plist-get (arc-crew--get session :spec) :fresh)))
+    (arc-crew--put session :refresh t)))
 
-(defun arc-crew--refresh-blocker (buffer)
-  "Why BUFFER cannot be given a fresh session now, or nil when it can.
+(defun arc-crew--refresh-blocker (session)
+  "Why SESSION cannot be given a fresh session now, or nil when it can.
 Never while it works, waits at a permission prompt, holds a human's draft
-or has messages queued in agent-shell, which a new session would lose."
-  (with-current-buffer buffer
-    (cond ((shell-maker-busy) "busy")
-          ((eq (condition-case nil (agent-shell-status :shell-buffer buffer) (error nil)) 'blocked)
-           "at a permission prompt")
-          ((not (arc-crew--input-empty-p buffer)) "a draft in its input")
-          ((> (length (map-elt agent-shell--state :pending-prompts)) 0) "queued messages"))))
+in its session buffer or has prompts queued, which a new session would
+lose."
+  (pcase (arc-session-status session)
+    ('needs-you "at a permission prompt")
+    ((or 'starting 'working) "busy")
+    (_ (cond ((arc-chat-draft-p session) "a draft in its input")
+             ((arc-session-queue session) "queued messages")))))
 
-(defun arc-crew--maybe-refresh (buffer)
-  "Give BUFFER's member a new session if it is due one and nothing blocks it.
+(defun arc-crew--maybe-refresh (session)
+  "Give SESSION's member a new session if it is due one and nothing blocks it.
 The new session gets the brief and, through `arc-crew--intro', the
 items the member still owns with their checkpoints: Pi's reset to a
-handoff note.  Nudges BUFFER was holding move to the new session.  When
-something blocks it, it stays due and the next turn end tries again."
-  (when (and (buffer-live-p buffer)
-             (buffer-local-value 'arc-crew--refresh buffer)
-             (not (arc-crew--refresh-blocker buffer)))
-    (let ((spec (buffer-local-value 'arc-crew--spec buffer))
-          (root (buffer-local-value 'arc-crew--root buffer))
-          (held (buffer-local-value 'arc-crew--pending buffer))
-          (kill-buffer-query-functions nil))
-      (with-current-buffer buffer (set-buffer-modified-p nil))
-      (kill-buffer buffer)
+handoff note.  Nudges SESSION was holding move to the new session.  When
+something blocks it, it stays due and the next turn end tries again.
+Returns the new session, or nil."
+  (when (and (arc-crew--get session :refresh)
+             (arc-crew--live-p session)
+             (not (arc-crew--refresh-blocker session)))
+    (let ((spec (arc-crew--get session :spec))
+          (root (arc-crew--get session :root))
+          (held (arc-crew--get session :pending)))
+      (arc-session-end session)
       (when-let* ((new (arc-crew--start-member
                         root (plist-get spec :role)
                         :name (plist-get spec :name) :directory (plist-get spec :directory)
                         :brief (plist-get spec :brief) :socket (plist-get spec :socket)
                         :fresh t)))
-        (with-current-buffer new (setq arc-crew--pending held))
+        (arc-crew--put new :pending held)
         new))))
 
 ;;;###autoload
 (defun arc-crew-start (root roles)
-  "Start crew ROLES as agent-shell sessions in the directory ROOT.
+  "Start crew ROLES as ARC sessions in the directory ROOT; return the sessions.
 Interactively, read ROOT and a comma-separated list of ROLES."
   (interactive
    (list (read-directory-name "Crew for directory: " (arc-crew--default-root))
@@ -871,26 +851,17 @@ See `arc-crew-queue-archive'.  The board still shows them."
 
 ;;; Stopping a crew
 
-(defun arc-crew--member-buffers (root)
-  "Every running member session of ROOT's crew."
-  (let ((root (arc-crew--normal-root root)))
-    (seq-filter (lambda (buffer)
-                  (and (buffer-local-value 'arc-crew--member buffer)
-                       (equal (buffer-local-value 'arc-crew--root buffer) root)))
-                (buffer-list))))
-
 (defun arc-crew--stop-blockers (root)
   "Why stopping ROOT's crew now would lose work, as a list of strings.
 A member mid-turn, at a permission prompt or holding queued messages loses
 them; an item still ACTIVE loses the session that was doing it."
   (let (reasons)
-    (dolist (buffer (arc-crew--member-buffers root))
-      (let ((name (buffer-local-value 'arc-crew--member buffer))
-            (held (arc-crew--held buffer)))
-        (with-current-buffer buffer
-          (cond ((eq (condition-case nil (agent-shell-status :shell-buffer buffer) (error nil)) 'blocked)
-                 (push (format "%s is at a permission prompt" name) reasons))
-                ((shell-maker-busy) (push (format "%s is working" name) reasons))))
+    (dolist (session (arc-crew--member-sessions root))
+      (let ((name (arc-crew--get session :member))
+            (held (arc-crew--held session)))
+        (pcase (arc-session-status session)
+          ('needs-you (push (format "%s is at a permission prompt" name) reasons))
+          ('working (push (format "%s is working" name) reasons)))
         (when (> held 0)
           (push (format "%s has %d queued message%s" name held (if (= held 1) "" "s")) reasons))))
     (dolist (item (arc-crew-queue-list root))
@@ -901,24 +872,22 @@ them; an item still ACTIVE loses the session that was doing it."
 
 ;;;###autoload
 (defun arc-crew-stop (root &optional force)
-  "Stop every member session of the crew at ROOT; return how many stopped.
+  "End every member session of the crew at ROOT; return how many ended.
 Refuses while stopping would lose work -- a member working, at a prompt or
 holding messages, or an item still ACTIVE -- and says which.  FORCE, the
 prefix argument, stops anyway.  The queue is untouched: a restarted crew
-picks up where its items say."
+picks up where its items say.  The ended sessions stay listed, and
+searchable, like any past session."
   (interactive (list (arc-crew--read-root "Stop crew: ") current-prefix-arg))
   (let ((blockers (arc-crew--stop-blockers root))
-        (buffers (arc-crew--member-buffers root)))
+        (sessions (arc-crew--member-sessions root)))
     (when (and blockers (not force))
       (user-error "Not stopping the crew: %s (C-u to stop anyway)" (string-join blockers "; ")))
-    (let ((kill-buffer-query-functions nil))
-      (dolist (buffer buffers)
-        (with-current-buffer buffer (set-buffer-modified-p nil))
-        (kill-buffer buffer)))
-    (run-hook-with-args 'arc-crew-session-changed-hook (arc-crew--normal-root root))
+    (mapc #'arc-session-end sessions)
+    (arc-crew--session-changed (arc-crew--normal-root root))
     (when (called-interactively-p 'interactive)
-      (message "Stopped %d crew member%s" (length buffers) (if (= (length buffers) 1) "" "s")))
-    (length buffers)))
+      (message "Stopped %d crew member%s" (length sessions) (if (= (length sessions) 1) "" "s")))
+    (length sessions)))
 
 ;;;###autoload
 (defun arc-crew-restart-profile (name &optional force)
@@ -941,7 +910,7 @@ unless FORCE (the prefix argument)."
   "Start every member of crew profile NAME that is not already running.
 See `arc-crew-profiles'.  The whole profile is checked first:
 a missing directory, a missing or unreadable brief, or a member name
-used twice starts nothing."
+used twice starts nothing.  Returns the sessions started."
   (interactive
    (list (completing-read "Crew profile: " (mapcar #'car arc-crew-profiles) nil t)))
   (let* ((profile (or (assoc name arc-crew-profiles)
@@ -980,59 +949,12 @@ used twice starts nothing."
                                     (plist-get (cdr profile) :fresh-per-item))))
                         specs)))))
 
-(defun arc-crew--start-new-session (directory config)
-  "Start a NEW agent-shell session with CONFIG in DIRECTORY; return its buffer.
-Bound from a temporary buffer: a caller in an agent-shell buffer has its
-own buffer-local `agent-shell-session-strategy', which a plain `let'
-would bind instead, leaving the new session to ask which session to
-resume.  The buffer is named after the member when it is created."
-  (with-temp-buffer
-    (let ((default-directory directory)
-          (agent-shell-session-strategy 'new)
-          (arc-crew--starting t)
-          ;; Name the buffer exactly after the member (the config's
-          ;; :buffer-name) at creation; it must never be renamed later.
-          (agent-shell-buffer-name-format (lambda (agent-name _project) agent-name)))
-      ;; agent-shell shows a new session in the selected window before
-      ;; returning; a member starting, or refreshed after every item,
-      ;; must not take over the window the human is typing in.
-      (save-window-excursion (agent-shell-start :config config)))))
-
-(defun arc-crew--config-identity ()
-  "Return (MEMBER . ROOT) from this buffer's crew MCP server, or nil."
-  (when-let* ((servers (map-nested-elt (bound-and-true-p agent-shell--state)
-                                       '(:agent-config :mcp-servers)))
-              (crew (seq-find (lambda (s) (equal (alist-get 'name s) "arc-crew"))
-                              (append servers nil)))
-              (env (alist-get 'env crew))
-              (value (lambda (name) (alist-get 'value (seq-find (lambda (e) (equal (alist-get 'name e) name))
-                                                               (append env nil)))))
-              (member (funcall value "CREW_AGENT"))
-              (root (funcall value "CREW_PROJECT")))
-    (cons member root)))
-
-(defun arc-crew--maybe-adopt ()
-  "Track a session that carries a crew identity but was not started by crew.
-agent-shell's restart and fork reuse a member's config.  A restart,
-where nobody else holds the identity, is adopted again; a fork, made
-while the member is still running, is left untracked, so there is
-never a second owner."
-  (unless (or arc-crew--starting arc-crew--member)
-    (when-let* ((identity (arc-crew--config-identity)))
-      (let ((holder (arc-crew--member-buffer (car identity) (cdr identity))))
-        (if (and holder (not (eq holder (current-buffer))))
-            (message "arc-crew: %s is already running; this copy is not a crew member"
-                     (car identity))
-          (arc-crew--adopt (current-buffer) (car identity) nil (cdr identity)))))))
-
-(add-hook 'agent-shell-mode-hook #'arc-crew--maybe-adopt)
-
 (defun arc-crew--owner-candidates (root)
   "Return the members of ROOT's crew who can own an item, running ones first.
 The first is the default, so pressing RET never picks a member with no
 session."
   (let* ((members (remove "human" (arc-crew-members root)))
-         (running (seq-filter (lambda (m) (arc-crew--member-buffer m root)) members)))
+         (running (seq-filter (lambda (m) (arc-crew-member-session m root)) members)))
     (append running (seq-difference members running))))
 
 (defconst arc-crew--type-own "Type my own decision…"
