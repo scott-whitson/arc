@@ -121,16 +121,58 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
   (jsonrpc-async-request
    (arc-acp--get session :conn) "session/new"
    (list :cwd (arc-session-project session)
-         :mcpServers (vconcat (mapcar #'arc-acp--mcp-server arc-session-mcp-servers)))
+         :mcpServers (vconcat (mapcar #'arc-acp--mcp-server
+                                  (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
    :timeout arc-acp--startup-timeout
    :timeout-fn (arc-acp--startup-timeout-fn session "session/new")
    :error-fn (arc-acp--startup-error session "session/new")
    :success-fn
    (lambda (result)
      (setf (arc-session-backend-id session) (plist-get result :sessionId))
-     ;; Nothing is running, so this is a turn end that sets `idle' and
-     ;; sends any prompt queued while the session was starting.
-     (arc-session-turn-ended session nil))))
+     (let ((wanted (arc-session-model session))
+           (current (arc-acp--config-model result)))
+       (if (null wanted)
+           (progn (arc-acp--record-model session current)
+                  (arc-acp--ready session))
+         (arc-acp--set-model session wanted current))))))
+
+(defun arc-acp--ready (session)
+  "Free SESSION for prompts.
+Nothing is running, so this is a turn end that sets `idle' and sends any
+prompt queued while the session was starting."
+  (arc-session-turn-ended session nil))
+
+(defun arc-acp--config-model (result)
+  "Return the model's `currentValue' in RESULT's `configOptions', or nil."
+  (cl-some (lambda (o) (and (equal (plist-get o :id) "model") (plist-get o :currentValue)))
+           (plist-get result :configOptions)))
+
+(defun arc-acp--record-model (session model)
+  "Set SESSION's model to MODEL when that is non-nil and new, and say so."
+  (when (and model (not (equal model (arc-session-model session))))
+    (setf (arc-session-model session) model)
+    (arc-session-info-changed session)))
+
+(defun arc-acp--set-model (session wanted current)
+  "Ask the agent to switch SESSION to WANTED, then free the session.
+CURRENT is the model `session/new' reported.  A refusal is a notice: the
+session is usable on CURRENT."
+  (jsonrpc-async-request
+   (arc-acp--get session :conn) "session/set_config_option"
+   (list :sessionId (arc-session-backend-id session) :configId "model" :value wanted)
+   :timeout arc-acp--startup-timeout
+   :timeout-fn (lambda ()
+                 (arc-acp--notice session (format "The agent did not set model %s." wanted))
+                 (arc-acp--record-model session current)
+                 (arc-acp--ready session))
+   :error-fn (lambda (err)
+               (arc-acp--notice session (format "The agent refused model %s: %s" wanted
+                                                (plist-get err :message)))
+               (arc-acp--record-model session current)
+               (arc-acp--ready session))
+   :success-fn (lambda (result)
+                 (arc-acp--record-model session (or (arc-acp--config-model result) wanted))
+                 (arc-acp--ready session))))
 
 (cl-defmethod arc-backend-name ((backend arc-acp-backend))
   (arc-acp-backend-name backend))
@@ -235,7 +277,8 @@ live."
      (arc-acp--get session :conn) "session/load"
      (list :sessionId (arc-session-backend-id session)
            :cwd (arc-session-project session)
-           :mcpServers (vconcat (mapcar #'arc-acp--mcp-server arc-session-mcp-servers)))
+           :mcpServers (vconcat (mapcar #'arc-acp--mcp-server
+                                  (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
      :timeout arc-acp--startup-timeout
      :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
      :error-fn (arc-acp--startup-error session "session/load")
@@ -523,6 +566,9 @@ which is where a reader expects it."
          (arc-session-update-entry session (plist-get entry :id)
                                    (arc-acp--payload update))
        (arc-session-add-entry session (cons :type (cons 'plan (arc-acp--payload update))))))
+    ("usage_update"
+     (setf (arc-session-usage session) update)
+     (arc-session-info-changed session))
     ("available_commands_update" (arc-acp--put session :commands update))
     ("current_mode_update"
      (arc-acp--put session :mode update)

@@ -395,7 +395,7 @@ against arms cached from the code before it."
     (let ((backend (make-arc-test-backend)))
       (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "demo"))
                 ((symbol-function 'arc-session--choose-backend) (lambda (&rest _) "test"))
-                ((symbol-function 'arc-session--backend) (lambda (_) backend))
+                ((symbol-function 'arc-session-make-backend) (lambda (_) backend))
                 ((symbol-function 'pop-to-buffer) #'ignore))
         (arc-self-new)
         (let* ((session (arc-test-wait-until
@@ -630,7 +630,7 @@ in the worktree."
 Return the session once its proposal has a final verdict."
   (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "demo"))
             ((symbol-function 'arc-session--choose-backend) (lambda (&rest _) "test"))
-            ((symbol-function 'arc-session--backend) (lambda (_) (make-arc-test-backend)))
+            ((symbol-function 'arc-session-make-backend) (lambda (_) (make-arc-test-backend)))
             ((symbol-function 'pop-to-buffer) #'ignore))
     (arc-self-new))
   (let ((session (arc-test-wait-until (lambda () (car (arc-session-all))) 10)))

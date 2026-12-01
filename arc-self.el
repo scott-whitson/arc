@@ -86,7 +86,7 @@ With prefix argument ASK-BACKEND, choose the backend."
       (user-error "ARC is not loaded from a git checkout (%s); see the self-improvement section of the README"
                   repo))
     (let ((title (read-string "Change to ARC: "))
-          (backend (arc-session--backend (arc-session--choose-backend repo ask-backend)))
+          (backend (arc-session-make-backend (arc-session--choose-backend repo ask-backend)))
           (wt (arc-self--worktree-path)))
       (make-directory arc-self-worktree-directory t)
       (arc-loop--start

@@ -68,15 +68,19 @@
 ;; while ENTRIES are a replay in progress, which are not the session's own
 ;; and must not be appended.
 (cl-defstruct (arc-session (:constructor arc-session--make))
+  ;; MCP-SERVERS is a list of plists in the `arc-session-mcp-servers'
+  ;; format, nil meaning that defcustom.  MODEL is the agent's model id
+  ;; or nil, and USAGE the last `usage_update' payload.
   id backend backend-id project title status entries queue permissions state created
-  stale appended)
+  stale appended
+  mcp-servers model usage)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
 EVENT is `created', `entry-added', `entry-updated', `status-changed',
-`info-changed' or `ended'.  `info-changed' means a session's mode, commands
-or other display information changed and its status did not.  ENTRY is the
-entry for the two entry events and nil otherwise.
+`info-changed' or `ended'.  `info-changed' means a session's mode, commands,
+model, usage or other display information changed, and its status did not.
+ENTRY is the entry for the two entry events and nil otherwise.
 This is the only way other code learns of session changes.")
 
 (defvar arc-session--registry (make-hash-table :test #'equal)
@@ -105,6 +109,15 @@ speak ACP on its standard input and output."
 `arc-session-project-backends' overrides it per project."
   :type 'string
   :group 'arc)
+
+(declare-function make-arc-acp-backend "arc-acp")
+
+(defun arc-session-make-backend (name)
+  "Return the `arc-acp-backend' that `arc-session-backends' calls NAME."
+  (let ((cell (assoc name arc-session-backends)))
+    (unless cell
+      (user-error "No session backend named %s (see `arc-session-backends')" name))
+    (make-arc-acp-backend :name name :command (cdr cell))))
 
 (defvar arc-session-backend-resolver nil
   "Function from a backend name to a backend, used for stored sessions.

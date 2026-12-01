@@ -17,6 +17,8 @@
     (with-temp-file f (prin1 plist (current-buffer)))
     f))
 
+(defvar aac--setup nil "Function called with each new session before it starts.")
+
 (defun aac--start (scenario)
   "Start a session against the fake agent running SCENARIO, and return it."
   (let* ((backend (make-arc-acp-backend
@@ -24,6 +26,7 @@
                    :command (arc-test-fake-agent (aac--scenario scenario) aac--log)))
          (session (arc-session-create backend "/tmp" "t")))
     (push session aac--sessions)
+    (when aac--setup (funcall aac--setup session))
     (arc-backend-start backend session)
     session))
 
@@ -422,3 +425,100 @@ SECOND is that option's kind, or t for `reject_once'."
     (should-not (aac--buffers-of s))))
 
 ;;; test-arc-acp.el ends here
+
+;;;; Per-session MCP servers, model and usage
+
+(defun aac--new-params ()
+  "Return the params of the `session/new' the fake agent received."
+  (plist-get (cl-find "session/new" (arc-test-fake-log aac--log)
+                      :key (lambda (m) (plist-get m :method)) :test #'equal)
+             :params))
+
+(ert-deftest aacp-session-mcp-servers-override ()
+  (let ((aac--setup (lambda (s) (setf (arc-session-mcp-servers s)
+                                      '((:name "only" :command "x"))))))
+    (aac--with-session (s '(:turns nil))
+      (aac--wait-status s 'idle)
+      (let ((servers (plist-get (aac--new-params) :mcpServers)))
+        (should (= 1 (length servers)))
+        (should (equal (plist-get (aref servers 0) :name) "only")))))
+  ;; nil falls back to the defcustom, which the test above covers.
+  (aac--with-session (s '(:turns nil))
+    (aac--wait-status s 'idle)
+    (should (equal (plist-get (aref (plist-get (aac--new-params) :mcpServers) 0) :name)
+                   "arc"))))
+
+(ert-deftest aacp-session-mcp-servers-override-on-load ()
+  (let* ((aac--log (make-temp-file "aac-log"))
+         (aac--sessions nil)
+         (arc-session-events-functions nil)
+         (backend (make-arc-acp-backend
+                   :name "fake"
+                   :command (arc-test-fake-agent
+                             (aac--scenario '(:capabilities (:loadSession t))) aac--log)))
+         (s (arc-session-create backend "/tmp" "t")))
+    (push s aac--sessions)
+    (setf (arc-session-backend-id s) "fake-1"
+          (arc-session-status s) 'done
+          (arc-session-mcp-servers s) '((:name "only" :command "x")))
+    (unwind-protect
+        (progn
+          (arc-backend-resume backend s)
+          (aac--wait-status s 'idle)
+          (let* ((load (cl-find "session/load" (arc-test-fake-log aac--log)
+                                :key (lambda (m) (plist-get m :method)) :test #'equal))
+                 (servers (plist-get (plist-get load :params) :mcpServers)))
+            (should (= 1 (length servers)))
+            (should (equal (plist-get (aref servers 0) :name) "only"))))
+      (when-let* ((p (plist-get (arc-session-state s) :process)))
+        (set-process-sentinel p #'ignore)
+        (delete-process p)))))
+
+(ert-deftest aacp-model-set-after-new ()
+  (let ((aac--setup (lambda (s) (setf (arc-session-model s) "m1"))))
+    (aac--with-session (s '(:turns nil
+                            :config-result (:configOptions [(:id "model" :currentValue "m1")])))
+      (aac--wait-status s 'idle)
+      (let ((methods (aac--methods)))
+        (should (< (cl-position "session/new" methods :test #'equal)
+                   (cl-position "session/set_config_option" methods :test #'equal))))
+      (let ((set (cl-find "session/set_config_option" (arc-test-fake-log aac--log)
+                          :key (lambda (m) (plist-get m :method)) :test #'equal)))
+        (should (equal (plist-get set :params)
+                       '(:sessionId "fake-1" :configId "model" :value "m1"))))
+      (should (equal (arc-session-model s) "m1")))))
+
+(ert-deftest aacp-model-recorded-from-new ()
+  (aac--with-session (s '(:turns nil
+                          :new-result (:sessionId "fake-1"
+                                       :configOptions [(:id "mode" :currentValue "x")
+                                                       (:id "model" :currentValue "m0")])))
+    (aac--wait-status s 'idle)
+    (should (equal (arc-session-model s) "m0"))
+    (should-not (member "session/set_config_option" (aac--methods)))))
+
+(ert-deftest aacp-model-recorded-from-set-config-result ()
+  (let ((aac--setup (lambda (s) (setf (arc-session-model s) "m1"))))
+    (aac--with-session (s '(:turns nil
+                            :new-result (:sessionId "fake-1"
+                                         :configOptions [(:id "model" :currentValue "m0")])
+                            :config-result (:configOptions [(:id "model" :currentValue "m1x")])))
+      (aac--wait-status s 'idle)
+      (should (equal (arc-session-model s) "m1x")))))
+
+(ert-deftest aacp-usage-update-stored ()
+  (let* ((seen nil)
+         (arc-session-events-functions (list (lambda (_s event _e) (push event seen))))
+         (s (arc-session-create (make-arc-test-backend) "/tmp" "t")))
+    (setq seen nil)
+    (arc-acp--update s '(:sessionUpdate "usage_update" :used 5 :size 100))
+    (should (equal (arc-session-usage s) '(:sessionUpdate "usage_update" :used 5 :size 100)))
+    (should (equal seen '(info-changed)))))
+
+(ert-deftest aacp-set-model-failure-is-a-notice ()
+  (let ((aac--setup (lambda (s) (setf (arc-session-model s) "m1"))))
+    (aac--with-session (s '(:turns nil :config-error t))
+      (aac--wait-status s 'idle)
+      (let ((notices (aac--entries s 'notice)))
+        (should (= 1 (length notices)))
+        (should (string-match-p "m1" (plist-get (car notices) :text)))))))

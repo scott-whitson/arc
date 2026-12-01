@@ -52,13 +52,6 @@ else `arc-session-default-backend'."
                        (arc-session-backend-for project))
     (arc-session-backend-for project)))
 
-(defun arc-session--backend (name)
-  "Return the `arc-acp-backend' that `arc-session-backends' calls NAME."
-  (let ((cell (assoc name arc-session-backends)))
-    (unless cell
-      (user-error "No session backend named %s (see `arc-session-backends')" name))
-    (make-arc-acp-backend :name name :command (cdr cell))))
-
 ;; The pane buffer's `default-directory' is that of whichever buffer first
 ;; made the pane, so it says nothing about where the person is working.
 (defun arc-session--project-to-offer ()
@@ -93,7 +86,7 @@ project's.  Return the chat buffer."
   (let* ((project (arc-session--project-to-offer))
          (_ (unless (file-directory-p project)
               (user-error "No such project directory: %s" project)))
-         (backend (arc-session--backend
+         (backend (arc-session-make-backend
                    (arc-session--choose-backend project ask-backend)))
          (title (read-string "Title: "
                              (file-name-nondirectory
@@ -104,7 +97,7 @@ project's.  Return the chat buffer."
       (pop-to-buffer buffer)
       buffer)))
 
-(setq arc-session-backend-resolver #'arc-session--backend)
+(setq arc-session-backend-resolver #'arc-session-make-backend)
 
 ;;;; The sessions pane
 

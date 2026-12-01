@@ -12,7 +12,10 @@
 ;;    :turns (STEPS ...)               ; one list of steps per session/prompt
 ;;    :load-updates (UPDATE ...)       ; sent before session/load is answered;
 ;;                                     ; a (:raw STRING) item is written verbatim
-;;    :load-exit CODE)                 ; exit on session/load instead of answering
+;;    :load-exit CODE                  ; exit on session/load instead of answering
+;;    :new-result PLIST                ; session/new result (default (:sessionId "fake-1"))
+;;    :config-error t                  ; answer session/set_config_option with an error
+;;    :config-result PLIST)            ; ... else with this result (default nil)
 ;;
 ;; A step is one of
 ;;   (:update PARAMS-UPDATE)       session/update notification
@@ -93,7 +96,13 @@
                                     :params (:sessionId "fake-1" :update ,update)))))
       (fake-acp--send `(:id ,id :result nil)))
      ((equal method "session/new")
-      (fake-acp--send `(:id ,id :result (:sessionId "fake-1"))))
+      (fake-acp--send `(:id ,id :result ,(or (plist-get fake-acp--scenario :new-result)
+                                             '(:sessionId "fake-1")))))
+     ((and (equal method "session/set_config_option")
+           (plist-get fake-acp--scenario :config-error))
+      (fake-acp--send `(:id ,id :error (:code -32602 :message "bad model"))))
+     ((equal method "session/set_config_option")
+      (fake-acp--send `(:id ,id :result ,(plist-get fake-acp--scenario :config-result))))
      ((equal method "session/prompt")
       (setq fake-acp--cancelled nil)
       (setq fake-acp--prompts (append fake-acp--prompts (list id))))

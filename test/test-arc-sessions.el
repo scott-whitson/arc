@@ -37,7 +37,7 @@
 (ert-deftest asn-an-unknown-backend-is-named ()
   (let ((arc-session-backends '(("pi" "p"))))
     (should (string-match-p "nope" (error-message-string
-                                    (should-error (arc-session--backend "nope")
+                                    (should-error (arc-session-make-backend "nope")
                                                   :type 'user-error))))))
 
 (ert-deftest asn-new-starts-the-session-and-opens-its-buffer ()
