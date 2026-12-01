@@ -72,6 +72,7 @@ it must not hold a tool that mutates anything. The crew tools (`crew_claim`,
 `crew_handoff`, `crew_done`) write the work queue, so they live behind a second
 server that only crew members receive. The crew's queue lives in the
 interactive Emacs, which is why `arc crew-mcp` cannot use the `arc` daemon.
+`arc crew-mcp` needs `jq` on `PATH` and exits with an error without it.
 
 ## Trust boundary
 

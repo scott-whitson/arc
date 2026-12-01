@@ -404,7 +404,7 @@
            (arc-crew-rpc-heard-function (lambda (a r id) (push (list a r id) heard)))
            (id (alist-get 'id (alist-get 'result (crew-rpc-test--call "human" root "create"
                                                                     '((title . "T") (brief . "b") (owner . "owner@my-app")))))))
-      (should (eq (alist-get 'ok (crew-rpc-test--call "owner@my-app" root "hello")) t))
+      (crew-rpc-test--call "owner@my-app" root "mine")
       (crew-rpc-test--call "owner@my-app" root "show" `((id . ,id)))
       ;; Even a refused request shows the tools work.
       (crew-rpc-test--call "owner@my-app" root "nonsense")

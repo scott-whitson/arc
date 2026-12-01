@@ -30,9 +30,8 @@ crew_mcp() {
   local client=("${CREW_EMACSCLIENT:-emacsclient}") limit="${CREW_RPC_TIMEOUT:-30}"
   local line verb form out status tries id hex
   [ -n "${CREW_EMACS_SOCKET:-}" ] && client+=(-s "$CREW_EMACS_SOCKET")
-  case "$limit" in
-    ''|*[!0-9.]*) die "CREW_RPC_TIMEOUT must be a positive number of seconds, got: $limit" ;;
-  esac
+  [[ $limit =~ ^[0-9]+(\.[0-9]+)?$ && $limit =~ [1-9] ]] ||
+    die "CREW_RPC_TIMEOUT must be a positive number of seconds, got: $limit"
   command -v jq >/dev/null 2>&1 || die "arc crew-mcp needs jq"
   while IFS= read -r line; do
     [ -n "$line" ] || continue

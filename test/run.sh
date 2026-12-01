@@ -38,10 +38,8 @@ emacs_args+=(--eval "(setq arc-db-directory \"$scratch_db\")")
 
 # The crew's queue files get the same treatment.  `arc-crew-directory'
 # defaults to ~/.config/emacs/arc-crew/, and a suite that creates an item
-# without binding it writes crew-root*.org there.  The scratch directory is
-# exported too, for the batch Emacs a suite starts itself (test-arc-crew-mcp).
+# without binding it writes crew-root*.org there.
 scratch_crew="$(mktemp -d)"
-export ARC_CREW_TEST_DIRECTORY="$scratch_crew"
 emacs_args+=(--eval "(setq arc-crew-directory \"$scratch_crew/\")")
 
 # Likewise no suite may read the operator's configuration file

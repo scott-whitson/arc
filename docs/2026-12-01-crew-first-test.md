@@ -33,20 +33,20 @@ The scratch project is an empty git repo under `/tmp`, so no real project is tou
 7. Open the lead's chat buffer from the pane with `RET`. Type the text below and press `C-c C-c`:
 
    ```text
-   Create one item for owner with crew_create. Title: "write hello.txt". Brief: "Run `date` in the shell and put its output in hello.txt in your worktree, then commit it. Hand the item to lead with one summary line in the form ITEM <id> | HANDED | branch <b> | sha <s> | tests 0p/0f | next: lead review." Then stop.
+   Create one item for owner@arc-crew-scratch with crew_create. Title: "write hello.txt". Brief: "Run `date` in the shell and put its output in hello.txt in your worktree, then commit it. Hand the item to lead@arc-crew-scratch with one summary line in the form ITEM <id> | HANDED | branch <b> | sha <s> | tests 0p/0f | next: lead review." Then stop.
    ```
 
    The lead calls `crew_create` and says it made an item. The owner's pane glyph changes to `●`, because the crew nudges an owner when an item arrives.
 
-8. Open the crew queue with `M-x arc-crew-open`, choose `/tmp/arc-crew-scratch/`, and find the item. It is a top-level heading with `:OWNER: owner`. Once the owner claims it, the keyword is `ACTIVE` and the log has a `claimed by owner` line. Check that it is `ACTIVE` before the next step.
+8. Open the crew queue with `M-x arc-crew-open`, choose `/tmp/arc-crew-scratch/`, and find the item. It is a top-level heading with `:OWNER: owner@arc-crew-scratch`. Once the owner claims it, the keyword is `ACTIVE` and the log has a `claimed by owner@arc-crew-scratch` line. Check that it is `ACTIVE` before the next step.
 
 9. Answer the permission prompt in the owner's chat buffer. A line starting `? ` and ending `[y]es [n]o [a]lways` appears, and the pane glyph is `◐`. Typing in the prompt does not answer it. Move point onto that line with `C-p` and press `y`. The turn then continues. Do not press `a` in this test. If pi never asks, because its tools run without prompts, ask the claude lead in its own chat to "Run `date` in the shell" and answer that prompt the same way. Step 10 then applies only if the lead has an `ACTIVE` item; otherwise skip step 10 and record that.
 
 10. Check the permission log. In the queue file, the owner's item has a log line `permission for owner@arc-crew-scratch: TOOL -> allow`. The crew logs a permission only on the member's `ACTIVE` item, which is why the prompt comes inside the item's own turn.
 
-11. Watch the owner finish. When its turn ends, the item is `HANDED` and a new item for `lead` appears, carrying the owner's summary line. The lead is nudged. The owner returns to `○`.
+11. Watch the owner finish. When its turn ends, the item is `HANDED` and a new item for `lead@arc-crew-scratch` appears, carrying the owner's summary line. The lead is nudged. The owner returns to `○`.
 
-12. Test an urgent message at a working member. In the owner's chat buffer, send "Count slowly from 1 to 200, one number per line, then stop." While its pane glyph is `●`, go to the lead's chat and send "Call crew_create for owner with title urgent test and urgent set to true." The urgent message is steered into the owner's turn, or the turn is cancelled and the message resent. Either way the owner acts on it next.
+12. Test an urgent message at a working member. In the owner's chat buffer, send "Count slowly from 1 to 200, one number per line, then stop." While its pane glyph is `●`, go to the lead's chat and send "Call crew_create for owner@arc-crew-scratch with title urgent test and urgent set to true." The urgent message is steered into the owner's turn, or the turn is cancelled and the message resent. Either way the owner acts on it next.
 
 13. Test an urgent message at a prompt. Wait for the owner to return to `○` first, or the message queues behind the step-12 turn. Then in the owner's chat buffer send "Run `uname -a` in the shell." When the prompt shows and the glyph is `◐`, have the lead create another urgent item for the owner as in step 12. The message waits. It is sent only after you answer the prompt, so the answer is never cancelled. Skip this step and record it if pi shows no prompt.
 
@@ -62,7 +62,7 @@ The scratch project is an empty git repo under `/tmp`, so no real project is tou
 
     It prints a pair such as `([...], None)`: a non-empty list, because items are open, and no error. It uses the default emacsclient socket; set `CREW_EMACS_SOCKET` to override it. `Could not reach Emacs` means the gate cannot call `arc-crew-rpc`. This needs an Emacs server running in your session.
 
-17. Stop the crew. Run `M-x arc-crew-stop` and choose `/tmp/arc-crew-scratch/`. It asks for no confirmation, and raises a `user-error` while an item is `ACTIVE` or a member is working, at a prompt or holding messages. Then run `C-u M-x arc-crew-stop` to force it. The sessions stay in the pane as `✓` (done). The `✓` rows stay in the pane, as with any past session; they are harmless.
+17. Stop the crew. Run `M-x arc-crew-stop` and choose `/tmp/arc-crew-scratch/`. It asks for no confirmation, and raises a `user-error` while an item is `ACTIVE` or a member is working, at a prompt or holding messages. Then run `C-u M-x arc-crew-stop` to force it. The sessions stay in the pane as `✓` (done).
 
 18. Remove the test's leftovers. Run:
 

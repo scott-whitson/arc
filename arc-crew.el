@@ -233,9 +233,9 @@ starting is `idle': nudges wait for it either way."
 
 (defun arc-crew--server-socket ()
   "Return the Emacs server socket, starting the server when needed."
-  (unless (server-running-p) (server-start))
   (when server-use-tcp
     (user-error "Crew sessions need a local-socket Emacs server; `server-use-tcp' is set"))
+  (unless (server-running-p) (server-start))
   (expand-file-name server-name server-socket-dir))
 
 (defun arc-crew--mcp-server (member root socket)

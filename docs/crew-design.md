@@ -417,9 +417,9 @@ HKUDS/AutoSwarm, 2026-10-30, whose rule is "native submission does not
 prove that a model has answered"):
 
 - *Its crew tools never answered.* A member whose MCP server failed to load
-  looks exactly like one with nothing to do. The MCP program says `hello`
-  once the agent has listed its tools, and any crew request counts too; a
-  member that ends a turn without either is stuck. Sessions adopted before
+  looks exactly like one with nothing to do. Any crew request counts as
+  hearing from it, including the `tools/list` the agent sends first; a
+  member that ends a turn without one is stuck. Sessions adopted before
   this existed count as heard.
 - *It left work it was told about untouched.* New work and decisions are
   expected: the item counts the member's turns from the first prompt

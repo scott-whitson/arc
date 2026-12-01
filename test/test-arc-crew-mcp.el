@@ -261,21 +261,13 @@ Every list is reported; `arc-crew--heard' acts only on the first."
                      title)))))
 
 (ert-deftest crew-mcp-request-id-filled ()
-  "A create without a request_id gets a UUID, through the shell and in Lisp."
+  "A create without a request_id gets a UUID, filled by the shell."
   (pcase-let ((`(,_ ,calls ,_)
                (crew-mcp-test-run
                 (list (crew-mcp-test-call 9 "crew_create"
                                           '(:title "t" :owner "check@my-app" :brief "b"))))))
     (should (= (length (alist-get 'request_id (nth 3 (car (crew-mcp-test-dispatches calls)))))
-               36)))
-  (let (seen)
-    (cl-letf (((symbol-function 'arc-crew--rpc-dispatch)
-               (lambda (_actor _root _verb args) (setq seen args) '((id . "c-1")))))
-      (arc-crew-mcp-dispatch
-       (json-serialize (crew-mcp-test-call 1 "crew_handoff" '(:id "c-1" :to "x" :summary "s")))
-       "owner@my-app" temporary-file-directory))
-    (should (string-match-p "\\`[0-9a-f]\\{8\\}-[0-9a-f]\\{4\\}-4[0-9a-f]\\{3\\}-[89ab]"
-                            (alist-get 'request_id seen)))))
+               36))))
 
 (ert-deftest crew-mcp-agents-request-id-kept ()
   (pcase-let ((`(,_ ,calls ,_)
@@ -301,6 +293,27 @@ Every list is reported; `arc-crew--heard' acts only on the first."
     (let ((id (alist-get 'request_id (nth 3 (car (crew-mcp-test-dispatches calls))))))
       (should (= (length id) 36))
       (should (string-search id (car (last (car argvs))))))))
+
+(ert-deftest crew-mcp-rejects-a-non-positive-timeout ()
+  "CREW_RPC_TIMEOUT=0 exits non-zero with a message and starts no loop."
+  (let* ((dir (make-temp-file "crew-mcp-timeout" t))
+         (marker (expand-file-name "ran" dir))
+         (client (expand-file-name "emacsclient" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file client (insert "#!/bin/sh\ntouch " marker "\n"))
+          (set-file-modes client #o755)
+          (dolist (bad '("0" "0.0" "." "1.2.3"))
+            (let ((process-environment (append (list (concat "CREW_RPC_TIMEOUT=" bad)
+                                                     (concat "CREW_EMACSCLIENT=" client))
+                                               process-environment)))
+              (with-temp-buffer
+                (let ((status (call-process crew-mcp-test-shim nil t nil "crew-mcp")))
+                  (should-not (eq status 0))
+                  (should (string-match-p "CREW_RPC_TIMEOUT must be a positive number"
+                                          (buffer-string)))))))
+          (should-not (file-exists-p marker)))
+      (delete-directory dir t))))
 
 (ert-deftest crew-mcp-timed-out-claim-not-retried ()
   (pcase-let ((`(,out ,_ ,argvs)

@@ -293,7 +293,9 @@ It is optional and needs no agent-shell: ARC's core loads without it. Load it
 with ~(require 'arc-crew)~, then ~M-x arc-crew-start~ in a project to pick
 roles. ~arc-crew-new~ adds an item, ~arc-crew-list~ shows the crew,
 ~arc-crew-decide~ answers a parked item and ~arc-crew-board~ shows what got
-done. The design is in [[file:docs/crew-design.md][docs/crew-design.md]]; the role briefs are in
+done. A past member opened from the sessions pane resumes as an ordinary
+session, without its crew tools or crew tracking, so start the crew again
+instead. The design is in [[file:docs/crew-design.md][docs/crew-design.md]]; the role briefs are in
 ~crew/briefs/~.
 
 ** Models

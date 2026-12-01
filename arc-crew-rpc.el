@@ -33,7 +33,6 @@
 
 (require 'json)
 (require 'seq)
-(require 'org-id)
 (require 'arc-crew-queue)
 
 (defvar arc-crew-rpc-notify-function nil
@@ -264,9 +263,6 @@ when non-nil, is the item MEMBER is expected to act on; see
   "Run VERB with ARGS in ROOT's queue on behalf of ACTOR."
   (let ((arg (lambda (key &optional required) (arc-crew--rpc-arg args key required))))
     (pcase verb
-      ;; Sent by the MCP program once its tools are listed, before the
-      ;; member has called any of them.
-      ("hello" '((done . t)))
       ("mine"(arc-crew--open-summaries (arc-crew-queue-list root actor)))
       ("list" (arc-crew--open-summaries (arc-crew-queue-list root)))
       ("show" (arc-crew--item-json (arc-crew-queue-get root (funcall arg 'id t))))
@@ -430,16 +426,13 @@ open item below it (by parent), and their owners are told."
 
 (defun arc-crew--mcp-args (name arguments)
   "ARGUMENTS for tool NAME, with keys its schema lacks dropped.
-A create or hand-off without a request_id gets a fresh one."
+The shell fills a create or hand-off's request_id before the first send."
   (let* ((schema (plist-get (seq-find (lambda (tool) (equal (plist-get tool :name) name))
                                       arc-crew--mcp-tools)
                             :inputSchema))
          (allowed (seq-map (lambda (key) (intern (substring (symbol-name key) 1)))
                            (seq-filter #'keywordp (plist-get schema :properties))))
          (args (seq-filter (lambda (pair) (memq (car-safe pair) allowed)) arguments)))
-    (when (and (memq 'request_id allowed)
-               (arc-crew--blank-p (alist-get 'request_id args)))
-      (setf (alist-get 'request_id args) (org-id-uuid)))
     args))
 
 (defun arc-crew--mcp-call (actor root params)
