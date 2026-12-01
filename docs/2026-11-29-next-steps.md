@@ -13,7 +13,7 @@ and whistle meet. The evidence behind it is in
 | 2: make the contract explicit | Done | `e119ea2`, config file in `arc-config.el` |
 | 3: make CI prove it | Done; CI not yet seen green on GitHub | `0d56b96`, `1078862` |
 | 4: the read path (option B) | Done, except the whistle latency measurement | `db10404`; unit in `~/dotfiles/home/scott/default.nix` |
-| 5: merge the crew | Done except steps 5 and 6 (crew recall), which are open; superseded by `docs/superpowers/plans/2026-12-01-arc-crew.md` | `feat/crew` |
+| 5: merge the crew | Done on branch `feat/crew`; first manual test in `docs/2026-12-01-crew-first-test.md` | `feat/crew` |
 | 6: per-host index, serving | Serving settled (llama.cpp on rafik); per-host plan not started | `046bc00`, `2a64959` |
 | 7: one registry in dotfiles | Not started | |
 | 8: deletions and structure | Not started | |
