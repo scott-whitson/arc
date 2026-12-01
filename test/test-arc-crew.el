@@ -818,6 +818,38 @@ The first one is the end of startup, which sends the intro."
         (arc-session-turn-ended b "cancelled")
         (should (string-match-p (regexp-quote id) (car (last (crew-test--prompts b)))))))))
 
+(ert-deftest crew-urgent-while-starting-waits-behind-the-intro ()
+  "The intro's send must not steer or cancel a turn it has not prompted."
+  (crew-main-test--with root
+    (let* ((s (car (arc-crew-start root '("owner"))))
+           (backend (arc-session-backend s)))
+      (arc-crew--notify "owner@my-app" root "URGENT" t)
+      (crew-test--turn s)
+      (should (string-match-p "You are owner@my-app" (car (crew-test--prompts s))))
+      (should-not (arc-test-backend-methods backend 'cancel))
+      (should-not (arc-test-backend-methods backend 'steer))
+      (should (equal (arc-crew--get s :pending) '("URGENT")))
+      (should-not (arc-crew--get s :urgent))
+      (crew-test--turn s)
+      (should (equal (car (last (crew-test--prompts s))) "URGENT")))))
+
+(ert-deftest crew-urgent-held-at-permission-goes-before-a-queued-prompt ()
+  "A turn that ends unanswered sends the urgent text first, then the queue."
+  (crew-steer-test--with b
+    (let ((backend (arc-session-backend b)))
+      (setf (arc-test-backend-can-steer backend) nil)
+      (arc-session-request-permission b '(:request r :title "git push" :options nil))
+      (arc-crew--deliver b "URGENT" t)
+      (arc-session-send b "HUMAN")
+      (should (equal (arc-session-queue b) '("HUMAN")))
+      (arc-session-turn-ended b "cancelled")
+      (should (equal (car (last (crew-test--prompts b))) "URGENT"))
+      (should (equal (arc-session-queue b) '("HUMAN")))
+      (should-not (arc-test-backend-methods backend 'cancel))
+      (should-not (arc-crew--get b :pending))
+      (arc-session-turn-ended b "end_turn")
+      (should (equal (last (crew-test--prompts b) 2) '("URGENT" "HUMAN"))))))
+
 (ert-deftest crew-a-queued-human-prompt-goes-before-held-nudges ()
   "The crew's flush must not jump ahead of the session's own queue."
   (crew-main-test--with root

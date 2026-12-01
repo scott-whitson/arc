@@ -319,7 +319,7 @@ prompt is answered (see `arc-crew--steer-held')."
 
 (defun arc-crew--send (session text &optional urgent)
   "Send TEXT to SESSION if it is idle, else hold it until its turn ends.
-URGENT marks a held TEXT as one to steer in when it can be.  Held
+URGENT marks TEXT held at a permission prompt as one to steer in.  Held
 nudges go as one prompt (see `arc-crew--flush').  The session's own
 queue would make each nudge a turn of its own: a gate that claims every
 ready item at once spent the rest of a bundle's nudges on turns that
@@ -327,7 +327,11 @@ found nothing, each re-reading its whole context."
   (if (eq (arc-session-status session) 'idle)
       (arc-session-send session text)
     (arc-crew--put session :pending (append (arc-crew--get session :pending) (list text)))
-    (when urgent (arc-crew--put session :urgent t))))
+    ;; Only a permission prompt holds an urgent TEXT back.  One that came
+    ;; while the agent started is an ordinary nudge after the intro: the
+    ;; intro's own send must not steer it into a turn not yet prompted.
+    (when (and urgent (eq (arc-session-status session) 'needs-you))
+      (arc-crew--put session :urgent t))))
 
 (defun arc-crew--combine (texts)
   "Return TEXTS, a list of nudges, as one prompt."
@@ -340,9 +344,12 @@ found nothing, each re-reading its whole context."
   "Deliver the nudges SESSION was holding, as one prompt.
 Not while SESSION's own queue holds a prompt: the session sends its head
 when the turn ends, and the crew's nudges must not go ahead of it.  The
-next turn end flushes them."
+next turn end flushes them.  An urgent batch, held at a permission
+prompt, is the exception: it goes now, ahead of the queue, so it arrives
+before the agent acts again."
   (when-let* ((texts (arc-crew--get session :pending))
-              ((null (arc-session-queue session))))
+              ((or (arc-crew--get session :urgent)
+                   (null (arc-session-queue session)))))
     (let ((urgent (arc-crew--get session :urgent)))
       (arc-crew--put session :pending nil)
       (arc-crew--put session :urgent nil)
