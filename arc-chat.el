@@ -466,6 +466,13 @@ send the reader's point to the node start on every streamed chunk."
   (cl-find-if (lambda (b) (eq (buffer-local-value 'arc-chat--session b) session))
               (buffer-list)))
 
+(defun arc-chat-draft-p (session)
+  "Return non-nil when SESSION's chat buffer holds unsent prompt text."
+  (when-let* ((buffer (arc-chat-buffer session)))
+    (with-current-buffer buffer
+      (not (string-blank-p (buffer-substring-no-properties
+                            arc-chat--prompt-start (point-max)))))))
+
 (defun arc-chat-open (session)
   "Return SESSION's chat buffer, creating it and drawing its entries first."
   (or (arc-chat-buffer session)

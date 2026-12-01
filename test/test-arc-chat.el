@@ -76,6 +76,17 @@ The hook is bound to nil so no other subscriber sees the events."
     (should (equal (arc-test-backend-methods b 'prompt) (list (list s "do the thing"))))
     (should (string-match-p "do the thing" (ach--text)))))
 
+(ert-deftest ach-draft-p-sees-unsent-prompt-text ()
+  (ach--with-chat (s b buf)
+    (should-not (arc-chat-draft-p s))
+    (goto-char (point-max))
+    (insert "  \n")
+    (should-not (arc-chat-draft-p s))
+    (insert "half a thought")
+    (should (arc-chat-draft-p s))
+    (kill-buffer buf)
+    (should-not (arc-chat-draft-p s))))
+
 (ert-deftest ach-y-on-a-permission-answers-allow ()
   (ach--with-chat (s b buf)
     (arc-session-request-permission s '(:request r1 :title "Run ls"))
