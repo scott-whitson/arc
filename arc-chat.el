@@ -100,6 +100,26 @@ As agent-shell's `:last-entry-type'.")
 (defvar arc-chat-before-send-hook nil
   "Hook run in the chat buffer before its prompt text is sent or steered.")
 
+(defcustom arc-chat-session-restore-verbosity 'minimal
+  "How much of a resumed session's conversation the chat shows.
+As `agent-shell-session-restore-verbosity', with the same values:
+
+  `minimal'    none, when the agent can resume a session without
+               replaying it; else as `first-last', with a warning.
+  `last'       the last prompt turn, after a truncated-history note
+               when earlier turns exist.
+  `first-last' the first and last prompt turns, with a note between
+               them when more than two turns exist.
+  `full'       every turn.
+
+ARC always loads the whole conversation, so the session keeps it;
+this only chooses what is drawn."
+  :type '(choice (const :tag "Title only (minimal)" minimal)
+                 (const :tag "Last response (last)" last)
+                 (const :tag "First prompt + last response (first-last)" first-last)
+                 (const :tag "Full replay" full))
+  :group 'arc)
+
 (defvar arc-status-kind-label-function #'arc--icon-and-kind-status-kind-label
   "Function rendering a tool call's status and kind, as agent-shell's.
 Called with STATUS and KIND, either nil; see arc-styles.el for others.")
@@ -1494,7 +1514,9 @@ WHOLE draws an entry not seen here yet with all it holds, as for one
 that was added before this buffer saw it.  Nothing is drawn while the
 session starts: `arc-chat--bootstrap-done' draws those entries after
 the bootstrap block, as agent-shell draws a replay after its load."
-  (when arc-chat--bootstrapped
+  (when (and arc-chat--bootstrapped
+             ;; A replayed entry the restore verbosity leaves out.
+             (not (plist-get (gethash (plist-get entry :id) arc-chat--drawn) :skipped)))
     (let* ((id (plist-get entry :id))
            (fresh (unless (or (gethash id arc-chat--drawn) (gethash id arc-chat--starts))
                     (if whole 'whole t))))
@@ -1665,6 +1687,15 @@ enables, and a top-level capability is named alone."
                                    :label-left (propertize "Agent capabilities"
                                                            'font-lock-face 'arc-section-heading)
                                    :body (arc-chat--format-capabilities capabilities)))
+    (`(:loading ,id)
+     (arc-chat--draw-startup-step (list :step (format "Loading session %s..." id)))
+     (let ((effective (arc-chat--effective-restore-verbosity)))
+       (unless (eq effective arc-chat-session-restore-verbosity)
+         (arc-chat--bootstrap-fragment
+          :block-id "restore_fallback"
+          :body (arc-chat--boxed-message
+                 (format "Warning: %s unsupported. Using %s loading"
+                         arc-chat-session-restore-verbosity effective))))))
     (`(:resumed ,id)
      (arc-chat--bootstrap-fragment :block-id "resumed_session"
                                    :label-left (format "%s %s"
@@ -1875,6 +1906,56 @@ steps gets agent-shell's new-session steps first."
     (arc-chat--draw-session-options)
     (arc-chat--draw-commands)))
 
+(defun arc-chat--effective-restore-verbosity ()
+  "Return the restore verbosity that applies to this agent.
+As `agent-shell--effective-restore-verbosity': `minimal' needs an agent
+that resumes without a replay, and the others one that loads."
+  (let* ((capabilities (plist-get (seq-find (lambda (step) (eq (car step) :capabilities))
+                                            (arc-session-startup arc-chat--session))
+                                  :capabilities))
+         (resume (plist-member (plist-get capabilities :sessionCapabilities) :resume))
+         (load (eq (plist-get capabilities :loadSession) t)))
+    (cond ((and (eq arc-chat-session-restore-verbosity 'minimal) (not resume) load)
+           'first-last)
+          ((and (memq arc-chat-session-restore-verbosity '(last first-last full)) (not load))
+           'minimal)
+          (t arc-chat-session-restore-verbosity))))
+
+(defun arc-chat--replay-turns (entries)
+  "Return replayed ENTRIES as prompt turns, lists of entries in order.
+A user entry after the agent's activity begins a turn, as agent-shell
+groups a replay."
+  (let ((turns (list nil)) (answering nil))
+    (dolist (entry entries)
+      (pcase (plist-get entry :type)
+        ('user (when answering (push nil turns) (setq answering nil)))
+        ((or 'agent 'thought 'tool 'plan) (setq answering t)))
+      (push entry (car turns)))
+    (seq-filter #'identity (nreverse (mapcar #'reverse turns)))))
+
+(defun arc-chat--draw-replay (entries)
+  "Draw replayed ENTRIES as `arc-chat-session-restore-verbosity' says.
+As `agent-shell--render-pending-restore'.  Entries left out are noted as
+drawn, so nothing draws them later."
+  (let* ((turns (arc-chat--replay-turns entries))
+         (count (length turns))
+         (note (lambda (text)
+                 (arc-chat--bootstrap-fragment :block-id "restore_truncated_history"
+                                               :body (arc-chat--boxed-message text))))
+         (draw (lambda (turn) (dolist (entry turn) (arc-chat--render entry t)))))
+    (pcase (arc-chat--effective-restore-verbosity)
+      ('last
+       (when (> count 1) (funcall note "Note: truncated history (last only)"))
+       (funcall draw (car (last turns))))
+      ('first-last
+       (funcall draw (car turns))
+       (when (> count 2) (funcall note "Note: truncated history (first and last only)"))
+       (when (> count 1) (funcall draw (car (last turns)))))
+      ('full (mapc draw turns)))
+    (dolist (entry entries)
+      (unless (gethash (plist-get entry :id) arc-chat--drawn)
+        (puthash (plist-get entry :id) '(:skipped t) arc-chat--drawn)))))
+
 (defun arc-chat--bootstrap-done (status)
   "Finish the bootstrap block for STATUS, then draw the entries held back.
 A session that is `idle', `working' or `needs-you' started, so the
@@ -1885,8 +1966,11 @@ reached.  Either way, entries added meanwhile are drawn, below it."
     (arc-chat--draw-ready))
   (unless arc-chat--bootstrapped
     (setq arc-chat--bootstrapped t)
-    (dolist (entry (arc-session-entries arc-chat--session))
-      (arc-chat--render entry t))))
+    (let ((entries (arc-session-entries arc-chat--session)))
+      (arc-chat--draw-replay (seq-filter (lambda (e) (plist-get e :replayed)) entries))
+      (dolist (entry entries)
+        (unless (plist-get entry :replayed)
+          (arc-chat--render entry t))))))
 
 ;;;; Header
 

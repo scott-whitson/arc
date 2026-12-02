@@ -7,7 +7,8 @@
 ;; is a `fake-acp-agent' scenario (see test/fake-acp-agent.el) with more
 ;; keys: :prompt, the text the test sends, if any; :default-mode, the
 ;; session mode set at startup; :resume, to resume session "fake-1"
-;; through `session/load'.  A scenario whose `session/new' fails
+;; through `session/load'; :restore-verbosity, agent-shell's and ARC's
+;; restore verbosity, `minimal' when absent.  A scenario whose `session/new' fails
 ;; (:new-error) is captured once the error is shown.  The scenario `permission'
 ;; answers each permission request with its `allow_once' option; its
 ;; golden `permission-pending' is the buffer just before that answer.
@@ -35,7 +36,7 @@
 (defconst arc-chat-parity-scenarios
   '("message" "thought" "tools" "edit-diff" "plan" "permission" "error"
     "usage" "image" "options" "models" "stop-reason" "default-mode"
-    "default-mode-refused" "load" "start-failed")
+    "default-mode-refused" "load" "load-full" "load-default-mode" "start-failed")
   "Every scenario in test/fixtures/chat/, by name.")
 
 (defconst arc-chat-parity-goldens
@@ -258,9 +259,9 @@ display settings are fixed here, since the tests load no init file."
          (agent-shell-session-strategy 'new)
          (agent-shell-transcript-file-path-function nil)
          (agent-shell-show-welcome-message nil)
-         ;; ARC replays a whole stored session (the spec's Replay), which
-         ;; is agent-shell's `full'.
-         (agent-shell-session-restore-verbosity 'full)
+         ;; agent-shell's default unless the scenario says otherwise.
+         (agent-shell-session-restore-verbosity
+          (or (plist-get plist :restore-verbosity) 'minimal))
          (config (agent-shell-make-agent-config
                   :identifier 'fake
                   :mode-line-name "Fake"
@@ -317,6 +318,7 @@ display settings are fixed here, since the tests load no init file."
 
 (defvar arc-session-directory)
 (defvar arc-session-default-modes)
+(defvar arc-chat-session-restore-verbosity)
 (defvar arc-shell-root-path)
 (defvar arc-session-events-functions)
 (declare-function arc-chat-open "arc-chat")
@@ -355,6 +357,8 @@ image cache is renamed to agent-shell's in the text."
          (prompt (plist-get plist :prompt))
          (resume (or resume (plist-get plist :resume)))
          (fails (plist-get plist :new-error))
+         (arc-chat-session-restore-verbosity
+          (or (plist-get plist :restore-verbosity) 'minimal))
          (arc-session-default-modes (and (plist-get plist :default-mode)
                                          (list (cons "fake" (plist-get plist :default-mode)))))
          (tmp (make-temp-file "arc-parity" t))

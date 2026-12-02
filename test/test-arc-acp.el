@@ -727,6 +727,29 @@ EVENTS names a variable holding the events seen, newest first."
         (set-process-sentinel p #'ignore)
         (delete-process p)))))
 
+(ert-deftest aacp-default-mode-applied-on-resume ()
+  ;; As agent-shell, which sets its defaults after a load too.
+  (let* ((arc-session-default-modes '(("claude" . "plan")))
+         (aac--log (make-temp-file "aac-log"))
+         (arc-session-events-functions nil)
+         (backend (make-arc-acp-backend
+                   :name "claude"
+                   :command (arc-test-fake-agent
+                             (aac--scenario '(:capabilities (:loadSession t)))
+                             aac--log)))
+         (s (arc-session-create backend "/tmp" "t")))
+    (setf (arc-session-backend-id s) "fake-1"
+          (arc-session-status s) 'done)
+    (unwind-protect
+        (progn
+          (arc-backend-resume backend s)
+          (aac--wait-status s 'idle)
+          (should (equal (aac--methods) '("initialize" "session/load" "session/set_mode")))
+          (should (member '(:set "session mode") (arc-session-startup s))))
+      (when-let* ((p (plist-get (arc-session-state s) :process)))
+        (set-process-sentinel p #'ignore)
+        (delete-process p)))))
+
 (ert-deftest aacp-model-found-by-category ()
   (aac--with-unit (s seen)
     (arc-acp--update s '(:sessionUpdate "config_option_update"

@@ -405,34 +405,39 @@ live."
           (arc-session-appended session) nil)
     (arc-acp--put session :replaying t)
     (arc-session-startup-step session '(:step "Creating session..."))
-    (arc-session-startup-step
-     session (list :step (format "Loading session %s..." (arc-session-backend-id session))))
-    (jsonrpc-async-request
-     (arc-acp--get session :conn) "session/load"
-     (list :sessionId (arc-session-backend-id session)
-           :cwd (arc-session-project session)
-           :mcpServers (vconcat (mapcar #'arc-acp--mcp-server
-                                  (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
-     :timeout arc-acp--startup-timeout
-     :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
-     :error-fn (arc-acp--startup-error session "session/load")
-     :success-fn (lambda (result)
-                   (arc-acp--put session :replaying nil)
-                   (arc-acp--keep-info session result)
-                   (arc-session-startup-step
-                    session (list :resumed (arc-session-backend-id session)))
-                   (arc-session-startup-step session '(:ready t))
-                   ;; A replay that produced no conversation, notices
-                   ;; aside, is no proof the stored transcript is empty:
-                   ;; a rewrite would empty it.  The session stays stale,
-                   ;; and what it adds from now on is appended.
-                   (if (cl-some (lambda (e) (memq (plist-get e :type)
-                                                  '(user agent thought tool plan)))
-                                (arc-session-entries session))
-                       (setf (arc-session-stale session) nil)
-                     (setf (arc-session-appended session)
-                           (length (arc-session-entries session))))
-                   (arc-session-turn-ended session nil)))))
+    (arc-session-startup-step session (list :loading (arc-session-backend-id session)))
+    (let ((wanted (arc-session-model session)))
+      (jsonrpc-async-request
+       (arc-acp--get session :conn) "session/load"
+       (list :sessionId (arc-session-backend-id session)
+             :cwd (arc-session-project session)
+             :mcpServers (vconcat (mapcar #'arc-acp--mcp-server
+					  (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
+       :timeout arc-acp--startup-timeout
+       :timeout-fn (arc-acp--startup-timeout-fn session "session/load")
+       :error-fn (arc-acp--startup-error session "session/load")
+       :success-fn (lambda (result)
+                     (arc-acp--put session :replaying nil)
+                     ;; Every entry now is the replay: a display may show
+                     ;; only part of it, as agent-shell's restore verbosity.
+                     (dolist (entry (arc-session-entries session))
+                       (plist-put entry :replayed t))
+                     (arc-acp--keep-info session result)
+                     (arc-session-startup-step
+                      session (list :resumed (arc-session-backend-id session)))
+                     (arc-session-startup-step session '(:ready t))
+                     ;; A replay that produced no conversation, notices
+                     ;; aside, is no proof the stored transcript is empty:
+                     ;; a rewrite would empty it.  The session stays stale,
+                     ;; and what it adds from now on is appended.
+                     (if (cl-some (lambda (e) (memq (plist-get e :type)
+                                                    '(user agent thought tool plan)))
+                                  (arc-session-entries session))
+			 (setf (arc-session-stale session) nil)
+                       (setf (arc-session-appended session)
+                             (length (arc-session-entries session))))
+                     ;; As on a new session, and as agent-shell on a load.
+                     (arc-acp--apply-defaults session wanted))))))
 
 (cl-defmethod arc-backend-resume ((backend arc-acp-backend) session)
   ;; `starting' makes a prompt sent meanwhile wait in the queue.
@@ -697,11 +702,7 @@ keeps its place in the text."
                      (old (arc-acp--add-block old (list :type "text" :text text)))))
            (fields (append (list :text (concat before text))
                            (and content (list :content content))
-                           (and id (list :messageId id))
-                           ;; A prompt replayed by `session/load' is drawn as
-                           ;; agent-shell draws one, unlike a typed one.
-                           (and (eq type 'user) (arc-acp--get session :replaying)
-                                (list :replayed t)))))
+                           (and id (list :messageId id)))))
       (if same
           (arc-session-update-entry session (plist-get last :id) fields)
         (arc-session-add-entry session (cons :type (cons type fields)))))))

@@ -837,4 +837,40 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
             (should (string-match-p "Error (1)" (ach--text))))
         (kill-buffer buf)))))
 
+(defun achat--replayed-session (backend capabilities)
+  "Return an idle session on BACKEND resumed from three replayed turns.
+CAPABILITIES are the agent's, as its startup reported them."
+  (let ((s (arc-session-create backend "/proj" "resumed")))
+    (dolist (step `((:capabilities ,capabilities) (:loading "fake-1")
+                    (:resumed "fake-1") (:ready t)))
+      (arc-session-startup-step s step))
+    (dotimes (i 3)
+      (arc-session-add-entry s (list :type 'user :text (format "ask %d" i) :replayed t))
+      (arc-session-add-entry s (list :type 'agent :text (format "answer %d" i) :replayed t)))
+    (setf (arc-session-status s) 'idle)
+    s))
+
+(ert-deftest achat-restore-verbosity ()
+  ;; As agent-shell's restore verbosity, over the same three turns.
+  (dolist (case '((minimal (:loadSession t :sessionCapabilities (:resume nil)) () nil)
+                  (minimal (:loadSession t) (0 2) "first and last only")
+                  (last (:loadSession t) (2) "last only")
+                  (first-last (:loadSession t) (0 2) "first and last only")
+                  (full (:loadSession t) (0 1 2) nil)))
+    (pcase-let ((`(,verbosity ,capabilities ,shown ,note) case))
+      (let* ((arc-session-events-functions nil)
+             (arc-shell-root-path ach--shell-root)
+             (arc-chat-session-restore-verbosity verbosity)
+             (s (achat--replayed-session (make-arc-test-backend) capabilities))
+             (buf (arc-chat-open s)))
+        (unwind-protect
+            (with-current-buffer buf
+              (dotimes (i 3)
+                (should (eq (and (memq i shown) t)
+                            (and (string-match-p (format "answer %d" i) (ach--text)) t))))
+              (should (eq (and note t)
+                          (and (string-match-p "truncated history" (ach--text)) t)))
+              (when note (should (string-match-p note (ach--text)))))
+          (kill-buffer buf))))))
+
 (provide 'test-arc-chat)
