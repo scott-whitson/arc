@@ -6,7 +6,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
 ## Steps
 
-1. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc-chat")`. It returns `"/home/scott/projects/arc/arc-chat.el"`.
+1. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc-chat")`. It returns a path ending in `projects/arc/arc-chat.el`, or `.elc` if compiled. Then run `git -C ~/projects/arc log --oneline -1`. It shows the merge of `feat/chat-look`.
 
    Verdict: pass / fail / note:
 
@@ -20,7 +20,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
    Verdict: pass / fail / note:
 
-3. Start agent-shell's Claude in the scratch project. Open `/tmp/arc-look-scratch/notes.txt`, then press `C-c C-'`. Agent-shell keeps its own keys, `C-c C-'` and `C-c p`, until you apply `~/projects/arc/.private-history/chat-switch/APPLY.md`, which is the last step of this test.
+3. Start agent-shell's Claude in the scratch project. Open `/tmp/arc-look-scratch/notes.txt`, then press `C-c C-'`. Agent-shell keeps its own keys, `C-c C-'` and `C-c p`, until you apply `~/projects/arc/.private-history/chat-switch/APPLY.md`, as the "Switching over" section describes.
 
    Expected: an agent-shell Claude buffer opens.
 
@@ -40,7 +40,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
 6. Compare the idle prompt and the busy prompt. Both buffers show a prompt before you type. In step 7 the ARC prompt changes while the agent works.
 
-   Expected: the idle prompts look the same. While busy, ARC's prompt shows `Claude|> ` with a spinning bar, and returns to `Claude> ` when the turn ends.
+   Expected: the idle prompts look the same. While busy, ARC's prompt shows `Claude|> ` with a spinning bar, and returns to `Claude> ` when the turn ends. For pi the prompt reads `Pi|> ` and `Pi> `.
 
    Verdict: pass / fail / note:
 
@@ -66,13 +66,13 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
    Verdict: pass / fail / note:
 
-10. Compare the permission menu with `arc-chat-permission-mode` off. Run the step 7 prompt again in each buffer, with a fresh edit, and stop at the permission request.
+10. Compare the permission menu with `arc-chat-permission-mode` off. First reset the file with `git -C /tmp/arc-look-scratch checkout notes.txt`, because step 7 already changed `beta`. Then run the step 7 prompt again in each buffer and stop at the permission request.
 
     Expected: the request shows in the buffer in both. In ARC, `C-c C-p` opens the permission menu. Agent-shell uses its own transient permission menu.
 
     Verdict: pass / fail / note:
 
-11. Turn on `arc-chat-permission-mode`, which is ARC's replacement for `agent-shell-permission-transient`. Run `M-x arc-chat-permission-mode`, then start another request that needs permission in the ARC buffer.
+11. Turn on `arc-chat-permission-mode`, which is ARC's replacement for `agent-shell-permission-transient`. Run `M-x arc-chat-permission-mode`, then reset the file again with `git -C /tmp/arc-look-scratch checkout notes.txt` and send the step 7 prompt in the ARC buffer.
 
     Expected: the menu opens only when the window showing that session's chat buffer is selected. Its keys are `y` to allow once, `!` to allow always, `n` to reject, `v` to view a diff and `q` to defer. While another window is selected, the menu stays closed and the request waits. Selecting the session's window opens it. A typed `y` or `n` in that window answers the request, as with the upstream package. Press `v` and check the diff opens, then answer with `y`.
 
@@ -86,7 +86,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
 13. Test steering. Send the counting prompt again. While it runs, type "Stop counting and say done." and press `M-RET`.
 
-    Expected: the text goes into the running turn at once, without waiting for the turn to end, and the agent acts on it. Agent-shell does the same with its own steer key.
+    Expected: the text goes into the running turn at once, without waiting for the turn to end, and the agent acts on it. Agent-shell steers with `M-RET` too (`agent-shell-submit-override`) and does the same.
 
     Verdict: pass / fail / note:
 
@@ -114,9 +114,9 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
     Verdict: pass / fail / note:
 
-18. Repeat with pi on rafik. Whistle has no `pi-bolt`, so this step and steps 19 to 21 run on rafik only. Start agent-shell's pi with `C-c p` and ARC's pi with `M-x arc-session-new-pi`, both from `notes.txt`. Then repeat steps 5 to 9 and 12 to 15 with the step 7 prompt.
+18. Repeat with pi on rafik. Whistle has no `pi-bolt`, so steps 18, 20 and 21 run on rafik only, and step 19 runs on whistle. Start agent-shell's pi with `C-c p` and ARC's pi with `M-x arc-session-new-pi`, both from `notes.txt`. Then repeat steps 5 to 9 and 12 to 15 with the step 7 prompt.
 
-    Expected: both start and behave as the claude pair did. Pi may skip permission prompts; record that and skip steps 10 and 11 for pi.
+    Expected: both start and behave as the claude pair did. The busy prompt reads `Pi|> ` instead of `Claude|> `. Pi may skip permission prompts; record that and skip steps 10 and 11 for pi.
 
     Verdict: pass / fail / note:
 
@@ -142,7 +142,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
     Verdict: pass / fail / note:
 
-22. If a step fails, record the step number, the text of any error in `*Messages*`, and a screenshot of both buffers.
+If a step fails, record the step number, the text of any error in `*Messages*`, and a screenshot of both buffers.
 
 ## Switching over
 
