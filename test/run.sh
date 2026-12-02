@@ -42,6 +42,11 @@ emacs_args+=(--eval "(setq arc-db-directory \"$scratch_db\")")
 scratch_crew="$(mktemp -d)"
 emacs_args+=(--eval "(setq arc-crew-directory \"$scratch_crew/\")")
 
+# A chat buffer keeps its input ring under `arc-shell-root-path', which
+# defaults to `user-emacs-directory'.  Suites that open one write there.
+scratch_shell="$(mktemp -d)"
+emacs_args+=(--eval "(setq arc-shell-root-path \"$scratch_shell/\")")
+
 # Likewise no suite may read the operator's configuration file
 # (~/.config/arc/config.eld, see `arc-config-file'): it would replace the
 # index plan, collections, scopes and embedder the suites assume with
@@ -69,7 +74,7 @@ total_tests=0
 unisolated=()
 skipped=0
 log="$(mktemp)"
-trap 'rm -f "$log"; rm -rf "$scratch_db" "$scratch_crew"' EXIT
+trap 'rm -f "$log"; rm -rf "$scratch_db" "$scratch_crew" "$scratch_shell"' EXIT
 for f in test/test-*.el; do
   echo "== $f"
   emacs "${emacs_args[@]}" -l test/stub-embedder.el -l "$f" -f ert-run-tests-batch-and-exit 2>&1 | tee "$log"

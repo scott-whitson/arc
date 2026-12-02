@@ -1,4 +1,4 @@
-;;; arc-chat.el --- one buffer per agent session, drawn with ewoc -*- lexical-binding: t; -*-
+;;; arc-chat.el --- one buffer per agent session, on arc-shell -*- lexical-binding: t; -*-
 ;; Copyright (C) 2026 Scott Whitson
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Commentary:
@@ -9,23 +9,31 @@
 ;; through `arc-session-send', `-cancel', `-steer' and `-answer', so the
 ;; buffer works the same on any backend.
 ;;
-;; The transcript is an `ewoc' with one node per entry.  An agent reply
-;; arrives as many small updates, so the subscriber redraws only the node
-;; of the entry that changed.  Redrawing the whole buffer per chunk would
-;; make the text jump under the person reading it.
+;; The buffer is an `arc-shell' buffer, as agent-shell's is a shell-maker
+;; one: `arc-chat-mode' comes from `arc-shell-define-major-mode', and the
+;; prompt, its input ring and history search are arc-shell's.  The prompt
+;; is the backend's name, as agent-shell's is: "Claude> ", "Pi> ".
 ;;
-;; The prompt is plain buffer text after the ewoc's footer, behind a marker.
-;; Everything before the marker is `read-only', so the transcript cannot be
-;; edited by accident.  The ewoc writes with `inhibit-read-only', and the
-;; last character before the marker is `rear-nonsticky' so the first
-;; character typed in the prompt does not inherit `read-only'.  Nodes are
-;; inserted before the footer, which is before the marker, so a point
-;; inside the prompt moves with the text and stays where the person typed.
+;; The session owns the turn.  Many `user' entries never pass through the
+;; prompt: crew sends and steers, queued prompts sent when a turn ends, and
+;; `session/load' replay.  So RET only hands the typed text to
+;; `arc-session-send' and draws nothing, and the event wiring draws every
+;; `user' entry, whatever sent it, the way comint's echo looks: the prompt
+;; string, the input, and arc-shell's hidden end-of-prompt marker.
+;; arc-shell's busy flag follows the session's status, and arc-shell's own
+;; request ids and finish callbacks are not used.
+;;
+;; The prompt stays at the end of the buffer for the whole turn, as with
+;; agent-shell's persistent prompt.  Every entry is drawn above it, so text
+;; typed there while a reply streams stays where it is.  An agent reply
+;; arrives as many small updates, so an update redraws only its own entry,
+;; found by its `arc-entry-id' text property.
 ;;
 ;; Permission keys (`y', `a', `n') sit in a `keymap' text property on the
 ;; permission entry, so they are active only there and typing the same
 ;; letters in the prompt inserts them.  A conflict entry (an agent's write
-;; over unsaved edits) has `k', `t' and `d' the same way.
+;; over unsaved edits) has `k', `t' and `d' the same way, and a tool entry
+;; `TAB'.  These drawings are interim: agent-shell's replace them.
 ;;
 ;; The subscriber runs unprotected inside the session's own transitions, so
 ;; a drawing error here must not escape: it is reported with `message' and
@@ -34,19 +42,24 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'ewoc)
+(require 'comint)
 (require 'diff)
 (require 'diff-mode)
 (require 'arc-session)
+(require 'arc-shell)
 
 (defvar-local arc-chat--session nil "The session this buffer shows.")
-(defvar-local arc-chat--ewoc nil "The ewoc holding the transcript.")
-(defvar-local arc-chat--nodes nil "Hash table from entry id to its ewoc node.")
+(defvar-local arc-chat--starts nil
+  "Hash table from entry id to a marker at the start of its drawing.
+Markers advance on insertion, so an entry redrawn just before another
+pushes the other's start along; `arc-chat--render' resets its own.")
 (defvar-local arc-chat--open nil "Hash table of the ids of expanded entries.")
-(defvar-local arc-chat--prompt-start nil "Marker where the prompt text begins.")
 (defvar-local arc-chat--fence-cache nil
   "Hash table from (LANG . CODE) to fontified text of closed code blocks.")
 (defvar-local arc-chat--subscriber nil "This buffer's function on the events hook.")
+
+(defvar arc-chat-before-send-hook nil
+  "Hook run in the chat buffer before its prompt text is sent or steered.")
 
 (defconst arc-chat--lang-modes
   '(("elisp" . emacs-lisp-mode) ("el" . emacs-lisp-mode)
@@ -158,9 +171,14 @@ starts at the first hunk and the entry's path is put in its place."
      ((plist-get item :content)
       (arc-chat--insert-content (plist-get item :content))))))
 
+(defvar arc-chat--tool-map
+  (define-keymap "TAB" #'arc-chat-toggle)
+  "Keys of a tool entry, attached to its text.")
+
 (defun arc-chat--insert-tool (entry)
   "Insert tool ENTRY: one line, and its content when it is expanded."
-  (let ((open (gethash (plist-get entry :id) arc-chat--open)))
+  (let ((open (gethash (plist-get entry :id) arc-chat--open))
+        (start (point)))
     (insert (string-join
              (delq nil (list (if open "▾" "▸")
                              (plist-get entry :kind)
@@ -170,7 +188,8 @@ starts at the first hunk and the entry's path is put in its place."
     (when open
       (dolist (item (append (plist-get entry :content) nil))
         (insert "\n")
-        (arc-chat--insert-content item)))))
+        (arc-chat--insert-content item)))
+    (put-text-property start (point) 'keymap arc-chat--tool-map)))
 
 (defvar arc-chat--permission-map
   (define-keymap
@@ -268,25 +287,26 @@ starts at the first hunk and the entry's path is put in its place."
     (insert (format "\n  [%s] %s" (or (plist-get item :status) "pending")
                     (or (plist-get item :content) "")))))
 
-(defun arc-chat--print (entry)
-  "Print ENTRY at point; the ewoc pretty-printer.
-An error while drawing leaves a one-line stand-in, so the node is always
-whole and later updates of the entry can draw it properly."
-  (let ((start (point)))
-    (condition-case err
-        (arc-chat--draw entry)
-      (error
-       (delete-region start (point))
-       (insert (propertize (format "[could not draw this entry: %s]"
-                                   (error-message-string err))
-                           'face 'error))))
-    (put-text-property start (point) 'arc-entry-id (plist-get entry :id))))
+(defun arc-chat--insert-user (entry)
+  "Insert user ENTRY as comint echoes a submitted input.
+That is the prompt, the input, a newline, arc-shell's hidden
+end-of-prompt marker and another newline, as arc-shell leaves them."
+  (insert (propertize (arc-shell-prompt arc-shell--config)
+                      'font-lock-face '(comint-highlight-prompt comint-highlight-prompt)
+                      'field 'output)
+          (propertize (or (plist-get entry :text) "")
+                      'font-lock-face 'comint-highlight-input)
+          "\n"
+          (propertize "<arc-shell-end-of-prompt>"
+                      'arc-shell--marker t
+                      'invisible (not arc-shell--show-invisible-markers)
+                      'field 'output)
+          (propertize "\n" 'field 'output)))
 
 (defun arc-chat--draw (entry)
   "Insert the text of ENTRY at point, by type."
   (let ((text (or (plist-get entry :text) "")))
     (pcase (plist-get entry :type)
-      ('user (insert (propertize (string-trim-right text) 'face 'bold)))
       ('agent (arc-chat--insert-text text))
       ('thought (insert (propertize (string-trim-right text) 'face 'shadow)))
       ('notice (insert (propertize (string-trim-right text) 'face 'shadow)))
@@ -297,15 +317,61 @@ whole and later updates of the entry can draw it properly."
       ('proposal (arc-chat--insert-proposal entry))
       (_ (insert (format "%S" entry))))))
 
-(defun arc-chat--seal (from)
-  "Make the transcript from FROM up to the prompt `read-only'.
-The newlines the ewoc adds between nodes are part of the range."
-  (let ((inhibit-read-only t))
-    (put-text-property from arc-chat--prompt-start 'read-only t)
-    ;; `read-only' is rear-sticky; without this the prompt's first
-    ;; character would be refused.
-    (put-text-property (1- arc-chat--prompt-start) arc-chat--prompt-start
-                       'rear-nonsticky t)))
+(defun arc-chat--print (entry)
+  "Insert ENTRY at point: a user echo, or another entry and a blank line.
+An error while drawing leaves a one-line stand-in, so the entry always
+has text and later updates of it can draw it properly."
+  (if (eq (plist-get entry :type) 'user)
+      (arc-chat--insert-user entry)
+    (let ((start (point)))
+      (condition-case err
+          (arc-chat--draw entry)
+        (error
+         (delete-region start (point))
+         (insert (propertize (format "[could not draw this entry: %s]"
+                                     (error-message-string err))
+                             'face 'error))))
+      (insert "\n\n")
+      (put-text-property start (point) 'field 'output))))
+
+(defun arc-chat--entry-end (start)
+  "Return the end of the entry drawing that begins at START."
+  (next-single-property-change start 'arc-entry-id nil
+                               (marker-position (car comint-last-prompt))))
+
+(defun arc-chat--render (entry)
+  "Draw ENTRY above the prompt, or redraw it in place once it is drawn.
+Text typed at the prompt is left alone, and point keeps its place: its
+offset inside the entry, or its place in the text around it."
+  (let* ((id (plist-get entry :id))
+         (start (gethash id arc-chat--starts))
+         (prompt (car comint-last-prompt))
+         (type (marker-insertion-type prompt))
+         (inhibit-read-only t)
+         (buffer-undo-list t))
+    (save-restriction
+      (widen)
+      (let* ((from (if start (marker-position start) (marker-position prompt)))
+             (to (if start (arc-chat--entry-end from) from))
+             (offset (and (<= from (point)) (< (point) to) (- (point) from)))
+             (here (copy-marker (point) (>= (point) to))))
+        ;; The prompt and what is typed after it move down past new text.
+        (set-marker-insertion-type prompt t)
+        (unwind-protect
+            (progn
+              (delete-region from to)
+              (goto-char from)
+              (arc-chat--print entry)
+              (setq to (point))
+              (add-text-properties from to `(arc-entry-id ,id read-only t
+                                             front-sticky (read-only)
+                                             rear-nonsticky t))
+              (if start
+                  (set-marker start from)
+                (puthash id (copy-marker from t) arc-chat--starts)))
+          (set-marker-insertion-type prompt type)
+          (goto-char (if offset (min (+ from offset) to) here))
+          (set-marker here nil))))))
 
 ;;;; Header
 
@@ -320,39 +386,34 @@ The newlines the ewoc adds between nodes are part of the range."
 
 ;;;; Events
 
-(defun arc-chat--add (entry)
-  "Append a node for ENTRY before the prompt."
-  (let* ((inhibit-read-only t)
-         (node (ewoc-enter-last arc-chat--ewoc entry)))
-    (puthash (plist-get entry :id) node arc-chat--nodes)
-    (arc-chat--seal (ewoc-location node))))
+(defun arc-chat--live-prompt-p ()
+  "Return non-nil when the last prompt is live: only input follows it.
+As `agent-shell--live-input-prompt-p': output after it would make it a
+stale prompt, and the next one has to be printed."
+  (when-let* ((prompt comint-last-prompt)
+              (end (marker-position (cdr prompt)))
+              ((< (marker-position (car prompt)) end)))
+    (not (text-property-any end (point-max) 'field 'output))))
 
-(defun arc-chat--node-end (start)
-  "Return the end of the entry text that begins at START."
-  (or (next-single-property-change start 'arc-entry-id nil arc-chat--prompt-start)
-      arc-chat--prompt-start))
-
-(defun arc-chat--redraw (entry)
-  "Redraw only the node of ENTRY, keeping point's offset inside it.
-`ewoc-invalidate' deletes and reinserts the text, which would otherwise
-send the reader's point to the node start on every streamed chunk."
-  (when-let* ((node (gethash (plist-get entry :id) arc-chat--nodes)))
-    (let* ((inhibit-read-only t)
-           (start (ewoc-location node))
-           (end (arc-chat--node-end start))
-           (offset (and (<= start (point) end) (- (point) start))))
-      (ewoc-invalidate arc-chat--ewoc node)
-      (arc-chat--seal (ewoc-location node))
-      (when offset
-        (goto-char (min (+ (ewoc-location node) offset)
-                        (arc-chat--node-end (ewoc-location node))))))))
+(defun arc-chat--follow-status ()
+  "Make arc-shell's busy flag follow the session's status.
+`working' sets it.  Any other status clears it and brings the prompt
+back, as `agent-shell--finish-output' does: a live prompt is kept, so
+only `arc-shell-finish-output-hook' runs."
+  (if (eq (arc-session-status arc-chat--session) 'working)
+      (setq arc-shell--busy t)
+    (setq arc-shell--busy nil)
+    (unless (arc-chat--live-prompt-p)
+      (arc-shell--output-filter (arc-shell--process)
+                                (arc-shell-prompt arc-shell--config)))
+    (run-hooks 'arc-shell-finish-output-hook)))
 
 (defun arc-chat--handle (event entry)
   "Update this buffer for session EVENT and ENTRY."
   (pcase event
-    ('entry-added (arc-chat--add entry))
-    ('entry-updated (arc-chat--redraw entry))
-    ((or 'status-changed 'info-changed 'ended) (force-mode-line-update))))
+    ((or 'entry-added 'entry-updated) (arc-chat--render entry))
+    ('status-changed (arc-chat--follow-status) (force-mode-line-update))
+    ((or 'info-changed 'ended) (force-mode-line-update))))
 
 (defun arc-chat--make-subscriber (buffer session)
   "Return the hook function that feeds BUFFER with events of SESSION."
@@ -369,30 +430,41 @@ send the reader's point to the node start on every streamed chunk."
 
 ;;;; Commands
 
-(defun arc-chat--prompt-text ()
-  "Return the prompt text, or signal an error when it is blank."
+(defun arc-chat--input-start ()
+  "Return where the text typed at the prompt begins."
+  (marker-position (cdr comint-last-prompt)))
+
+(defun arc-chat--input ()
+  "Return the text typed at the prompt, trimmed, or nil when it is blank."
   (let ((text (string-trim (buffer-substring-no-properties
-                            arc-chat--prompt-start (point-max)))))
-    (when (string-empty-p text) (user-error "The prompt is empty"))
+                            (arc-chat--input-start) (point-max)))))
+    (unless (string-empty-p text) text)))
+
+(defun arc-chat--take-input ()
+  "Clear the prompt and return its text, or signal when it is blank.
+`arc-chat-before-send-hook' runs first, and the text joins the input ring."
+  (let ((text (or (arc-chat--input) (user-error "The prompt is empty"))))
+    (run-hooks 'arc-chat-before-send-hook)
+    (comint-add-to-input-history text)
+    (arc-shell--write-input-ring-history arc-shell--config)
+    (delete-region (arc-chat--input-start) (point-max))
     text))
 
-(defun arc-chat--clear-prompt ()
-  "Delete the prompt text."
-  (delete-region arc-chat--prompt-start (point-max)))
-
-(defun arc-chat-send ()
-  "Send the prompt text to the session and clear the prompt."
-  (interactive)
-  (let ((text (arc-chat--prompt-text)))
-    (arc-chat--clear-prompt)
-    (arc-session-send arc-chat--session text)))
+(defun arc-chat-send (&optional steer)
+  "Send the prompt text to the session, which queues it while busy.
+The session draws the prompt as its `user' entry.  With a prefix
+argument STEER, steer instead, as \\[arc-chat-steer].  At a blank prompt
+while idle, behave as arc-shell does: leave it and print a fresh one."
+  (interactive "P")
+  (cond (steer (arc-chat-steer))
+        ((arc-chat--input)
+         (arc-session-send arc-chat--session (arc-chat--take-input)))
+        ((not (arc-shell-busy)) (arc-shell-submit))))
 
 (defun arc-chat-steer ()
   "Redirect the running turn with the prompt text, and clear the prompt."
   (interactive)
-  (let ((text (arc-chat--prompt-text)))
-    (arc-chat--clear-prompt)
-    (arc-session-steer arc-chat--session text)))
+  (arc-session-steer arc-chat--session (arc-chat--take-input)))
 
 (defun arc-chat-cancel ()
   "Cancel the session's running turn."
@@ -402,16 +474,14 @@ send the reader's point to the node start on every streamed chunk."
 (defun arc-chat-toggle ()
   "Expand or collapse the tool entry at point."
   (interactive)
-  (unless (< (point) arc-chat--prompt-start)
-    (user-error "Not on an entry"))
-  (let* ((node (ewoc-locate arc-chat--ewoc))
-         (entry (ewoc-data node))
-         (id (plist-get entry :id)))
+  (let* ((id (get-text-property (point) 'arc-entry-id))
+         (entry (and id (arc-session--entry arc-chat--session id))))
+    (unless entry (user-error "Not on an entry"))
     (when (eq (plist-get entry :type) 'tool)
       (if (gethash id arc-chat--open)
           (remhash id arc-chat--open)
         (puthash id t arc-chat--open))
-      (arc-chat--redraw entry))))
+      (arc-chat--render entry))))
 
 (defun arc-chat--answer (choice)
   "Answer the head permission request with CHOICE."
@@ -445,19 +515,84 @@ send the reader's point to the node start on every streamed chunk."
 (defun arc-chat-proposal-approve () "Approve the proposal at point." (interactive) (arc-chat--proposal-act 'approve))
 (defun arc-chat-proposal-apply () "Apply the proposal at point and reload ARC." (interactive) (arc-chat--proposal-act 'apply))
 
-(defvar-keymap arc-chat-mode-map
-  :doc "Keys of the session buffer."
-  "C-c C-c" #'arc-chat-send
-  "C-c C-k" #'arc-chat-cancel
-  "C-c C-s" #'arc-chat-steer
-  "TAB" #'arc-chat-toggle)
+;;;; Sending a region
 
-(define-derived-mode arc-chat-mode nil "ARC-Chat"
-  "Major mode of an agent session buffer; see `arc-chat-open'."
-  (setq-local word-wrap t
-              truncate-lines nil
-              buffer-undo-list t
-              header-line-format '(:eval (arc-chat--header))))
+(defun arc-chat--region-text (start end project)
+  "Return the text from START to END as `agent-shell-send-region' sends it.
+In a file buffer that is the file and lines, relative to PROJECT when
+inside it, then the text."
+  ;; ponytail: agent-shell makes the location a link and shows at most
+  ;; five numbered lines; this sends the plain text.  Port
+  ;; `agent-shell--get-region-context' when the chat shows links.
+  (let ((text (buffer-substring-no-properties start end))
+        (file (buffer-file-name)))
+    (when (and file (file-in-directory-p file project))
+      (setq file (file-relative-name file project)))
+    (if (not file)
+        text
+      (let ((first (line-number-at-pos start))
+            (last (save-excursion
+                    (goto-char end)
+                    (when (and (bolp) (> end start)) (backward-char))
+                    (line-number-at-pos))))
+        (concat (if (= first last) (format "%s:%d" file first)
+                  (format "%s:%d-%d" file first last))
+                "\n\n" text)))))
+
+(defun arc-chat--region-target ()
+  "Return the chat buffer a region goes to.
+The most recently used one whose session's project holds this buffer's
+directory, else the most recently used one."
+  (let ((chats (cl-remove-if-not (lambda (b) (eq (buffer-local-value 'major-mode b)
+                                                 'arc-chat-mode))
+                                 (buffer-list))))
+    (or (cl-find-if (lambda (b)
+                      (file-in-directory-p
+                       default-directory
+                       (arc-session-project (buffer-local-value 'arc-chat--session b))))
+                    chats)
+        (car chats)
+        (user-error "No ARC chat buffer"))))
+
+(defun arc-chat-send-region (start end)
+  "Quote the text from START to END into a session's prompt.
+As `agent-shell-send-region': nothing is sent, and the chat buffer is
+shown with point after the text.  The session is the one
+`arc-chat--region-target' picks."
+  (interactive "r")
+  (let* ((buffer (arc-chat--region-target))
+         (text (arc-chat--region-text
+                start end
+                (arc-session-project (buffer-local-value 'arc-chat--session buffer)))))
+    (deactivate-mark)
+    (pop-to-buffer buffer)
+    (goto-char (point-max))
+    (insert "\n\n" text)))
+
+;;;; The mode
+
+(defvar-keymap arc-chat-mode-map
+  :parent arc-shell-mode-map
+  :doc "Keys of the session buffer."
+  "<remap> <comint-send-input>" #'arc-chat-send
+  "<remap> <comint-delchar-or-maybe-eof>" #'delete-char
+  "<remap> <comint-history-isearch-backward-regexp>" #'arc-shell-search-history
+  "C-c C-c" #'arc-chat-cancel
+  "M-RET" #'arc-chat-steer
+  "M-<return>" #'arc-chat-steer)
+
+(defconst arc-chat--shell-name "arc-chat"
+  "The arc-shell config name: it names `arc-chat-mode' and its map.")
+
+;; RET is `arc-chat-send', so no input reaches arc-shell's `execute-command'.
+(arc-shell-define-major-mode (make-arc-shell-config :name arc-chat--shell-name)
+                             arc-chat-mode-map)
+(declare-function arc-chat-mode "arc-chat")
+
+(defun arc-chat--prompt (backend-name)
+  "Return the prompt for a backend named BACKEND-NAME, as agent-shell's.
+\"claude\" gives \"Claude> \" and \"pi\" gives \"Pi> \"."
+  (concat (capitalize backend-name) "> "))
 
 ;;;; Entry points
 
@@ -469,9 +604,7 @@ send the reader's point to the node start on every streamed chunk."
 (defun arc-chat-draft-p (session)
   "Return non-nil when SESSION's chat buffer holds unsent prompt text."
   (when-let* ((buffer (arc-chat-buffer session)))
-    (with-current-buffer buffer
-      (not (string-blank-p (buffer-substring-no-properties
-                            arc-chat--prompt-start (point-max)))))))
+    (with-current-buffer buffer (and (arc-chat--input) t))))
 
 (defun arc-chat-open (session)
   "Return SESSION's chat buffer, creating it and drawing its entries first."
@@ -479,20 +612,26 @@ send the reader's point to the node start on every streamed chunk."
       (with-current-buffer
           (generate-new-buffer (format "*arc: %s*" (arc-session-title session)))
         (arc-chat-mode)
+        (let ((prompt (arc-chat--prompt
+                       (arc-backend-name (arc-session-backend session)))))
+          (setq-local arc-shell--buffer-name-override (buffer-name)
+                      arc-shell-prompt-before-killing-buffer nil)
+          (arc-shell--initialize (make-arc-shell-config
+                                  :name arc-chat--shell-name
+                                  :prompt prompt
+                                  :prompt-regexp (regexp-quote prompt))))
         (setq arc-chat--session session
-              arc-chat--nodes (make-hash-table)
+              arc-chat--starts (make-hash-table)
               arc-chat--open (make-hash-table)
               arc-chat--fence-cache (make-hash-table :test #'equal)
-              arc-chat--ewoc (ewoc-create
-                              #'arc-chat--print nil
-                              "─── prompt: C-c C-c send, C-c C-s steer, C-c C-k cancel ───\n"))
-        (setq arc-chat--prompt-start (copy-marker (point-max)))
-        (arc-chat--seal (point-min))
-        (dolist (entry (arc-session-entries session))
-          (arc-chat--add entry))
+              header-line-format '(:eval (arc-chat--header)))
+        (let ((arc-shell-inhibit-auto-scroll t))
+          (mapc #'arc-chat--render (arc-session-entries session)))
+        (setq arc-shell--busy (eq (arc-session-status session) 'working))
         (setq arc-chat--subscriber (arc-chat--make-subscriber (current-buffer) session))
         (add-hook 'arc-session-events-functions arc-chat--subscriber)
         (add-hook 'kill-buffer-hook #'arc-chat--unsubscribe nil t)
+        (set-buffer-modified-p nil)
         (goto-char (point-max))
         (current-buffer))))
 

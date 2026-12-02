@@ -8,11 +8,16 @@
 (require 'arc-chat)
 (require 'arc-test-helpers)
 
+(defvar ach--shell-root (make-temp-file "arc-chat-shell" t)
+  "Scratch `arc-shell-root-path', so the input ring is not written to the
+real `user-emacs-directory'.")
+
 (defmacro ach--with-chat (vars &rest body)
   "Run BODY with (SESSION BACKEND BUFFER) bound by VARS, the buffer current.
 The hook is bound to nil so no other subscriber sees the events."
   (declare (indent 1))
   `(let* ((arc-session-events-functions nil)
+          (arc-shell-root-path ach--shell-root)
           (,(cadr vars) (make-arc-test-backend))
           (,(car vars) (arc-session-create ,(cadr vars) "/proj" "t"))
           (,(caddr vars) (arc-chat-open ,(car vars))))
@@ -22,6 +27,18 @@ The hook is bound to nil so no other subscriber sees the events."
 (defun ach--text ()
   "Return the buffer text without properties."
   (buffer-substring-no-properties (point-min) (point-max)))
+
+(defun ach--input ()
+  "Return the text typed at the prompt."
+  (buffer-substring-no-properties (arc-chat--input-start) (point-max)))
+
+(defun ach--count (string)
+  "Return how many times STRING occurs in the buffer."
+  (let ((case-fold-search nil) (n 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (search-forward string nil t) (cl-incf n)))
+    n))
 
 (ert-deftest ach-an-added-entry-appears ()
   (ach--with-chat (s b buf)
@@ -54,7 +71,7 @@ The hook is bound to nil so no other subscriber sees the events."
     (should-error (delete-region (point-min) (point)) :type 'text-read-only)
     (goto-char (point-max))
     (insert "typed")
-    (should (equal (buffer-substring-no-properties arc-chat--prompt-start (point-max))
+    (should (equal (ach--input)
                    "typed"))))
 
 (ert-deftest ach-the-prompt-keeps-point-as-the-transcript-grows ()
@@ -63,7 +80,7 @@ The hook is bound to nil so no other subscriber sees the events."
     (insert "abc")
     (arc-session-add-entry s '(:type agent :text "more"))
     (should (= (point) (point-max)))
-    (should (equal (buffer-substring-no-properties arc-chat--prompt-start (point-max))
+    (should (equal (ach--input)
                    "abc"))))
 
 (ert-deftest ach-send-takes-the-prompt-text-and-clears-it ()
@@ -72,7 +89,7 @@ The hook is bound to nil so no other subscriber sees the events."
     (goto-char (point-max))
     (insert "do the thing")
     (arc-chat-send)
-    (should (equal (buffer-substring-no-properties arc-chat--prompt-start (point-max)) ""))
+    (should (equal (ach--input) ""))
     (should (equal (arc-test-backend-methods b 'prompt) (list (list s "do the thing"))))
     (should (string-match-p "do the thing" (ach--text)))))
 
@@ -161,6 +178,7 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
 
 (ert-deftest ach-killing-the-buffer-unsubscribes-and-keeps-the-session ()
   (let ((arc-session-events-functions nil)
+        (arc-shell-root-path ach--shell-root)
         (b (make-arc-test-backend)))
     (let* ((s (arc-session-create b "/proj" "k"))
            (buf (arc-chat-open s)))
@@ -340,5 +358,182 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
     (ach--proposal '(:status "accepted" :static "ok" :test "ok"
                      :before (0.5406) :after (0.5412)))
     (should (ach--has "score 0.5406 -> 0.5412"))))
+
+;;;; The mode and the prompt
+
+(ert-deftest achat-public-surface ()
+  (dolist (f '(arc-chat-open arc-chat-buffer arc-chat-draft-p
+               arc-chat--proposal-applicable-p arc-chat--render
+               arc-chat-send arc-chat-cancel arc-chat-steer arc-chat-toggle
+               arc-chat-allow arc-chat-always arc-chat-deny
+               arc-chat-conflict-keep arc-chat-conflict-take arc-chat-conflict-diff
+               arc-chat-proposal-diff arc-chat-proposal-approve arc-chat-proposal-apply
+               arc-chat-send-region arc-chat-mode))
+    (should (fboundp f)))
+  (should (boundp 'arc-chat-before-send-hook))
+  (ach--with-chat (s b buf)
+    (should (eq major-mode 'arc-chat-mode))
+    (should (eq (current-local-map) arc-chat-mode-map))
+    (should (eq (key-binding (kbd "M-RET")) #'arc-chat-steer))
+    (should (eq (key-binding (kbd "C-c C-c")) #'arc-chat-cancel))
+    (should (eq (key-binding (kbd "RET")) #'arc-chat-send))))
+
+(ert-deftest achat-the-prompt-names-the-backend ()
+  (should (equal (arc-chat--prompt "claude") "Claude> "))
+  (should (equal (arc-chat--prompt "pi") "Pi> "))
+  (ach--with-chat (s b buf)
+    (should (equal (ach--text) "Test> "))))
+
+(ert-deftest achat-submit-calls-session-send ()
+  (ach--with-chat (s b buf)
+    (setf (arc-session-status s) 'idle)
+    (goto-char (point-max))
+    (insert "  do the thing \n")
+    (let ((sent nil))
+      (cl-letf* ((orig (symbol-function 'arc-session-send))
+                 ((symbol-function 'arc-session-send)
+                  (lambda (session text)
+                    (push (list session text (ach--input)) sent)
+                    (funcall orig session text))))
+        (call-interactively (key-binding (kbd "RET"))))
+      ;; Sent trimmed, once, with the prompt already cleared.
+      (should (equal sent (list (list s "do the thing" ""))))
+      (should (equal (arc-test-backend-methods b 'prompt) (list (list s "do the thing"))))
+      (should (equal (ring-ref comint-input-ring 0) "do the thing")))))
+
+(ert-deftest achat-user-entry-drawn-once ()
+  (ach--with-chat (s b buf)
+    (setf (arc-session-status s) 'idle)
+    ;; Typed at the prompt.
+    (goto-char (point-max))
+    (insert "typed one")
+    (arc-chat-send)
+    (should (= (ach--count "Test> typed one\n") 1))
+    ;; Sent by the crew, never through the prompt; queued while working.
+    (arc-session-send s "crew nudge")
+    (should (= (ach--count "crew nudge") 0))
+    (arc-session-turn-ended s "end_turn")
+    (should (= (ach--count "Test> crew nudge\n") 1))
+    ;; Sent while idle by the crew.
+    (arc-session-turn-ended s "end_turn")
+    (arc-session-send s "direct")
+    (should (= (ach--count "Test> direct\n") 1))
+    ;; The echo is comint's: prompt face, input face, then the hidden marker.
+    (goto-char (point-min))
+    (search-forward "Test> typed one")
+    (should (equal (get-text-property (match-beginning 0) 'font-lock-face)
+                   '(comint-highlight-prompt comint-highlight-prompt)))
+    (should (eq (get-text-property (- (point) 1) 'font-lock-face) 'comint-highlight-input))
+    (should (looking-at "\n<arc-shell-end-of-prompt>\n"))
+    (should (get-text-property (1+ (point)) 'invisible))
+    (should (get-text-property (1+ (point)) 'arc-shell--marker))
+    ;; The live prompt is still last, and empty.
+    (should (string-suffix-p "Test> " (ach--text)))
+    (should (equal (ach--input) ""))))
+
+(ert-deftest achat-an-updated-user-entry-redraws-in-place ()
+  ;; A `session/load' replay grows a user entry chunk by chunk.
+  (ach--with-chat (s b buf)
+    (let ((e (arc-session-add-entry s '(:type user :text "hel"))))
+      (arc-session-add-entry s '(:type agent :text "reply"))
+      (arc-session-update-entry s (plist-get e :id) '(:text "hello"))
+      (should (= (ach--count "Test> ") 2))
+      (should (string-match-p "\\`Test> hello\n<arc-shell-end-of-prompt>\nreply" (ach--text))))))
+
+(ert-deftest achat-busy-follows-status ()
+  (ach--with-chat (s b buf)
+    (let ((finished 0))
+      (add-hook 'arc-shell-finish-output-hook (lambda () (cl-incf finished)) nil t)
+      (should-not (arc-shell-busy))
+      (arc-session-set-status s 'working)
+      (should (arc-shell-busy))
+      (should (= finished 0))
+      (arc-session-set-status s 'needs-you)
+      (should-not (arc-shell-busy))
+      (should (= finished 1))
+      (arc-session-set-status s 'working)
+      (should (arc-shell-busy))
+      (arc-session-set-status s 'idle)
+      (should-not (arc-shell-busy))
+      (should (= finished 2))
+      ;; One live prompt, at the end.
+      (should (= (ach--count "Test> ") 1))
+      (should (string-suffix-p "Test> " (ach--text))))))
+
+(ert-deftest achat-a-chat-opened-mid-turn-is-busy ()
+  (let ((arc-session-events-functions nil)
+        (arc-shell-root-path ach--shell-root)
+        (b (make-arc-test-backend)))
+    (let* ((s (arc-session-create b "/proj" "mid"))
+           (_ (arc-session-set-status s 'working))
+           (buf (arc-chat-open s)))
+      (unwind-protect (with-current-buffer buf (should (arc-shell-busy)))
+        (kill-buffer buf)))))
+
+(ert-deftest achat-draft-survives-stream ()
+  (ach--with-chat (s b buf)
+    (setf (arc-session-status s) 'idle)
+    (goto-char (point-max))
+    (insert "sent")
+    (arc-chat-send)
+    (goto-char (point-max))
+    (insert "half a thought")
+    (backward-char 7)
+    (let ((from-end (- (point-max) (point)))
+          (e (arc-session-add-entry s '(:type agent :text "a"))))
+      (dotimes (i 20)
+        (arc-session-update-entry s (plist-get e :id)
+                                  (list :text (make-string (+ 2 i) ?a))))
+      (arc-session-add-entry s '(:type tool :title "Read" :kind "read" :status "pending"))
+      (should (equal (ach--input) "half a thought"))
+      (should (= (- (point-max) (point)) from-end))
+      (should (arc-chat-draft-p s))
+      (should (equal (arc-test-backend-methods b 'prompt) (list (list s "sent"))))
+      (should (string-match-p (concat (make-string 21 ?a) "\n") (ach--text))))))
+
+(ert-deftest achat-before-send-hook-runs ()
+  (ach--with-chat (s b buf)
+    (setf (arc-session-status s) 'idle)
+    (let* ((seen nil)
+           (arc-chat-before-send-hook
+            (list (lambda ()
+                    (push (list (current-buffer)
+                                (arc-test-backend-methods b 'prompt))
+                          seen)))))
+      (goto-char (point-max))
+      (insert "go")
+      (arc-chat-send)
+      (should (equal seen (list (list buf nil))))
+      (should (equal (arc-test-backend-methods b 'prompt) (list (list s "go")))))))
+
+(ert-deftest achat-steer-takes-the-prompt ()
+  (ach--with-chat (s b buf)
+    (setf (arc-test-backend-can-steer b) t)
+    (arc-session-set-status s 'working)
+    (goto-char (point-max))
+    (insert "do this instead")
+    (call-interactively (key-binding (kbd "M-RET")))
+    (should (equal (arc-test-backend-methods b 'steer) (list (list s "do this instead"))))
+    (should (equal (ach--input) ""))
+    (should (= (ach--count "Test> do this instead\n") 1))))
+
+(ert-deftest achat-send-region ()
+  (ach--with-chat (s b buf)
+    (let* ((dir (make-temp-file "achat-region" t))
+           (file (expand-file-name "a.el" dir)))
+      (setf (arc-session-project s) (file-name-as-directory dir))
+      (unwind-protect
+          (with-current-buffer (find-file-noselect file)
+            (insert "one\ntwo\nthree\n")
+            (arc-chat-send-region (point-min) (save-excursion
+                                                (goto-char (point-min))
+                                                (forward-line 2)
+                                                (point)))
+            (with-current-buffer buf
+              (should (equal (ach--input) "\n\na.el:1-2\n\none\ntwo\n"))
+              (should-not (arc-test-backend-methods b 'prompt)))
+            (set-buffer-modified-p nil)
+            (kill-buffer))
+        (delete-directory dir t)))))
 
 (provide 'test-arc-chat)

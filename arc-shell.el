@@ -262,7 +262,7 @@ Optionally use MODE-MAP."
                ,(arc-shell-config-name config)
                ,(format "Major mode for %s shell." (arc-shell-config-name config))
                (use-local-map ',mode-map)))
-    (let ((mode-map-symbol (intern (format "%s-shell-mode-map"
+    (let ((mode-map-symbol (intern (format "%s-mode-map" ;; ARC: modes are NAME-mode (R7).
                                            (downcase (arc-shell-config-name config))))))
       (when (boundp mode-map-symbol)
         (makunbound mode-map-symbol))
@@ -2031,11 +2031,11 @@ should ever reach."
   "Get major mode from CONFIG."
   (unless config
     (error "No arc-shell config available"))
-  (intern (concat (downcase (arc-shell-config-name config)) "-shell-mode")))
+  (intern (concat (downcase (arc-shell-config-name config)) "-mode"))) ;; ARC: modes are NAME-mode (R7).
 
 (defun arc-shell-major-mode-map (config)
   "Get major mode map from CONFIG."
-  (intern (concat (downcase (arc-shell-config-name config)) "-shell-mode-map")))
+  (intern (concat (downcase (arc-shell-config-name config)) "-mode-map"))) ;; ARC: modes are NAME-mode (R7).
 
 (defun arc-shell-process-name (config)
   "Get process name from CONFIG."
