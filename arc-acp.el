@@ -92,9 +92,12 @@ connection can find it.")
         :env (vconcat (mapcar (lambda (kv) (list :name (car kv) :value (cdr kv)))
                               (plist-get server :env)))))
 
-(defun arc-acp--fail (session reason)
-  "Fail SESSION for REASON, and stop its agent."
-  (arc-acp--notice session reason)
+(defun arc-acp--fail (session reason &optional error)
+  "Fail SESSION for REASON, and stop its agent.
+ERROR, the JSON-RPC error (:code :message) when there is one, goes on
+the notice, so a display can show it as the agent's error."
+  (arc-session-add-entry session (append (list :type 'notice :text reason)
+                                         (and error (list :error error))))
   (arc-session-set-status session 'failed)
   (arc-acp--kill session))
 
@@ -110,7 +113,8 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
   (lambda (err)
     (unless (eql (plist-get err :code) -1)
       (arc-acp--fail session (format "The agent failed at %s: %s" what
-                                     (plist-get err :message))))))
+                                     (plist-get err :message))
+                     (list :code (plist-get err :code) :message (plist-get err :message))))))
 
 (defun arc-acp--startup-timeout-fn (session what)
   "Return a function failing SESSION because WHAT timed out."
@@ -120,6 +124,7 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
 
 (defun arc-acp--open-session (session)
   "Send `session/new' for SESSION, then free it for prompts."
+  (arc-session-startup-step session '(:step "Creating session..."))
   (jsonrpc-async-request
    (arc-acp--get session :conn) "session/new"
    (list :cwd (arc-session-project session)
@@ -133,22 +138,47 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
      (let ((wanted (arc-session-model session)))
        (setf (arc-session-backend-id session) (plist-get result :sessionId))
        (arc-acp--keep-info session result)
+       (arc-session-startup-step session '(:ready t))
        (arc-acp--apply-defaults session wanted)))))
+
+(defun arc-acp--default (session what value set then)
+  "Set SESSION's default WHAT to VALUE by calling SET, then call THEN.
+WHAT is \"model\" or \"session mode\".  SET is called with an error
+function and THEN.  Each step goes to `arc-session-startup-step', and a
+refusal too, instead of a notice: as agent-shell, the session goes on
+with what the agent chose."
+  (arc-session-startup-step session (list :setting what :value value))
+  (funcall set
+           (lambda (err)
+             (arc-session-startup-step
+              session (list :unapplied what :value value :message (plist-get err :message))))
+           (lambda ()
+             (unless (cl-find-if (lambda (step) (equal (plist-get step :unapplied) what))
+                                 (arc-session-startup session))
+               (arc-session-startup-step session (list :set what)))
+             (funcall then))))
 
 (defun arc-acp--apply-defaults (session model)
   "Ask SESSION's agent for MODEL and the default mode, then free SESSION.
 MODEL, when non-nil, is the model SESSION was made for.  The mode is the
-backend's in `arc-session-default-modes', asked for only when the agent
-is not in it already.  A refusal is a notice: the session is usable on
-what the agent chose."
+backend's in `arc-session-default-modes', asked for even when the agent
+is in it already, as agent-shell asks."
   (let* ((backend (arc-session-backend session))
          (mode (cdr (assoc (arc-backend-name backend) arc-session-default-modes)))
          (ready (lambda () (arc-acp--ready session)))
-         (then (if (and mode (not (equal mode (arc-backend-mode backend session))))
-                   (lambda () (arc-acp--set-mode session mode ready))
+         (then (if mode
+                   (lambda ()
+                     (arc-acp--default session "session mode" mode
+                                       (lambda (on-error then)
+                                         (arc-acp--set-mode session mode then on-error))
+                                       ready))
                  ready)))
     (if model
-        (arc-acp--set-config session (arc-acp--model-id session) model then)
+        (arc-acp--default session "model" model
+                          (lambda (on-error then)
+                            (arc-acp--set-config session (arc-acp--model-id session) model
+                                                 then on-error))
+                          then)
       (funcall then))))
 
 (defun arc-acp--ready (session)
@@ -207,11 +237,13 @@ RESULT is the reply to `session/new' or `session/load'."
         (plist-put (copy-sequence (arc-session-modes session)) :currentModeId mode-id))
   (arc-session-info-changed session))
 
-(defun arc-acp--ask (session method params what on-result &optional then)
+(defun arc-acp--ask (session method params what on-result &optional then on-error)
   "Send SESSION's agent METHOD with PARAMS, and pass its result to ON-RESULT.
 WHAT says what the request does, for the notice a refusal or a timeout
-adds.  THEN, when non-nil, is called with no argument however the
-request ends, so a startup step goes on whether or not the agent agreed."
+adds.  ON-ERROR, when non-nil, is called with the refusal's error instead
+of that notice.  THEN, when non-nil, is called with no argument however
+the request ends, so a startup step goes on whether or not the agent
+agreed."
   (unless (arc-acp--live-p session)
     (user-error "The agent is not running"))
   (let ((finish (lambda () (when then (funcall then)))))
@@ -225,15 +257,18 @@ request ends, so a startup step goes on whether or not the agent agreed."
      ;; A -1 code means the agent died, which `arc-acp--shutdown' reports.
      :error-fn (lambda (err)
                  (unless (eql (plist-get err :code) -1)
-                   (arc-acp--notice session (format "The agent refused to %s: %s"
-                                                    what (plist-get err :message))))
+                   (if on-error
+                       (funcall on-error err)
+                     (arc-acp--notice session (format "The agent refused to %s: %s"
+                                                      what (plist-get err :message)))))
                  (funcall finish))
      :success-fn (lambda (result)
                    (funcall on-result result)
                    (funcall finish)))))
 
-(defun arc-acp--set-config (session id value &optional then)
+(defun arc-acp--set-config (session id value &optional then on-error)
   "Ask SESSION's agent to set config option ID to VALUE, then call THEN.
+ON-ERROR is as for `arc-acp--ask'.
 The reply's `configOptions' replace SESSION's.  A model the reply does
 not name is taken to be VALUE."
   (arc-acp--ask session "session/set_config_option"
@@ -245,15 +280,16 @@ not name is taken to be VALUE."
                     (when (and (equal id (arc-acp--model-id session))
                                (not (arc-acp--config-model options)))
                       (arc-acp--record-model session value))))
-                then))
+                then on-error))
 
-(defun arc-acp--set-mode (session mode-id &optional then)
-  "Ask SESSION's agent to switch to MODE-ID, then call THEN."
+(defun arc-acp--set-mode (session mode-id &optional then on-error)
+  "Ask SESSION's agent to switch to MODE-ID, then call THEN.
+ON-ERROR is as for `arc-acp--ask'."
   (arc-acp--ask session "session/set_mode"
                 (list :sessionId (arc-session-backend-id session) :modeId mode-id)
                 (format "set mode %s" mode-id)
                 (lambda (_result) (arc-acp--current-mode session mode-id))
-                then))
+                then on-error))
 
 (cl-defmethod arc-backend-name ((backend arc-acp-backend))
   (arc-acp-backend-name backend))
@@ -310,6 +346,9 @@ differ only in what they ask the agent next."
         (arc-acp--put session :held nil)
         (arc-acp--put session :conn conn)
         (arc-acp--put session :process proc)
+        (setf (arc-session-startup session) nil)
+        (dolist (step '("Creating client..." "Subscribing..." "Initializing..."))
+          (arc-session-startup-step session (list :step step)))
         (jsonrpc-async-request
          conn "initialize"
          (list :protocolVersion 1
@@ -322,7 +361,9 @@ differ only in what they ask the agent next."
          :error-fn (arc-acp--startup-error session "initialize")
          :success-fn
          (lambda (result)
-           (arc-acp--put session :capabilities (plist-get result :agentCapabilities))
+           (when-let* ((capabilities (plist-get result :agentCapabilities)))
+             (arc-acp--put session :capabilities capabilities)
+             (arc-session-startup-step session (list :capabilities capabilities)))
            (funcall on-ready session)))))))
 
 (cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
@@ -363,6 +404,9 @@ live."
           (arc-session-stale session) t
           (arc-session-appended session) nil)
     (arc-acp--put session :replaying t)
+    (arc-session-startup-step session '(:step "Creating session..."))
+    (arc-session-startup-step
+     session (list :step (format "Loading session %s..." (arc-session-backend-id session))))
     (jsonrpc-async-request
      (arc-acp--get session :conn) "session/load"
      (list :sessionId (arc-session-backend-id session)
@@ -375,6 +419,9 @@ live."
      :success-fn (lambda (result)
                    (arc-acp--put session :replaying nil)
                    (arc-acp--keep-info session result)
+                   (arc-session-startup-step
+                    session (list :resumed (arc-session-backend-id session)))
+                   (arc-session-startup-step session '(:ready t))
                    ;; A replay that produced no conversation, notices
                    ;; aside, is no proof the stored transcript is empty:
                    ;; a rewrite would empty it.  The session stays stale,
@@ -650,7 +697,11 @@ keeps its place in the text."
                      (old (arc-acp--add-block old (list :type "text" :text text)))))
            (fields (append (list :text (concat before text))
                            (and content (list :content content))
-                           (and id (list :messageId id)))))
+                           (and id (list :messageId id))
+                           ;; A prompt replayed by `session/load' is drawn as
+                           ;; agent-shell draws one, unlike a typed one.
+                           (and (eq type 'user) (arc-acp--get session :replaying)
+                                (list :replayed t)))))
       (if same
           (arc-session-update-entry session (plist-get last :id) fields)
         (arc-session-add-entry session (cons :type (cons type fields)))))))

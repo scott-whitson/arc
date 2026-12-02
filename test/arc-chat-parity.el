@@ -4,8 +4,11 @@
 ;;; Commentary:
 
 ;; Helpers for the chat parity tests.  A scenario in test/fixtures/chat/
-;; is a `fake-acp-agent' scenario (see test/fake-acp-agent.el) with one
-;; more key, :prompt, the text the test sends.  The scenario `permission'
+;; is a `fake-acp-agent' scenario (see test/fake-acp-agent.el) with more
+;; keys: :prompt, the text the test sends, if any; :default-mode, the
+;; session mode set at startup; :resume, to resume session "fake-1"
+;; through `session/load'.  A scenario whose `session/new' fails
+;; (:new-error) is captured once the error is shown.  The scenario `permission'
 ;; answers each permission request with its `allow_once' option; its
 ;; golden `permission-pending' is the buffer just before that answer.
 ;;
@@ -31,7 +34,8 @@
 
 (defconst arc-chat-parity-scenarios
   '("message" "thought" "tools" "edit-diff" "plan" "permission" "error"
-    "usage" "image" "options" "models" "stop-reason")
+    "usage" "image" "options" "models" "stop-reason" "default-mode"
+    "default-mode-refused" "load" "start-failed")
   "Every scenario in test/fixtures/chat/, by name.")
 
 (defconst arc-chat-parity-goldens
@@ -191,6 +195,7 @@ the non-nil VALUE."
 (defvar agent-shell-session-strategy)
 (defvar agent-shell-transcript-file-path-function)
 (defvar agent-shell-show-welcome-message)
+(defvar agent-shell-session-restore-verbosity)
 (defvar agent-shell--state)
 (declare-function agent-shell-make-agent-config "agent-shell")
 (declare-function agent-shell--make-acp-client "agent-shell")
@@ -233,9 +238,11 @@ display settings are fixed here, since the tests load no init file."
          (scenario (if pending-p "permission" scenario))
          (pending nil)
          (file (arc-chat-parity-scenario-file scenario))
-         (prompt (plist-get (with-temp-buffer (insert-file-contents file)
-                                              (read (current-buffer)))
-                            :prompt))
+         (plist (with-temp-buffer (insert-file-contents file)
+                                  (read (current-buffer))))
+         (prompt (plist-get plist :prompt))
+         (mode (plist-get plist :default-mode))
+         (fails (plist-get plist :new-error))
          (tmp (make-temp-file "arc-parity" t))
          ;; The header shows the directory's name, so it must not vary.
          (cwd (file-name-as-directory (expand-file-name "project" tmp)))
@@ -251,12 +258,16 @@ display settings are fixed here, since the tests load no init file."
          (agent-shell-session-strategy 'new)
          (agent-shell-transcript-file-path-function nil)
          (agent-shell-show-welcome-message nil)
+         ;; ARC replays a whole stored session (the spec's Replay), which
+         ;; is agent-shell's `full'.
+         (agent-shell-session-restore-verbosity 'full)
          (config (agent-shell-make-agent-config
                   :identifier 'fake
                   :mode-line-name "Fake"
                   :buffer-name "Fake"
                   :shell-prompt "Fake> "
                   :shell-prompt-regexp "Fake> "
+                  :default-session-mode-id (and mode (lambda () mode))
                   :client-maker (lambda (buffer)
                                   (agent-shell--make-acp-client
                                    :command (car command)
@@ -270,8 +281,11 @@ display settings are fixed here, since the tests load no init file."
         (progn
           (make-directory cwd)
           (setq buffer (agent-shell--start :config config :no-focus t
-                                           :new-session t :cwd cwd))
-          (agent-shell-subscribe-to :shell-buffer buffer :event 'init-finished
+                                           :new-session t :cwd cwd
+                                           :session-id (and (plist-get plist :resume)
+                                                            "fake-1")))
+          (agent-shell-subscribe-to :shell-buffer buffer
+                                    :event (if fails 'error 'init-finished)
                                     :on-event (lambda (_) (setq ready t)))
           (agent-shell-subscribe-to :shell-buffer buffer :event 'turn-complete
                                     :on-event (lambda (_) (setq done t)))
@@ -281,10 +295,13 @@ display settings are fixed here, since the tests load no init file."
                                                   (setq pending (arc-chat-parity-normalize buffer))
                                                   (arc-chat-parity--allow-once event))))
           (arc-chat-parity--wait (lambda () ready) "agent-shell to start")
-          (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer buffer)
-          (arc-chat-parity--wait
-           (lambda () (or done (not (with-current-buffer buffer (shell-maker-busy)))))
-           "the turn to end")
+          (when prompt
+            (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer buffer)
+            (arc-chat-parity--wait
+             (lambda () (or done (not (with-current-buffer buffer (shell-maker-busy)))))
+             "the turn to end"))
+          ;; Late notifications and streamed text land on timers.
+          (accept-process-output nil 0.2)
           (if pending-p
               (or pending (error "No permission request arrived"))
             (arc-chat-parity-normalize buffer)))
@@ -299,6 +316,7 @@ display settings are fixed here, since the tests load no init file."
 ;;;; ARC
 
 (defvar arc-session-directory)
+(defvar arc-session-default-modes)
 (defvar arc-shell-root-path)
 (defvar arc-session-events-functions)
 (declare-function arc-chat-open "arc-chat")
@@ -332,9 +350,13 @@ image cache is renamed to agent-shell's in the text."
   (let* ((pending-p (equal scenario "permission-pending"))
          (scenario (if pending-p "permission" scenario))
          (file (or file (arc-chat-parity-scenario-file scenario)))
-         (prompt (plist-get (with-temp-buffer (insert-file-contents file)
-                                              (read (current-buffer)))
-                            :prompt))
+         (plist (with-temp-buffer (insert-file-contents file)
+                                  (read (current-buffer))))
+         (prompt (plist-get plist :prompt))
+         (resume (or resume (plist-get plist :resume)))
+         (fails (plist-get plist :new-error))
+         (arc-session-default-modes (and (plist-get plist :default-mode)
+                                         (list (cons "fake" (plist-get plist :default-mode)))))
          (tmp (make-temp-file "arc-parity" t))
          (cwd (file-name-as-directory (expand-file-name "project" tmp)))
          (arc-session-directory (expand-file-name "sessions" tmp))
@@ -356,9 +378,10 @@ image cache is renamed to agent-shell's in the text."
           (if resume
               (arc-backend-resume backend session)
             (arc-backend-start backend session))
-          (arc-chat-parity--wait (lambda () (eq (arc-session-status session) 'idle))
+          (arc-chat-parity--wait (lambda () (eq (arc-session-status session)
+                                                (if fails 'failed 'idle)))
                                  "ARC to start")
-          (unless resume
+          (when prompt
             (with-current-buffer chat
               (goto-char (point-max))
               (insert prompt)

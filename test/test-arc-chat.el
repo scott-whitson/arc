@@ -740,14 +740,16 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
     file))
 
 (ert-deftest achat-load-replay-matches-live ()
+  ;; A session resumed through `session/load' draws as agent-shell's does:
+  ;; its load steps, "Resuming session", and the replayed prompt drawn as
+  ;; agent-shell draws one.
   (require 'arc-chat-parity)
-  (let ((live (arc-chat-parity-arc "message"))
-        (replay (arc-chat-parity-arc "message" :file (achat--replay-scenario "message")
-                                     :resume t)))
-    (should (string-match-p "Fake> Show me some markdown." (plist-get replay :text)))
-    (should (equal (plist-get replay :text) (plist-get live :text)))
-    (should (equal (plist-get replay :faces) (plist-get live :faces)))
-    (should (equal (plist-get replay :invisible) (plist-get live :invisible)))))
+  (let ((golden (arc-chat-parity-read-golden "load"))
+        (replay (arc-chat-parity-arc "load")))
+    (should (string-match-p "Loading session SID\\.\\.\\." (plist-get replay :text)))
+    (should (equal (plist-get replay :text) (plist-get golden :text)))
+    (should (equal (plist-get replay :faces) (plist-get golden :faces)))
+    (should (equal (plist-get replay :invisible) (plist-get golden :invisible)))))
 
 (ert-deftest achat-image-cached ()
   (require 'arc-chat-parity)
@@ -811,5 +813,28 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
     (setf (arc-session-commands s) [(:name "init" :description "Write it")])
     (arc-session-info-changed s)
     (should (string-match-p "▶ Available /commands\n\n/init\nWrite it" (ach--text)))))
+
+(ert-deftest achat-startup-steps-drawn-as-they-come ()
+  (let ((arc-session-events-functions nil)
+        (arc-shell-root-path ach--shell-root)
+        (b (make-arc-test-backend)))
+    (let* ((s (arc-session-create b "/proj" "steps"))
+           (buf (arc-chat-open s)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should-not (string-match-p "Starting agent" (ach--text)))
+            (arc-session-startup-step s '(:step "Creating client..."))
+            (should (string-match-p "◔ Starting agent\n\nCreating client...\n\nTest> \\'"
+                                    (ach--text)))
+            (arc-session-startup-step s '(:step "Initializing..."))
+            (should (string-match-p "Creating client...\n\nInitializing...\n\nTest> \\'"
+                                    (ach--text)))
+            ;; A failed start does not say Ready, and its notice shows.
+            (arc-session-add-entry s '(:type notice :text "boom"
+                                       :error (:code 1 :message "boom")))
+            (arc-session-set-status s 'failed)
+            (should-not (string-match-p "Ready" (ach--text)))
+            (should (string-match-p "Error (1)" (ach--text))))
+        (kill-buffer buf)))))
 
 (provide 'test-arc-chat)

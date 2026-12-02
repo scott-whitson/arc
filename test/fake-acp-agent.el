@@ -15,10 +15,12 @@
 ;;    :load-exit CODE                  ; exit on session/load instead of answering
 ;;    :load-result PLIST               ; session/load result (default nil)
 ;;    :new-result PLIST                ; session/new result (default (:sessionId "fake-1"))
+;;    :new-error (CODE MESSAGE)        ; answer session/new with this error instead
+;;    :mode-error (CODE MESSAGE)       ; answer session/set_mode with this error
 ;;    :config-error t                  ; answer session/set_config_option with an error
 ;;    :config-result PLIST)            ; ... else with this result (default nil)
 ;;
-;; session/set_mode is always answered with a nil result.
+;; session/set_mode is answered with a nil result unless :mode-error.
 ;;
 ;; A step is one of
 ;;   (:update PARAMS-UPDATE)       session/update notification
@@ -99,6 +101,12 @@
           (fake-acp--send `(:method "session/update"
                                     :params (:sessionId "fake-1" :update ,update)))))
       (fake-acp--send `(:id ,id :result ,(plist-get fake-acp--scenario :load-result))))
+     ((and (equal method "session/new") (plist-get fake-acp--scenario :new-error))
+      (let ((err (plist-get fake-acp--scenario :new-error)))
+        (fake-acp--send `(:id ,id :error (:code ,(car err) :message ,(cadr err))))))
+     ((and (equal method "session/set_mode") (plist-get fake-acp--scenario :mode-error))
+      (let ((err (plist-get fake-acp--scenario :mode-error)))
+        (fake-acp--send `(:id ,id :error (:code ,(car err) :message ,(cadr err))))))
      ((equal method "session/new")
       (fake-acp--send `(:id ,id :result ,(or (plist-get fake-acp--scenario :new-result)
                                              '(:sessionId "fake-1")))))

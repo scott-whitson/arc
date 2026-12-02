@@ -512,13 +512,32 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (equal (arc-session-usage s) '(:sessionUpdate "usage_update" :used 5 :size 100)))
     (should (equal seen '(info-changed)))))
 
-(ert-deftest aacp-set-model-failure-is-a-notice ()
+(ert-deftest aacp-set-model-failure-is-a-startup-step ()
+  ;; As agent-shell: a refused default is shown in the bootstrap block,
+  ;; and the session starts on what the agent chose.
   (let ((aac--setup (lambda (s) (setf (arc-session-model s) "m1"))))
     (aac--with-session (s '(:turns nil :config-error t))
       (aac--wait-status s 'idle)
-      (let ((notices (aac--entries s 'notice)))
-        (should (= 1 (length notices)))
-        (should (string-match-p "m1" (plist-get (car notices) :text)))))))
+      (should-not (aac--entries s 'notice))
+      (should (member '(:setting "model" :value "m1") (arc-session-startup s)))
+      (should (member '(:unapplied "model" :value "m1" :message "bad model")
+                      (arc-session-startup s)))
+      (should-not (member '(:set "model") (arc-session-startup s))))))
+
+(ert-deftest aacp-a-new-session-reports-its-steps ()
+  (aac--with-session (s '(:turns nil :capabilities (:loadSession t)))
+    (aac--wait-status s 'idle)
+    (should (equal (arc-session-startup s)
+                   '((:step "Creating client...") (:step "Subscribing...")
+                     (:step "Initializing...") (:capabilities (:loadSession t))
+                     (:step "Creating session...") (:ready t))))))
+
+(ert-deftest aacp-a-failed-start-stops-at-its-step ()
+  (aac--with-session (s '(:turns nil :new-error (-32603 "nope")))
+    (aac--wait-status s 'failed)
+    (should (equal (car (last (arc-session-startup s))) '(:step "Creating session...")))
+    (should (equal (plist-get (car (aac--entries s 'notice)) :error)
+                   '(:code -32603 :message "nope")))))
 
 ;;;; Data agent-shell renders
 
@@ -678,7 +697,32 @@ EVENTS names a variable holding the events seen, newest first."
           (aac--wait-status s 'idle)
           (should (equal (aac--methods) '("initialize" "session/new" "session/set_mode")))
           (should (equal (aac--sent "session/set_mode") '(:sessionId "fake-1" :modeId "auto")))
-          (should (equal (arc-backend-mode backend s) "auto")))
+          (should (equal (arc-backend-mode backend s) "auto"))
+          (should (equal (last (arc-session-startup s) 2)
+                         '((:setting "session mode" :value "auto") (:set "session mode")))))
+      (when-let* ((p (plist-get (arc-session-state s) :process)))
+        (set-process-sentinel p #'ignore)
+        (delete-process p)))))
+
+(ert-deftest aacp-default-mode-sent-when-current ()
+  ;; As agent-shell, which asks for its default mode whatever the agent is in.
+  (let* ((arc-session-default-modes '(("claude" . "plan")))
+         (aac--log (make-temp-file "aac-log"))
+         (arc-session-events-functions nil)
+         (backend (make-arc-acp-backend
+                   :name "claude"
+                   :command (arc-test-fake-agent
+                             (aac--scenario '(:turns nil :new-result
+                                                     (:sessionId "fake-1"
+                                                      :modes (:currentModeId "plan"
+                                                              :availableModes [(:id "plan")]))))
+                             aac--log)))
+         (s (arc-session-create backend "/tmp" "t")))
+    (unwind-protect
+        (progn
+          (arc-backend-start backend s)
+          (aac--wait-status s 'idle)
+          (should (member "session/set_mode" (aac--methods))))
       (when-let* ((p (plist-get (arc-session-state s) :process)))
         (set-process-sentinel p #'ignore)
         (delete-process p)))))

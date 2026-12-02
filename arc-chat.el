@@ -88,7 +88,12 @@ As agent-shell's `:last-entry-type'.")
   "Streamed text not drawn yet: (NAMESPACE BLOCK-ID BODY CREATE-NEW).")
 (defvar-local arc-chat--stream-timer nil "Timer that draws `arc-chat--stream-pending'.")
 (defvar-local arc-chat--bootstrapped nil
-  "Non-nil once the bootstrap block says Ready.")
+  "Non-nil once the session left `starting': entries are drawn as they come.")
+(defvar-local arc-chat--ready nil "Non-nil once the bootstrap block says Ready.")
+(defvar-local arc-chat--startup-drawn 0
+  "How many of the session's `startup' steps are drawn.")
+(defvar-local arc-chat--starting-drawn nil
+  "Non-nil once the \"Starting agent\" block is drawn.")
 
 (defvar arc-chat-mode-map)
 
@@ -1386,6 +1391,58 @@ Text typed at the prompt is left alone, and point keeps its place."
           (set-marker here nil))))
     (arc-chat--reset-undo-history)))
 
+;;;; Replayed prompts
+
+(defun arc-chat--update-text (namespace block-id text create-new)
+  "Draw plain TEXT as BLOCK-ID of NAMESPACE above the prompt.
+As `agent-shell--update-text'; CREATE-NEW makes a new block."
+  (arc-chat--flush-stream)
+  (let ((buffer-undo-list t))
+    (arc-chat--above-prompt
+      (arc-shell-with-auto-scroll-edit
+       (arc-ui-update-text :namespace-id namespace :block-id block-id :text text
+                           :create-new create-new :no-undo t))))
+  (arc-chat--reset-undo-history))
+
+(defun arc-chat--draw-replayed-user (entry fresh)
+  "Draw user ENTRY, which `session/load' replayed, as agent-shell draws one.
+That is the prompt and the text, without comint's echo; the hidden
+end-of-prompt marker comes with what follows, from
+`arc-chat--close-replayed-prompt'.  FRESH when ENTRY is new here."
+  (let ((drawn (gethash (plist-get entry :id) arc-chat--drawn)))
+    (when fresh
+      (arc-chat--flush-stream)
+      (cl-incf arc-chat--turn)
+      (cl-incf arc-chat--chunk-count)
+      (setq drawn (list :namespace arc-chat--turn
+                        :block (format "%s-user_message_chunk" arc-chat--chunk-count))))
+    (arc-chat--update-text (plist-get drawn :namespace) (plist-get drawn :block)
+                           (concat (propertize (arc-shell-prompt arc-shell--config)
+                                               'font-lock-face '(arc-prompt comint-highlight-prompt)
+                                               'field 'output)
+                                   (propertize (or (plist-get entry :text) "")
+                                               'font-lock-face 'arc-input))
+                           fresh)
+    (puthash (plist-get entry :id) drawn arc-chat--drawn)
+    (setq arc-chat--last-type "user_message_chunk")))
+
+(defun arc-chat--close-replayed-prompt (&optional last)
+  "Put the end-of-prompt marker after a replayed prompt just drawn.
+As agent-shell, which adds it with the next update.  LAST, when the
+replay ends on the prompt, adds the blank line agent-shell adds then."
+  (when (equal arc-chat--last-type "user_message_chunk")
+    (let ((buffer-undo-list t)
+          (inhibit-read-only t))
+      (arc-chat--above-prompt
+        (arc-shell-insert-end-of-prompt-marker)
+        (when last
+          (goto-char (point-max))
+          (insert (propertize "\n\n" 'field 'output 'read-only t
+                              'front-sticky '(read-only)
+                              'rear-nonsticky '(field read-only))))))
+    (setq arc-chat--last-type nil)
+    (arc-chat--reset-undo-history)))
+
 ;;;; Drawing an entry
 
 (defun arc-chat--reset-undo-history ()
@@ -1406,7 +1463,9 @@ nothing when the input is empty.  No-op where undo is disabled."
 A fresh tool entry that already has an outcome is drawn as its call
 and then its update, as a replay of both would draw it."
   (pcase (plist-get entry :type)
-    ('user (arc-chat--draw-user entry))
+    ('user (if (plist-get entry :replayed)
+               (arc-chat--draw-replayed-user entry fresh)
+             (arc-chat--draw-user entry)))
     ('agent (arc-chat--draw-chunks entry fresh))
     ('thought (arc-chat--draw-thought entry fresh))
     ('tool
@@ -1441,6 +1500,8 @@ the bootstrap block, as agent-shell draws a replay after its load."
                     (if whole 'whole t))))
       (when fresh
         (puthash id (list :fresh t) arc-chat--drawn))
+      (unless (eq (plist-get entry :type) 'user)
+        (arc-chat--close-replayed-prompt))
       (arc-chat--draw entry (and fresh (if (memq (plist-get entry :type) '(agent thought))
                                            t
                                          fresh))))))
@@ -1485,9 +1546,11 @@ As `agent-shell--render-deferred-markup'."
 
 (defun arc-chat--turn-over ()
   "Tidy up once nothing runs: as agent-shell at the end of a turn.
-Streamed text is drawn, finished tool calls are forgotten, the expanded
-activity group folds and held-back markup renders."
+Streamed text is drawn, a replay ending on a prompt is closed, finished
+tool calls are forgotten, the expanded activity group folds and
+held-back markup renders."
   (arc-chat--flush-stream)
+  (arc-chat--close-replayed-prompt t)
   (setq arc-chat--tool-calls
         (let ((unfinished (seq-filter (lambda (pair) (member (map-elt (cdr pair) :status)
                                                              '("pending" "in_progress")))
@@ -1526,19 +1589,117 @@ place, so a second status change after the turn adds nothing."
 
 (defconst arc-chat--bootstrap-steps
   '("Creating client..." "Subscribing..." "Initializing..." "Creating session...")
-  "The steps agent-shell's \"Starting agent\" block lists before Ready.")
+  "The steps agent-shell lists for a new session before Ready.
+Shown at once for a backend that reports no steps of its own.")
 
 (defun arc-chat--bootstrap-label (status)
   "Return the \"Starting agent\" label with STATUS."
   (format "%s %s" (arc-chat--status-kind-label status)
           (propertize "Starting agent" 'font-lock-face 'arc-section-heading)))
 
-(defun arc-chat--bootstrap-start ()
-  "Draw the bootstrap block as agent-shell draws it while it starts."
-  (arc-chat--update-fragment :namespace-id "bootstrapping" :block-id "starting"
-                             :label-left (arc-chat--bootstrap-label "in_progress")
-                             :body (string-join arc-chat--bootstrap-steps "\n\n")
-                             :create-new t))
+(defun arc-chat--bootstrap-fragment (&rest args)
+  "Call `arc-chat--update-fragment' with ARGS in the bootstrap namespace."
+  (apply #'arc-chat--update-fragment :namespace-id "bootstrapping" args))
+
+(defun arc-chat--boxed-message (text)
+  "Return TEXT framed in a rounded box, as `agent-shell--make-boxed-message'."
+  (let* ((lines (split-string text "\n"))
+         (width (apply #'max 1 (mapcar #'string-width lines)))
+         (rule (make-string (+ width 2) ?─)))
+    (concat "╭" rule "╮\n"
+            (mapconcat (lambda (line)
+                         (concat "│ " line (make-string (- width (string-width line)) ?\s) " │"))
+                       lines "\n")
+            "\n╰" rule "╯")))
+
+(defun arc-chat--split-camel (name)
+  "Return NAME, a camelCase key, as words: \"loadSession\" gives \"load Session\"."
+  (let ((case-fold-search nil))
+    (replace-regexp-in-string "\\([a-z]\\)\\([A-Z]\\)" "\\1 \\2" name)))
+
+(defun arc-chat--format-capabilities (capabilities)
+  "Return the agent's CAPABILITIES, a plist, as agent-shell lists them.
+As `agent-shell--format-agent-capabilities': a group lists what it
+enables, and a top-level capability is named alone."
+  (let ((rows nil))
+    (cl-loop
+     for (key value) on capabilities by #'cddr
+     do (let ((group (downcase (replace-regexp-in-string
+                                " Capabilities$" ""
+                                (arc-chat--split-camel (substring (symbol-name key) 1))))))
+          (if (arc-chat--plist-p value)
+              (when-let* ((items (cl-loop for (k v) on value by #'cddr
+                                          when (or (eq v t) (null v))
+                                          collect (downcase (arc-chat--split-camel
+                                                             (substring (symbol-name k) 1))))))
+                (push (list (propertize group 'font-lock-face 'arc-list-name)
+                            (propertize (if (= (length items) 1)
+                                            (car items)
+                                          (concat (string-join (butlast items) ", ")
+                                                  " and " (car (last items))))
+                                        'font-lock-face 'arc-secondary))
+                      rows))
+            (push (list (propertize group 'font-lock-face 'arc-list-name) nil) rows))))
+    ;; ponytail: agent-shell also lists steering, from the initialize
+    ;; reply's `_meta'; ARC keeps no such flag yet.
+    (arc-chat--align (nreverse rows) "  " "\n")))
+
+(defun arc-chat--setting-block (what)
+  "Return the block id and label of setting a default WHAT."
+  (if (equal what "model")
+      '("set-model" "Setting model")
+    '("set-session-mode" "Setting session mode")))
+
+(defun arc-chat--draw-startup-step (step)
+  "Draw STEP, one of the session's `startup' steps, as agent-shell draws it."
+  (pcase step
+    (`(:step ,text)
+     (arc-chat--bootstrap-fragment :block-id "starting"
+                                   :label-left (arc-chat--bootstrap-label "in_progress")
+                                   :body (if arc-chat--starting-drawn (concat "\n\n" text) text)
+                                   :append arc-chat--starting-drawn
+                                   :create-new (not arc-chat--starting-drawn))
+     (setq arc-chat--starting-drawn t))
+    (`(:capabilities ,capabilities)
+     (arc-chat--bootstrap-fragment :block-id "agent_capabilities"
+                                   :label-left (propertize "Agent capabilities"
+                                                           'font-lock-face 'arc-section-heading)
+                                   :body (arc-chat--format-capabilities capabilities)))
+    (`(:resumed ,id)
+     (arc-chat--bootstrap-fragment :block-id "resumed_session"
+                                   :label-left (format "%s %s"
+                                                       (arc-chat--status-kind-label "completed")
+                                                       (propertize "Resuming session"
+                                                                   'font-lock-face
+                                                                   'arc-section-heading))
+                                   :expanded t
+                                   :body (or id "")))
+    (`(:ready . ,_) (arc-chat--draw-ready))
+    (`(:setting ,what :value ,value)
+     (pcase-let ((`(,id ,label) (arc-chat--setting-block what)))
+       (arc-chat--bootstrap-fragment :block-id id
+                                     :label-left (propertize label 'font-lock-face
+                                                             'arc-section-heading)
+                                     :body (format "Requesting %s..." value))))
+    (`(:set ,what)
+     (arc-chat--bootstrap-fragment :block-id (car (arc-chat--setting-block what))
+                                   :body "\n\nDone" :append t))
+    (`(:unapplied ,what :value ,value :message ,message)
+     (arc-chat--bootstrap-fragment
+      :block-id (concat (car (arc-chat--setting-block what)) "-unapplied")
+      :body (arc-chat--boxed-message
+             (format "Warning: Could not set %s to %s: %s" what value
+                     (or message "agent gave no reason")))))))
+
+(defun arc-chat--draw-startup ()
+  "Draw the session's `startup' steps not drawn yet."
+  (let ((steps (arc-session-startup arc-chat--session)))
+    ;; A new start, as a resume, begins the list again.
+    (when (< (length steps) arc-chat--startup-drawn)
+      (setq arc-chat--startup-drawn 0))
+    (dolist (step (nthcdr arc-chat--startup-drawn steps))
+      (cl-incf arc-chat--startup-drawn)
+      (arc-chat--draw-startup-step step))))
 
 (defun arc-chat--format-modes (modes)
   "Return MODES, alists of :id :name :description, as agent-shell lists them."
@@ -1697,17 +1858,32 @@ the config options of their category when there is one."
                                                              'arc-section-heading)
                                      :body (funcall format items)))))))
 
-(defun arc-chat--bootstrap-done ()
-  "Finish the bootstrap block, then draw the entries held back meanwhile.
-As agent-shell once its session is ready: Ready, the agent's options,
-and the slash commands' block, which later commands fill in place."
-  (unless arc-chat--bootstrapped
-    (arc-chat--update-fragment :namespace-id "bootstrapping" :block-id "starting"
-                               :label-left (arc-chat--bootstrap-label "completed")
-                               :body "\n\nReady"
-                               :append t)
+(defun arc-chat--draw-ready ()
+  "Say Ready in the bootstrap block, then list the agent's options.
+As agent-shell once its session is ready, with the slash commands'
+block, which later commands fill in place.  A backend that reported no
+steps gets agent-shell's new-session steps first."
+  (unless arc-chat--ready
+    (setq arc-chat--ready t)
+    (unless arc-chat--starting-drawn
+      (dolist (step arc-chat--bootstrap-steps)
+        (arc-chat--draw-startup-step (list :step step))))
+    (arc-chat--bootstrap-fragment :block-id "starting"
+                                  :label-left (arc-chat--bootstrap-label "completed")
+                                  :body "\n\nReady"
+                                  :append t)
     (arc-chat--draw-session-options)
-    (arc-chat--draw-commands)
+    (arc-chat--draw-commands)))
+
+(defun arc-chat--bootstrap-done (status)
+  "Finish the bootstrap block for STATUS, then draw the entries held back.
+A session that is `idle', `working' or `needs-you' started, so the
+block says Ready if its backend has not said so.  One that `failed' or
+is `done' did not: as agent-shell's, the block stops at the step it
+reached.  Either way, entries added meanwhile are drawn, below it."
+  (when (memq status '(idle working needs-you))
+    (arc-chat--draw-ready))
+  (unless arc-chat--bootstrapped
     (setq arc-chat--bootstrapped t)
     (dolist (entry (arc-session-entries arc-chat--session))
       (arc-chat--render entry t))))
@@ -1734,7 +1910,7 @@ comes back, as `agent-shell--finish-output' brings it: a live prompt is
 kept, so only `arc-shell-finish-output-hook' runs."
   (let ((status (arc-session-status arc-chat--session)))
     (unless (eq status 'starting)
-      (arc-chat--bootstrap-done))
+      (arc-chat--bootstrap-done status))
     (pcase status
       ('working (setq arc-shell--busy t))
       ('starting)
@@ -1753,10 +1929,11 @@ kept, so only `arc-shell-finish-output-hook' runs."
     ((or 'entry-added 'entry-updated) (arc-chat--render entry))
     ('status-changed (arc-chat--follow-status) (force-mode-line-update))
     ('info-changed
+     (arc-chat--draw-startup)
      ;; As agent-shell: slash commands fill their block whenever they
      ;; come.  Options and modes are listed once, at Ready; later changes
      ;; show in the header only.
-     (when (or arc-chat--bootstrapped
+     (when (or arc-chat--ready
                (not (seq-empty-p (arc-session-commands arc-chat--session))))
        (arc-chat--draw-commands))
      (force-mode-line-update))
@@ -2109,10 +2286,10 @@ shown with point after the text.  The session is the one
         (arc-shell-finish-output :config arc-shell--config :success nil)
         (let ((arc-shell-inhibit-auto-scroll t)
               (status (arc-session-status session)))
-          (arc-chat--bootstrap-start)
+          (arc-chat--draw-startup)
           (unless (eq status 'starting)
             ;; Draws every entry, with all it holds.
-            (arc-chat--bootstrap-done))
+            (arc-chat--bootstrap-done status))
           (unless (memq status '(starting working needs-you))
             (arc-chat--turn-over)))
         (setq arc-shell--busy (eq (arc-session-status session) 'working))

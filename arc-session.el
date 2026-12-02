@@ -43,6 +43,7 @@
 ;;   user, agent, thought, notice   :text
 ;;                A notice for a failed prompt also has :error, the
 ;;                JSON-RPC error (:code :message).
+;;                A user entry replayed by `session/load' has :replayed t.
 ;;                A chunked entry (user, agent, thought) also has :messageId
 ;;                when the agent sends one, and :content once a block that
 ;;                is not text arrives: every block in arrival order, text
@@ -85,10 +86,13 @@
   ;; MODELS its legacy `models' object (:currentModelId :availableModels)
   ;; and COMMANDS its slash commands, the `availableCommands' array.
   ;; STOP-REASON is the `stopReason' the last turn ended with, nil while
-  ;; a turn runs or when the turn ended without one.
+  ;; a turn runs or when the turn ended without one.  STARTUP is what the
+  ;; backend did to start the session, a list of steps in order, for a
+  ;; display to show: see `arc-session-startup-step'.
   id backend backend-id project title status entries queue permissions state created
   stale appended
-  mcp-servers model usage modes config-options models commands stop-reason)
+  mcp-servers model usage modes config-options models commands stop-reason
+  startup)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -250,6 +254,22 @@ The entry is changed in place, so a reader holding it sees the update."
   "Return the newest entry of TYPE in SESSION, or nil."
   (cl-find type (reverse (arc-session-entries session))
            :key (lambda (e) (plist-get e :type))))
+
+(defun arc-session-startup-step (session step)
+  "Add STEP to what SESSION's backend did to start it, and say so.
+STEP is a plist, one of
+  (:step TEXT)                    a startup step, such as \"Initializing...\"
+  (:capabilities PLIST)           the agent's `agentCapabilities'
+  (:resumed ID)                   a stored session ID was loaded
+  (:ready t)                      the session is ready
+  (:setting WHAT :value V)        a default WHAT, \"model\" or \"session
+                                  mode\", is being set to V
+  (:set WHAT)                     ... and the agent applied it
+  (:unapplied WHAT :value V :message M)  ... or refused it with M.
+A backend that reports no steps is shown as one that started at once."
+  (setf (arc-session-startup session)
+        (append (arc-session-startup session) (list step)))
+  (arc-session-info-changed session))
 
 (defun arc-session-info-changed (session)
   "Run `info-changed' for SESSION: its display information changed.
