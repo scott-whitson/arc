@@ -6,7 +6,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
 ## Steps
 
-1. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc-chat")`. It returns a path ending in `projects/arc/arc-chat.el`, or `.elc` if compiled. Then run `git -C ~/projects/arc log --oneline -1`. It shows the merge of `feat/chat-look`.
+1. Confirm the checkout is the loaded copy. Run `M-: (locate-library "arc-chat")`. It returns a path ending in `projects/arc/arc-chat.el`, or `.elc` if compiled. Then run `git -C ~/projects/arc log --oneline -1`. It shows the last commit of `feat/chat-look`, "docs(chat): fix the first-test steps", or a later one. A fast-forward leaves no merge commit.
 
    Verdict: pass / fail / note:
 

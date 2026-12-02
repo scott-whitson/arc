@@ -1458,4 +1458,25 @@ Remove: M-x arc-chat-queue-remove")
       (arc-chat-cancel))
     (should (arc-test-backend-methods b 'cancel))))
 
+(ert-deftest arc-chat-gitignore-works-in-a-linked-worktree ()
+  (let* ((base (make-temp-file "arc-wt" t))
+         (main (file-name-as-directory (expand-file-name "main" base)))
+         (wt (file-name-as-directory (expand-file-name "wt" base)))
+         (id '("-c" "user.name=t" "-c" "user.email=t@t")))
+    (unwind-protect
+        (progn
+          (make-directory main)
+          (let ((default-directory main))
+            (call-process "git" nil nil nil "init" "-q")
+            (apply #'call-process "git" nil nil nil
+                   (append id '("commit" "-q" "--allow-empty" "-m" "x")))
+            (call-process "git" nil nil nil "worktree" "add" "-q" (directory-file-name wt)))
+          (let ((default-directory wt))
+            (make-directory (expand-file-name ".arc" wt))
+            (write-region "" nil (expand-file-name ".arc/f" wt))
+            (should (string-match-p "\\.arc" (shell-command-to-string "git status --porcelain")))
+            (arc-chat--ensure-gitignore wt)
+            (should-not (string-match-p "\\.arc" (shell-command-to-string "git status --porcelain")))))
+      (delete-directory base t))))
+
 (provide 'test-arc-chat)

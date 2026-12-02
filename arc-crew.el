@@ -325,10 +325,10 @@ prompt is answered (see `arc-crew--steer-held')."
 (defun arc-crew--send (session text &optional urgent)
   "Send TEXT to SESSION if it is idle, else hold it until its turn ends.
 URGENT marks TEXT held at a permission prompt as one to steer in.  Held
-nudges go as one prompt (see `arc-crew--flush').  The session's own
-queue would make each nudge a turn of its own: a gate that claims every
-ready item at once spent the rest of a bundle's nudges on turns that
-found nothing, each re-reading its whole context."
+nudges go as one prompt (see `arc-crew--flush').  Without that, each
+nudge would wait in the session's queue; the queue now goes out as one
+prompt at turn end, but a queue the person held stays until resumed or
+removed, and nudges queued behind it would wait too."
   (if (eq (arc-session-status session) 'idle)
       (arc-session-send session text)
     (arc-crew--put session :pending (append (arc-crew--get session :pending) (list text)))
@@ -347,9 +347,11 @@ found nothing, each re-reading its whole context."
 
 (defun arc-crew--flush (session)
   "Deliver the nudges SESSION was holding, as one prompt.
-Not while SESSION's own queue holds a prompt: the session sends its head
-when the turn ends, and the crew's nudges must not go ahead of it.  The
-next turn end flushes them.  An urgent batch, held at a permission
+Not while SESSION's own queue holds a prompt: the session sends all its
+queued prompts together when the turn ends, and the crew's nudges must
+not go ahead of them.  A queue the person held stays until resumed or
+removed, so crew nudges wait behind it too.  The next turn end flushes
+them.  An urgent batch, held at a permission
 prompt, is the exception: it goes now, ahead of the queue, so it arrives
 before the agent acts again."
   (when-let* ((texts (arc-crew--get session :pending))

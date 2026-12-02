@@ -29,6 +29,7 @@
 
 (eval-when-compile
   (require 'cl-lib))
+(require 'map)
 (require 'diff)
 (require 'diff-mode)
 (require 'arc-faces)

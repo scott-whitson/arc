@@ -129,7 +129,7 @@ A -1 code means the agent died, which `arc-acp--shutdown' reports."
    (arc-acp--get session :conn) "session/new"
    (list :cwd (arc-session-project session)
          :mcpServers (vconcat (mapcar #'arc-acp--mcp-server
-                                  (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
+                                      (or (arc-session-mcp-servers session) arc-session-mcp-servers))))
    :timeout arc-acp--startup-timeout
    :timeout-fn (arc-acp--startup-timeout-fn session "session/new")
    :error-fn (arc-acp--startup-error session "session/new")
@@ -361,22 +361,25 @@ differ only in what they ask the agent next."
         (setf (arc-session-startup session) nil)
         (dolist (step '("Creating client..." "Subscribing..." "Initializing..."))
           (arc-session-startup-step session (list :step step)))
-        (jsonrpc-async-request
-         conn "initialize"
-         (list :protocolVersion 1
-               :clientCapabilities '(:fs (:readTextFile t :writeTextFile t)
-                                         :terminal :json-false)
-               :clientInfo (list :name "arc"
-                                 :version (or (bound-and-true-p arc-version) "unknown")))
-         :timeout arc-acp--startup-timeout
-         :timeout-fn (arc-acp--startup-timeout-fn session "initialize")
-         :error-fn (arc-acp--startup-error session "initialize")
-         :success-fn
-         (lambda (result)
-           (when-let* ((capabilities (plist-get result :agentCapabilities)))
-             (arc-acp--put session :capabilities capabilities)
-             (arc-session-startup-step session (list :capabilities capabilities)))
-           (funcall on-ready session)))))))
+        ;; `false' can exit before `initialize' is written.
+        (condition-case err
+            (jsonrpc-async-request
+             conn "initialize"
+             (list :protocolVersion 1
+		   :clientCapabilities '(:fs (:readTextFile t :writeTextFile t)
+                                             :terminal :json-false)
+		   :clientInfo (list :name "arc"
+                                     :version (or (bound-and-true-p arc-version) "unknown")))
+             :timeout arc-acp--startup-timeout
+             :timeout-fn (arc-acp--startup-timeout-fn session "initialize")
+             :error-fn (arc-acp--startup-error session "initialize")
+             :success-fn
+             (lambda (result)
+               (when-let* ((capabilities (plist-get result :agentCapabilities)))
+		 (arc-acp--put session :capabilities capabilities)
+		 (arc-session-startup-step session (list :capabilities capabilities)))
+               (funcall on-ready session)))
+        (error (arc-acp--fail session (error-message-string err))))))))
 
 (cl-defmethod arc-backend-start ((backend arc-acp-backend) session)
   (arc-acp--launch backend session #'arc-acp--open-session))

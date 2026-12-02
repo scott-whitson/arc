@@ -157,18 +157,20 @@ of the buffer:
   next.
 - ~C-c C-c~ cancels the running turn.
 - ~TAB~ on a tool call expands or collapses its output or diff.
-- ~y~, ~a~ and ~n~ on a permission request allow it once, allow it from now on,
-  or deny it. The keys work only on that line; typing them in the prompt inserts
-  the letters.
+- ~y~ allows a permission request once, ~!~ allows it from now on, and ~C-c C-c~
+  rejects it, on the request's card. The keys work only on that line; typing
+  them in the prompt inserts the letters. ~arc-chat-permission-mode~ is a menu
+  with ~y~, ~!~, ~n~, ~v~ and ~q~.
 - ~k~, ~t~ and ~d~ on a file conflict (below) keep your edits, take the agent's
   text, or show a diff.
 
 *** Configuration
 
-Four settings in ~~/.config/arc/config.eld~ choose the agents. They are read as
+Five settings in ~~/.config/arc/config.eld~ choose the agents. They are read as
 data, like the rest of that file, and their variables are
 ~arc-session-backends~, ~arc-session-default-backend~,
-~arc-session-project-backends~ and ~arc-session-mcp-servers~.
+~arc-session-project-backends~, ~arc-session-mcp-servers~ and
+~arc-session-default-modes~.
 
 #+begin_src elisp
 (:session-backends (("pi" "pi-bolt" "--acp")
@@ -185,7 +187,9 @@ session uses, and ~:session-project-backends~ overrides it for a project root,
 however the path is written. ~:session-mcp-servers~ lists the MCP servers each
 new or resumed session offers its agent. The default offers ARC's own search
 tools through ~arc mcp~, so ~arc~ must be on ~PATH~ for the agent to use them.
-The values above are the defaults, apart from the project entry.
+~:session-default-modes~ is an alist of backend name to mode id, applied when a
+session starts and again when it resumes. The values above are the defaults,
+apart from the project entry.
 
 *** When an agent writes a file you have open
 

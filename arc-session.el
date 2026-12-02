@@ -139,7 +139,7 @@ speak ACP on its standard input and output."
 (defcustom arc-session-default-modes nil
   "Alist of backend name to the mode id a new session of it starts in.
 The mode is asked for once the agent has opened the session, before the
-first prompt.  A resumed session keeps the mode its agent stored."
+first prompt.  Resuming applies it again, over the mode the agent stored."
   :type '(alist :key-type string :value-type string)
   :group 'arc)
 

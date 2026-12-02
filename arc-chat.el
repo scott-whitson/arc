@@ -3163,11 +3163,15 @@ As `agent-shell--ensure-gitignore' does for .agent-shell/."
                   (default-directory project-root)
                   ((not (zerop (process-file "git" nil nil nil
                                              "check-ignore" "-q" ".arc"))))
-                  (git-dir (with-temp-buffer
-                             (when (zerop (process-file "git" nil t nil
-                                                        "rev-parse" "--git-dir"))
-                               (string-trim (buffer-string)))))
-                  (exclude-file (expand-file-name "info/exclude" git-dir)))
+                  ;; In a linked worktree git reads only the common dir's
+                  ;; info/exclude; --git-path finds that file.
+                  (exclude-file (with-temp-buffer
+                                  (when (zerop (process-file
+                                                "git" nil t nil "rev-parse"
+                                                "--git-path" "info/exclude"))
+                                    (expand-file-name
+                                     (string-trim (buffer-string))
+                                     project-root)))))
         (make-directory (file-name-directory exclude-file) t)
         (with-temp-buffer
           (when (file-exists-p exclude-file)
