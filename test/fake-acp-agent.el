@@ -25,6 +25,7 @@
 ;;                                 the first multibyte character
 ;;   (:sleep SECONDS)              pause, still watching for session/cancel
 ;;   (:stop REASON)                answer the session/prompt
+;;   (:error CODE MESSAGE)         answer the session/prompt with an error
 ;;   (:exit CODE)                  exit at once
 ;; The string "FILE" inside a step becomes $FAKE_ACP_FILE.  The session id is
 ;; always "fake-1".  Every received message is appended to LOG as a printed
@@ -152,6 +153,7 @@
        (fake-acp--write-raw (concat (substring line cut) "\n"))))
     (:sleep (fake-acp--wait (lambda () fake-acp--cancelled) (cadr step)))
     (:stop (fake-acp--send `(:id ,id :result (:stopReason ,(cadr step)))))
+    (:error (fake-acp--send `(:id ,id :error (:code ,(cadr step) :message ,(caddr step)))))
     (:exit (kill-emacs (cadr step)))))
 
 (defun fake-acp--run-turn (id)
@@ -160,7 +162,7 @@
     (while (and steps (not fake-acp--cancelled))
       (let ((step (pop steps)))
         (fake-acp--run-step step id)
-        (when (eq (car step) :stop) (setq stopped t))))
+        (when (memq (car step) '(:stop :error)) (setq stopped t))))
     (unless stopped
       (fake-acp--send `(:id ,id :result
                             (:stopReason ,(if fake-acp--cancelled "cancelled" "end_turn")))))))
