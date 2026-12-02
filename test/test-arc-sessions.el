@@ -73,6 +73,71 @@
       (when (buffer-live-p buf) (kill-buffer buf))
       (delete-directory dir t))))
 
+;; The one-key commands bind the backend, so they start without asking
+;; for a title; with C-u they ask where to start instead.
+(defun asess-run-new (command &optional prefix)
+  "Call COMMAND on the fake agent as `claude' and `pi' from a project-less dir.
+PREFIX is the prefix argument.  Return (SESSION ASKED-DIR), where
+ASKED-DIR is the prompt `read-directory-name' was called with, if any."
+  (let* ((scenario (make-temp-file "asess-scenario"))
+         (dir (file-name-as-directory (make-temp-file "asess-proj" t)))
+         (fake (arc-test-fake-agent scenario (make-temp-file "asess-log")))
+         (arc-session--registry (make-hash-table :test #'equal))
+         (arc-session-backends (list (cons "claude" fake) (cons "pi" fake)))
+         (arc-session-project-backends nil)
+         (arc-session-events-functions nil)
+         (default-directory temporary-file-directory)
+         asked session buf)
+    (with-temp-file scenario (prin1 '(:turns nil) (current-buffer)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                  ((symbol-function 'read-directory-name)
+                   (lambda (prompt &rest _) (setq asked prompt) dir))
+                  ((symbol-function 'read-string)
+                   (lambda (&rest _) (error "Asked for a title")))
+                  ((symbol-function 'pop-to-buffer) #'set-buffer))
+          (let ((current-prefix-arg prefix))
+            (setq buf (call-interactively command)))
+          (setq session (car (arc-session-all)))
+          (should (eq buf (arc-chat-buffer session)))
+          (list (list (arc-session-project session)
+                      (arc-session-title session)
+                      (arc-backend-name (arc-session-backend session)))
+                asked))
+      (when session
+        (when-let* ((p (plist-get (arc-session-state session) :process)))
+          (set-process-sentinel p #'ignore)
+          (delete-process p)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest asess-new-claude-no-title-prompt ()
+  (pcase-let ((`((,project ,title ,backend) ,asked)
+               (asess-run-new #'arc-session-new-claude)))
+    (should (equal project (file-name-as-directory temporary-file-directory)))
+    (should (equal title (file-name-nondirectory
+                          (directory-file-name temporary-file-directory))))
+    (should (equal backend "claude"))
+    (should-not asked)))
+
+(ert-deftest asess-new-c-u-asks-directory ()
+  (pcase-let ((`((,project ,_title ,backend) ,asked)
+               (asess-run-new #'arc-session-new-pi '(4))))
+    (should (string-prefix-p (file-name-as-directory temporary-file-directory)
+                             project))
+    (should (string-match-p "asess-proj" project))
+    (should (equal backend "pi"))
+    (should (equal asked "Start pi in: "))))
+
+(ert-deftest asess-new-pi-without-its-program-is-refused ()
+  (let ((arc-session--registry (make-hash-table :test #'equal))
+        (arc-session-backends '(("pi" "asess-no-such-program" "--acp"))))
+    (should (string-match-p "asess-no-such-program"
+                            (error-message-string
+                             (should-error (call-interactively #'arc-session-new-pi)
+                                           :type 'user-error))))
+    (should-not (arc-session-all))))
+
 ;;; The sessions pane
 
 (defmacro asp-with-sessions (specs &rest body)

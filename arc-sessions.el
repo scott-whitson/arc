@@ -77,20 +77,23 @@ non-side window.  Elsewhere it is the current buffer's project."
         (read-directory-name "Project: " dir))))
 
 ;;;###autoload
-(defun arc-session-new (&optional ask-backend)
+(defun arc-session-new (&optional ask-backend backend project)
   "Start an agent session in a project and show its chat buffer.
-The project is the current one, or a directory read from the minibuffer.
-With prefix argument ASK-BACKEND, choose the backend instead of using the
-project's.  Return the chat buffer."
+The project is PROJECT, else the current one, else a directory read from
+the minibuffer.  With prefix argument ASK-BACKEND, choose the backend
+instead of using the project's.  BACKEND, a name in
+`arc-session-backends', overrides both; given it, the session takes the
+project's directory name as its title without asking.  Return the chat
+buffer."
   (interactive "P")
-  (let* ((project (arc-session--project-to-offer))
+  (let* ((project (or project (arc-session--project-to-offer)))
          (_ (unless (file-directory-p project)
               (user-error "No such project directory: %s" project)))
+         (default-title (file-name-nondirectory
+                         (directory-file-name (expand-file-name project))))
+         (title (if backend default-title (read-string "Title: " default-title)))
          (backend (arc-session-make-backend
-                   (arc-session--choose-backend project ask-backend)))
-         (title (read-string "Title: "
-                             (file-name-nondirectory
-                              (directory-file-name (expand-file-name project)))))
+                   (or backend (arc-session--choose-backend project ask-backend))))
          (session (arc-session-create backend project title)))
     (arc-backend-start backend session)
     (let ((buffer (arc-chat-open session)))
@@ -98,6 +101,39 @@ project's.  Return the chat buffer."
       buffer)))
 
 (setq arc-session-backend-resolver #'arc-session-make-backend)
+
+;; The one-key commands work like agent-shell's: the session starts in the
+;; current project's root, else in `default-directory', with no questions;
+;; C-u asks for a directory first.
+(defun arc-session--new-with (name elsewhere)
+  "Start a session on backend NAME, asking for a directory when ELSEWHERE.
+Refuse before asking anything when NAME's program is not installed, so a
+host without it gets an error and no broken session."
+  (let ((program (cadr (assoc name arc-session-backends))))
+    (unless (and program (executable-find program))
+      (user-error "Cannot start %s: `%s' is not on PATH (see `arc-session-backends')"
+                  name program)))
+  (let ((default-directory
+         (file-name-as-directory
+          (expand-file-name
+           (if elsewhere
+               (read-directory-name (format "Start %s in: " name) nil nil t)
+             default-directory)))))
+    (arc-session-new nil name (if-let* ((current (project-current)))
+                                  (project-root current)
+                                default-directory))))
+
+;;;###autoload
+(defun arc-session-new-claude (&optional elsewhere)
+  "Start a Claude session here; with prefix argument ELSEWHERE, ask where."
+  (interactive "P")
+  (arc-session--new-with "claude" elsewhere))
+
+;;;###autoload
+(defun arc-session-new-pi (&optional elsewhere)
+  "Start a pi session here; with prefix argument ELSEWHERE, ask where."
+  (interactive "P")
+  (arc-session--new-with "pi" elsewhere))
 
 ;;;; The sessions pane
 
