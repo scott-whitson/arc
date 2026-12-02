@@ -517,23 +517,90 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
     (should (equal (ach--input) ""))
     (should (= (ach--count "Test> do this instead\n") 1))))
 
+(defmacro achat--in-file (lines &rest body)
+  "Run BODY in a file buffer holding LINES, inside the session's project.
+Binds `s', `b' and `buf' as `ach--with-chat' does."
+  (declare (indent 1))
+  `(ach--with-chat (s b buf)
+     (let* ((dir (make-temp-file "achat-region" t))
+            (file (expand-file-name "a.el" dir)))
+       (setf (arc-session-project s) (file-name-as-directory dir))
+       (unwind-protect
+           (with-current-buffer (find-file-noselect file)
+             (insert (mapconcat #'identity ,lines "\n") "\n")
+             (unwind-protect (progn ,@body)
+               (set-buffer-modified-p nil)
+               (kill-buffer)))
+         (delete-directory dir t)))))
+
 (ert-deftest achat-send-region ()
+  (achat--in-file (mapcar (lambda (i) (format "line%d" i)) (number-sequence 1 7))
+    (arc-chat-send-region (point-min) (point-max))
+    (with-current-buffer buf
+      (should (equal (ach--input)
+                     (concat "\n\na.el:1-7\n\n"
+                             "   1: line1\n   2: line2\n   3: line3\n"
+                             "   4: line4\n   5: line5\n\n   [ Expand... ]")))
+      ;; The label is a link that opens the file.
+      (let ((pos (+ (arc-chat--input-start) 2)))
+        (should (eq (get-text-property pos 'font-lock-face) 'arc-link))
+        (should (lookup-key (get-text-property pos 'keymap) (kbd "RET"))))
+      (should-not (arc-test-backend-methods b 'prompt)))))
+
+(ert-deftest achat-send-region-one-line-keeps-its-faces ()
+  (achat--in-file '("one" "two")
+    (put-text-property 1 4 'face 'bold)
+    (arc-chat-send-region 1 4)
+    (with-current-buffer buf
+      (should (equal (ach--input) "\n\na.el:1\n\none"))
+      (should (eq (get-text-property (- (point-max) 2) 'face) 'bold)))))
+
+(ert-deftest achat-undo-touches-only-the-prompt ()
   (ach--with-chat (s b buf)
-    (let* ((dir (make-temp-file "achat-region" t))
-           (file (expand-file-name "a.el" dir)))
-      (setf (arc-session-project s) (file-name-as-directory dir))
-      (unwind-protect
-          (with-current-buffer (find-file-noselect file)
-            (insert "one\ntwo\nthree\n")
-            (arc-chat-send-region (point-min) (save-excursion
-                                                (goto-char (point-min))
-                                                (forward-line 2)
-                                                (point)))
-            (with-current-buffer buf
-              (should (equal (ach--input) "\n\na.el:1-2\n\none\ntwo\n"))
-              (should-not (arc-test-backend-methods b 'prompt)))
-            (set-buffer-modified-p nil)
-            (kill-buffer))
-        (delete-directory dir t)))))
+    (goto-char (point-max))
+    (undo-boundary)
+    (insert "abc")
+    (undo-boundary)
+    (let ((e (arc-session-add-entry s '(:type agent :text "streamed"))))
+      (arc-session-update-entry s (plist-get e :id) '(:text "streamed reply text")))
+    (let ((last-command nil)) (undo))
+    (should (equal (ach--input) ""))
+    (should (equal (ach--text) "streamed reply text\n\nTest> "))))
+
+(ert-deftest achat-builtins-while-idle ()
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'idle)
+    (dolist (input '("help" "config"))
+      (goto-char (point-max))
+      (insert input)
+      (arc-chat-send)
+      (should (equal (ach--input) ""))
+      (should (string-suffix-p "Test> " (ach--text))))
+    (should (string-match-p "arc-chat" (ach--text)))
+    (should-not (arc-test-backend-methods b 'prompt))
+    (should-not (arc-session-entries s))))
+
+(ert-deftest achat-clear-while-idle ()
+  (ach--with-chat (s b buf)
+    (let ((e (arc-session-add-entry s '(:type agent :text "old reply"))))
+      (arc-session-set-status s 'idle)
+      (goto-char (point-max))
+      (insert "clear")
+      (arc-chat-send)
+      (should-not (string-match-p "old reply" (ach--text)))
+      (should-not (arc-test-backend-methods b 'prompt))
+      (should (= (length (arc-session-entries s)) 1))
+      ;; An update to an entry no longer shown is drawn anew, above the prompt.
+      (arc-session-update-entry s (plist-get e :id) '(:text "old reply, grown"))
+      (should (string-match-p "old reply, grown\n\nTest> \\'" (ach--text))))))
+
+(ert-deftest achat-help-while-busy-queues ()
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (goto-char (point-max))
+    (insert "help")
+    (arc-chat-send)
+    (should (equal (arc-session-queue s) '("help")))
+    (should (equal (ach--input) ""))))
 
 (provide 'test-arc-chat)

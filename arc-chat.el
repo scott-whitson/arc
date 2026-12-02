@@ -45,6 +45,8 @@
 (require 'comint)
 (require 'diff)
 (require 'diff-mode)
+(require 'arc-faces)
+(require 'arc-markdown)
 (require 'arc-session)
 (require 'arc-shell)
 
@@ -339,22 +341,43 @@ has text and later updates of it can draw it properly."
   (next-single-property-change start 'arc-entry-id nil
                                (marker-position (car comint-last-prompt))))
 
+(defun arc-chat--shift-undo (list pos delta)
+  "Return undo LIST with every position at or after POS moved by DELTA.
+Only the prompt's edits are recorded, and they all lie after POS."
+  (cl-flet ((sh (p) (if (>= p pos) (+ p delta) p)))
+    (mapcar (lambda (e)
+              (pcase e
+                ((pred integerp) (sh e))
+                (`(,(and b (pred integerp)) . ,(and end (pred integerp)))
+                 (cons (sh b) (sh end)))
+                (`(,(and text (pred stringp)) . ,(and p (pred integerp)))
+                 (cons text (if (< p 0) (- (sh (- p))) (sh p))))
+                (`(nil ,prop ,val ,(and b (pred integerp)) . ,(and end (pred integerp)))
+                 (cl-list* nil prop val (sh b) (sh end)))
+                (_ e)))
+            list)))
+
 (defun arc-chat--render (entry)
   "Draw ENTRY above the prompt, or redraw it in place once it is drawn.
 Text typed at the prompt is left alone, and point keeps its place: its
-offset inside the entry, or its place in the text around it."
+offset inside the entry, or its place in the text around it.  The edit
+is not recorded for undo, so the positions of the prompt's own undo
+entries are moved past it."
   (let* ((id (plist-get entry :id))
          (start (gethash id arc-chat--starts))
          (prompt (car comint-last-prompt))
          (type (marker-insertion-type prompt))
          (inhibit-read-only t)
-         (buffer-undo-list t))
+         (old-to nil)
+         (delta 0))
     (save-restriction
       (widen)
       (let* ((from (if start (marker-position start) (marker-position prompt)))
              (to (if start (arc-chat--entry-end from) from))
              (offset (and (<= from (point)) (< (point) to) (- (point) from)))
-             (here (copy-marker (point) (>= (point) to))))
+             (here (copy-marker (point) (>= (point) to)))
+             (buffer-undo-list t))
+        (setq old-to to)
         ;; The prompt and what is typed after it move down past new text.
         (set-marker-insertion-type prompt t)
         (unwind-protect
@@ -362,7 +385,8 @@ offset inside the entry, or its place in the text around it."
               (delete-region from to)
               (goto-char from)
               (arc-chat--print entry)
-              (setq to (point))
+              (setq to (point)
+                    delta (- to old-to))
               (add-text-properties from to `(arc-entry-id ,id read-only t
                                              front-sticky (read-only)
                                              rear-nonsticky t))
@@ -371,7 +395,14 @@ offset inside the entry, or its place in the text around it."
                 (puthash id (copy-marker from t) arc-chat--starts)))
           (set-marker-insertion-type prompt type)
           (goto-char (if offset (min (+ from offset) to) here))
-          (set-marker here nil))))))
+          (set-marker here nil))))
+    (unless (or (zerop delta) (eq buffer-undo-list t))
+      (setq buffer-undo-list (arc-chat--shift-undo buffer-undo-list old-to delta))
+      ;; `pending-undo-list' is global: it is this buffer's only while
+      ;; this buffer is the one being undone in.
+      (when (and (consp pending-undo-list) (eq (window-buffer) (current-buffer)))
+        (setq pending-undo-list
+              (arc-chat--shift-undo pending-undo-list old-to delta))))))
 
 ;;;; Header
 
@@ -450,16 +481,27 @@ only `arc-shell-finish-output-hook' runs."
     (delete-region (arc-chat--input-start) (point-max))
     text))
 
+(defconst arc-chat--builtins '("help" "clear" "config")
+  "Inputs arc-shell handles itself while idle, as shell-maker does.")
+
 (defun arc-chat-send (&optional steer)
   "Send the prompt text to the session, which queues it while busy.
 The session draws the prompt as its `user' entry.  With a prefix
-argument STEER, steer instead, as \\[arc-chat-steer].  At a blank prompt
-while idle, behave as arc-shell does: leave it and print a fresh one."
+argument STEER, steer instead, as \\[arc-chat-steer].
+
+While idle, as with agent-shell's `shell-maker-submit', a blank prompt
+and the inputs in `arc-chat--builtins' go to `arc-shell-submit' and are
+not sent.  \"clear\" erases the buffer's text, not the session's entries:
+an entry updated afterwards is drawn anew above the prompt.  While busy
+they are queued like any prompt."
   (interactive "P")
-  (cond (steer (arc-chat-steer))
-        ((arc-chat--input)
-         (arc-session-send arc-chat--session (arc-chat--take-input)))
-        ((not (arc-shell-busy)) (arc-shell-submit))))
+  (let ((text (arc-chat--input)))
+    (cond (steer (arc-chat-steer))
+          ((and text (or (arc-shell-busy) (not (member text arc-chat--builtins))))
+           (arc-session-send arc-chat--session (arc-chat--take-input)))
+          ((not (arc-shell-busy))
+           (arc-shell-submit)
+           (when (equal text "clear") (clrhash arc-chat--starts))))))
 
 (defun arc-chat-steer ()
   "Redirect the running turn with the prompt text, and clear the prompt."
@@ -517,27 +559,119 @@ while idle, behave as arc-shell does: leave it and print a fresh one."
 
 ;;;; Sending a region
 
+(cl-defun arc-chat--make-button (&key text help action properties (boxed t))
+  "Return TEXT acting as a button: RET or mouse-1 call ACTION.
+HELP is its help echo and PROPERTIES more text properties.  BOXED draws
+it as a button; nil leaves TEXT verbatim, as for a link whose text is
+also prompt content.  As `agent-shell--make-button'."
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mouse-1] action)
+    (define-key map (kbd "RET") action)
+    (define-key map [remap self-insert-command] 'ignore)
+    (apply #'arc--add-text-properties
+           (apply #'arc--add-text-properties
+                  (cond ((not boxed) text)
+                        ((display-graphic-p) (format " %s " text))
+                        (t (format "[ %s ]" text)))
+                  (append (when boxed (list 'font-lock-face '(:box t) 'face '(:box t)))
+                          (list 'help-echo help 'pointer 'hand 'keymap map
+                                'rear-nonsticky t)))
+           properties)))
+
+(defun arc-chat--file-link (label file line-start line-end)
+  "Return LABEL as a link opening FILE at lines LINE-START to LINE-END.
+As `agent-shell--make-file-link' with the hint \"open file\"."
+  (arc-chat--make-button
+   :text label
+   :boxed nil
+   :action (lambda ()
+             (interactive)
+             (arc-markdown-visit-file :file file :line-start line-start
+                                      :line-end line-end))
+   :properties (list 'font-lock-face 'arc-link 'face 'arc-link
+                     'cursor-sensor-functions
+                     (list (lambda (_window _old-pos action)
+                             (when (eq action 'entered)
+                               (message "Press RET to open file")))))))
+
+(defun arc-chat--substring-with-faces (start end)
+  "Return the text from START to END with only its face properties."
+  (let ((text (buffer-substring start end)))
+    (set-text-properties 0 (length text) nil text)
+    (dolist (prop '(face font-lock-face) text)
+      (let ((pos start))
+        (while (< pos end)
+          (let ((next (next-single-property-change pos prop nil end)))
+            (when-let* ((value (get-text-property pos prop)))
+              (put-text-property (- pos start) (- next start) prop value text))
+            (setq pos next)))))))
+
+(defun arc-chat--numbered-region (from to cap)
+  "Return the lines from FROM to TO numbered, as agent-shell previews them.
+Past CAP lines, the rest is behind an \"Expand...\" button."
+  (save-excursion
+    (let* ((first (line-number-at-pos from))
+           (last (progn (goto-char to)
+                        (when (and (bolp) (not (bobp))) (backward-char))
+                        (line-number-at-pos)))
+           (lines (progn
+                    (goto-char (point-min))
+                    (forward-line (1- first))
+                    (cl-loop for n from first to last
+                             collect (concat (format "   %d: " n)
+                                             (arc-chat--substring-with-faces
+                                              (line-beginning-position)
+                                              (line-end-position)))
+                             do (forward-line 1)))))
+      (if (<= (length lines) cap)
+          (string-join lines "\n")
+        (let ((full (string-join lines "\n"))
+              (id (gensym "arc-chat-region-")))
+          (arc--add-text-properties
+           (concat (string-join (seq-take lines cap) "\n")
+                   "\n\n   "
+                   (arc-chat--make-button
+                    :text "Expand..."
+                    :help "RET to expand"
+                    :action (lambda ()
+                              (interactive)
+                              (save-excursion
+                                (goto-char (point-min))
+                                (when-let* ((match (text-property-search-forward
+                                                    'arc-chat-region-id id t))
+                                            (inhibit-read-only t))
+                                  (delete-region (prop-match-beginning match)
+                                                 (prop-match-end match))
+                                  (goto-char (prop-match-beginning match))
+                                  (insert full))))))
+           'arc-chat-region-id id
+           'arc-chat-region-text full))))))
+
 (defun arc-chat--region-text (start end project)
   "Return the text from START to END as `agent-shell-send-region' sends it.
-In a file buffer that is the file and lines, relative to PROJECT when
-inside it, then the text."
-  ;; ponytail: agent-shell makes the location a link and shows at most
-  ;; five numbered lines; this sends the plain text.  Port
-  ;; `agent-shell--get-region-context' when the chat shows links.
-  (let ((text (buffer-substring-no-properties start end))
-        (file (buffer-file-name)))
-    (when (and file (file-in-directory-p file project))
-      (setq file (file-relative-name file project)))
+As `agent-shell--get-region-context': in a file buffer, a link labelled
+with the file, relative to PROJECT when inside it, and its lines, then
+the text numbered and capped at five lines, or with its faces and no
+numbers when it is one line.  Elsewhere, the plain text."
+  (let ((file (buffer-file-name)))
     (if (not file)
-        text
-      (let ((first (line-number-at-pos start))
-            (last (save-excursion
-                    (goto-char end)
-                    (when (and (bolp) (> end start)) (backward-char))
-                    (line-number-at-pos))))
-        (concat (if (= first last) (format "%s:%d" file first)
-                  (format "%s:%d-%d" file first last))
-                "\n\n" text)))))
+        (buffer-substring-no-properties start end)
+      (let* ((first (line-number-at-pos start))
+             (last (save-excursion
+                     (goto-char end)
+                     (when (and (bolp) (not (bobp))) (backward-char))
+                     (line-number-at-pos)))
+             (path (if (file-in-directory-p file project)
+                       (file-relative-name file project)
+                     file)))
+        (concat (arc-chat--file-link (if (= first last)
+                                         (format "%s:%d" path first)
+                                       (format "%s:%d-%d" path first last))
+                                     file first last)
+                "\n\n"
+                (if (= (count-lines start end) 1)
+                    (arc-chat--substring-with-faces start end)
+                  (arc-chat--numbered-region start end 5)))))))
 
 (defun arc-chat--region-target ()
   "Return the chat buffer a region goes to.

@@ -147,14 +147,15 @@ Keys in the pane (the usual ~tabulated-list-mode~ keys apply as well):
 - ~k~ ends the session at point, after you confirm.
 - ~g~ redraws the pane.
 
-Keys in a chat buffer. Type your prompt at the bottom, after the line
-that lists them:
+Keys in a chat buffer. Type your prompt after ~Claude>~ or ~Pi>~ at the bottom
+of the buffer:
 
-- ~C-c C-c~ sends the prompt. While the agent is busy the prompt is queued and
-  sent when it is free.
-- ~C-c C-s~ steers: it redirects the running turn with the prompt. An agent that
-  cannot take a steer has its turn cancelled, and the text is sent next.
-- ~C-c C-k~ cancels the running turn.
+- ~RET~ sends the prompt. While the agent is busy the prompt is queued and sent
+  when it is free.
+- ~M-RET~, or ~C-u RET~, steers: it redirects the running turn with the prompt.
+  An agent that cannot take a steer has its turn cancelled, and the text is sent
+  next.
+- ~C-c C-c~ cancels the running turn.
 - ~TAB~ on a tool call expands or collapses its output or diff.
 - ~y~, ~a~ and ~n~ on a permission request allow it once, allow it from now on,
   or deny it. The keys work only on that line; typing them in the prompt inserts

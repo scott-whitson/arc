@@ -529,7 +529,7 @@ Never signals."
          ((and (not busy) (arc-crew--limited session))
           "stopped at a usage limit that has since reset; tell it to resume")
          ((and busy quiet (>= quiet arc-crew-stall-minutes))
-          (format "busy with no activity for %d min%s; cancel its turn with C-c C-k in its session"
+          (format "busy with no activity for %d min%s; cancel its turn with C-c C-c in its session"
                   (round quiet) waiting))
          ((and (not busy) (not (arc-crew--get session :heard))
                (> (or (arc-crew--get session :turns) 0) 0))
