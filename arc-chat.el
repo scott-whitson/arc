@@ -57,6 +57,10 @@
 (require 'subr-x)
 (require 'arc-faces)
 (require 'arc-chat-heartbeat)
+(require 'arc-chat-completion)
+(require 'arc-chat-diff)
+(require 'arc-chat-motion)
+(require 'arc-chat-queue)
 (require 'arc-chat-usage)
 (require 'arc-markdown)
 (require 'arc-session)
@@ -1059,14 +1063,14 @@ As `agent-shell--permission-title'."
                      (when-let* ((char (map-elt action :char)))
                        (define-key map (kbd char) (map-elt action :command))))
                    (when diffs
-                     (define-key map "v" #'arc-chat-view-diff))
+                     (define-key map "v" #'arc-chat-diff-view))
                    (define-key map (kbd "C-c C-c") #'arc-chat-deny)
                    map))
          (title (arc-chat--permission-title tool-call))
          (view (when diffs
                  (arc-chat--permission-button
                   '((:label . "View (v)") (:option . "view diff") (:char . "v")
-                    (:command . arc-chat-view-diff))
+                    (:command . arc-chat-diff-view))
                   keymap))))
     (format "╭─
 
@@ -1103,7 +1107,9 @@ deleted, as agent-shell deletes it."
     (if (plist-get entry :answer)
         (progn
           (when-let* ((call (arc-chat--tool-call id)))
-            (setf (alist-get :permission call) nil))
+            (setf (alist-get :permission call) nil)
+            ;; As agent-shell: a diff opened for the request goes with it.
+            (arc-diff-kill-buffer (map-elt call :diff-buffer)))
           (arc-chat--delete-fragment arc-chat--turn (format "permission-%s" id)))
       (arc-chat--save-tool-call
        id (append (list (cons :title (or (plist-get tool :title) (plist-get entry :title)))
@@ -2621,12 +2627,24 @@ kept, so only `arc-shell-finish-output-hook' runs."
          ;; As `agent-shell--print-prompt': a busy frame moves to the
          ;; new prompt at once.
          (arc-chat--animate-busy-prompt))
-       (run-hooks 'arc-shell-finish-output-hook)))))
+       (run-hooks 'arc-shell-finish-output-hook)
+       ;; A turn that stopped short leaves the queue unsent, and
+       ;; agent-shell then lists it.
+       (when (arc-session-queue-held-p arc-chat--session)
+         (arc-chat--queue-display))))))
 
 (defun arc-chat--handle (event entry)
   "Update this buffer for session EVENT and ENTRY."
   (pcase event
-    ((or 'entry-added 'entry-updated) (arc-chat--render entry))
+    ((or 'entry-added 'entry-updated)
+     ;; As agent-shell: a queued prompt joins the input ring when the
+     ;; queue sends it, as the merged text, not when it was queued.
+     (when (and (eq event 'entry-added)
+                (eq (plist-get entry :type) 'user)
+                (plist-get entry :queued))
+       (comint-add-to-input-history (plist-get entry :text))
+       (arc-shell--write-input-ring-history arc-shell--config))
+     (arc-chat--render entry))
     ('status-changed (arc-chat--follow-status) (arc-chat--follow-heartbeat))
     ('info-changed
      ;; As agent-shell on `current_mode_update' and on a `session/set_mode'
@@ -2687,28 +2705,40 @@ prompt shows at most five lines, and the full text is what is sent."
           (insert full-text))))
     (buffer-string)))
 
-(defun arc-chat--take-input ()
+(defun arc-chat--take-input (&optional busy)
   "Clear the prompt and return its text, or signal when it is blank.
 Truncated regions in it are expanded.  `arc-chat-before-send-hook' runs
-first, and the text joins the input ring."
+first, and the text joins the input ring unless BUSY: a prompt queued or
+steered mid-turn joins it only when the queue sends it, as agent-shell's."
   (unless (arc-chat--input) (user-error "The prompt is empty"))
   (let ((text (string-trim
                (substring-no-properties
                 (arc-chat--expand-truncated-regions
                  (buffer-substring (arc-chat--input-start) (point-max)))))))
     (run-hooks 'arc-chat-before-send-hook)
-    (comint-add-to-input-history text)
-    (arc-shell--write-input-ring-history arc-shell--config)
+    (unless busy
+      (comint-add-to-input-history text)
+      (arc-shell--write-input-ring-history arc-shell--config))
     (delete-region (arc-chat--input-start) (point-max))
     text))
 
 (defconst arc-chat--builtins '("help" "clear" "config")
   "Inputs arc-shell handles itself while idle, as shell-maker does.")
 
+(defun arc-chat--busy-p ()
+  "Return non-nil while the session takes no prompt: it queues them.
+As `shell-maker-busy' in agent-shell, which a permission request
+waiting for its answer keeps busy too."
+  (memq (arc-session-status arc-chat--session) '(starting working needs-you)))
+
 (defun arc-chat-send (&optional steer)
-  "Send the prompt text to the session, which queues it while busy.
-The session draws the prompt as its `user' entry.  With a prefix
-argument STEER, steer instead, as \\[arc-chat-steer].
+  "Send the prompt text to the session, as `agent-shell-submit'.
+The session draws the prompt as its `user' entry.  While busy, the text
+goes to `arc-busy-submit-default-function', which queues it, or with a
+prefix argument STEER to `arc-busy-submit-override-function', which
+steers.  STEER at an empty prompt mid-turn calls
+`arc-busy-submit-reroute-function', which offers to steer the last
+queued prompt.
 
 While idle, as with agent-shell's `shell-maker-submit', a blank prompt
 and the inputs in `arc-chat--builtins' go to `arc-shell-submit' and are
@@ -2717,10 +2747,14 @@ an entry updated afterwards is drawn anew above the prompt.  While busy
 they are queued like any prompt."
   (interactive "P")
   (let ((text (arc-chat--input)))
-    (cond (steer (arc-chat-steer))
-          ((and text (or (arc-shell-busy) (not (member text arc-chat--builtins))))
+    (cond ((arc-chat--busy-p)
+           (if text
+               (arc--busy-submit :prompt (arc-chat--take-input t) :override steer)
+             (when (and steer arc-busy-submit-reroute-function)
+               (funcall arc-busy-submit-reroute-function))))
+          ((and text (not (member text arc-chat--builtins)))
            (arc-session-send arc-chat--session (arc-chat--take-input)))
-          ((not (arc-shell-busy))
+          (t
            (arc-shell-submit)
            (when (equal text "clear")
              (maphash (lambda (_id marker) (set-marker marker nil)) arc-chat--starts)
@@ -2730,9 +2764,11 @@ they are queued like any prompt."
              (arc-chat--reset-undo-history))))))
 
 (defun arc-chat-steer ()
-  "Redirect the running turn with the prompt text, and clear the prompt."
+  "Redirect the running turn with the prompt text, and clear the prompt.
+As `agent-shell-submit-override': at an empty prompt mid-turn it offers
+to steer the last queued prompt, and while idle it sends as RET does."
   (interactive)
-  (arc-session-steer arc-chat--session (arc-chat--take-input)))
+  (arc-chat-send '(4)))
 
 (defun arc-chat-cancel ()
   "Cancel the session's running turn."
@@ -2759,20 +2795,79 @@ the turn stops for the person to say."
   (arc-chat--answer 'deny)
   (arc-session-cancel arc-chat--session))
 
-(defun arc-chat-view-diff ()
-  "Show the diffs of the permission request at point's tool call."
+(defun arc-chat--diffs-title (diffs)
+  "Return a header-line title for DIFFS, as `agent-shell--diffs-title'.
+The file name when DIFFS has a single entry, else \"N files\"."
+  (cond ((null diffs) nil)
+        ((= (length diffs) 1)
+         (when-let* ((file (map-elt (car diffs) :file)))
+           (file-name-nondirectory file)))
+        (t (format "%d files" (length diffs)))))
+
+(defun arc-chat--diff-target ()
+  "Return (ID . DIFFS) of the tool call at point, else of the pending request.
+Point may be on the tool call's block or on its permission card."
+  (let* ((qualified (map-elt (get-text-property (point) 'arc-ui-state) :qualified-id))
+         (id (and qualified
+                  (string-match "\\`[^-]+-\\(?:permission-\\)?\\(.+\\)\\'" qualified)
+                  (match-string 1 qualified)))
+         (diffs (and id
+                     (or (map-elt (arc-chat--tool-call id) :diffs)
+                         (when-let* ((entry (seq-find
+                                             (lambda (e) (and (eq (plist-get e :type) 'tool)
+                                                              (equal (plist-get e :toolCallId) id)))
+                                             (arc-session-entries arc-chat--session))))
+                           (arc-chat--diff-infos entry))))))
+    (if diffs
+        (cons id diffs)
+      (when-let* ((pair (cl-find-if (lambda (pair) (and (map-elt (cdr pair) :permission)
+                                                        (map-elt (cdr pair) :diffs)))
+                                    arc-chat--tool-calls)))
+        (cons (car pair) (map-elt (cdr pair) :diffs))))))
+
+(defun arc-chat-diff-view ()
+  "Show the diffs of the tool call or permission card at point.
+As agent-shell's permission diff viewer: while the tool call waits for
+permission, accepting in the diff buffer allows it once and rejecting
+denies it and cancels the turn, through `arc-session-answer'; killing
+the buffer asks which.  With point elsewhere, the pending request's
+diffs are shown."
   (interactive)
-  (let* ((id (cl-find-if (lambda (pair) (map-elt (cdr pair) :permission))
-                         arc-chat--tool-calls))
-         (text (and id (arc-chat--format-diffs (map-elt (cdr id) :diffs)))))
-    (unless text (user-error "No diff to show"))
-    (with-current-buffer (get-buffer-create "*arc diff*")
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert text))
-      (diff-mode)
-      (view-mode 1)
-      (display-buffer (current-buffer)))))
+  (let* ((target (or (arc-chat--diff-target) (user-error "No diff to show")))
+         (id (car target))
+         (diffs (cdr target))
+         (call (arc-chat--tool-call id))
+         (existing (map-elt call :diff-buffer)))
+    (if (buffer-live-p existing)
+        (pop-to-buffer existing '((display-buffer-reuse-window
+                                   display-buffer-use-some-window
+                                   display-buffer-same-window)))
+      (let* ((chat (current-buffer))
+             (pending (map-elt call :permission))
+             (answer (lambda (choice)
+                       (when (buffer-live-p chat)
+                         (with-current-buffer chat
+                           (if (eq choice 'allow) (arc-chat-allow) (arc-chat-deny))))))
+             (buffer (arc-diff
+                      :diffs diffs
+                      :title (arc-chat--diffs-title diffs)
+                      :on-accept (when pending
+                                   (lambda () (interactive) (funcall answer 'allow)))
+                      :on-reject (when pending
+                                   (lambda ()
+                                     (interactive)
+                                     (when (y-or-n-p "Interrupt?")
+                                       (funcall answer 'deny))))
+                      :on-exit (when pending
+                                 (lambda ()
+                                   (pcase (condition-case nil
+                                              (if (y-or-n-p "Accept changes?") 'allow 'deny)
+                                            (quit nil))
+                                     ('nil (message "Ignored"))
+                                     (choice (funcall answer choice))))))))
+        (when call
+          (with-current-buffer chat
+            (arc-chat--save-tool-call id (list (cons :diff-buffer buffer)))))))))
 
 (defun arc-chat--resolve (choice)
   "Resolve the conflict at point with CHOICE."
@@ -3242,13 +3337,199 @@ viewport, so it reads another ARC chat buffer, the most recent first."
       (user-error "No other ARC chat buffer"))
     (switch-to-buffer (completing-read "ARC chat: " others nil t nil nil (car others)))))
 
+;;;; Motion
+
+(defun arc--prompt-face-p (value)
+  "Return non-nil when a `font-lock-face' VALUE marks a prompt.
+As `agent-shell--prompt-face-p': a live prompt carries
+`comint-highlight-prompt', a drawn one may carry it repeated."
+  (let ((faces (if (listp value) value (list value))))
+    (or (memq 'comint-highlight-prompt faces)
+        (memq 'arc-prompt faces))))
+
+(defun arc-chat-next-permission-button ()
+  "Jump to the next permission button, as `agent-shell-next-permission-button'."
+  (interactive nil arc-chat-mode)
+  (when-let* ((found (save-mark-and-excursion
+                       (when (get-text-property (point) 'arc-chat-permission-button)
+                         (when-let* ((next-change (next-single-property-change
+                                                   (point) 'arc-chat-permission-button)))
+                           (goto-char next-change)))
+                       (when-let* ((next (text-property-search-forward
+                                          'arc-chat-permission-button t t)))
+                         (prop-match-beginning next)))))
+    (deactivate-mark)
+    (goto-char found)
+    found))
+
+(defun arc-chat-previous-permission-button ()
+  "Jump to the previous permission button, as agent-shell's."
+  (interactive nil arc-chat-mode)
+  (when-let* ((found (save-mark-and-excursion
+                       (when (get-text-property (point) 'arc-chat-permission-button)
+                         (when-let* ((prev-change (previous-single-property-change
+                                                   (point) 'arc-chat-permission-button)))
+                           (goto-char prev-change)))
+                       (when-let* ((prev (text-property-search-backward
+                                          'arc-chat-permission-button t t)))
+                         (prop-match-beginning prev)))))
+    (deactivate-mark)
+    (goto-char found)
+    found))
+
+(defun arc-chat--item-positions (backward)
+  "Return the candidate positions of the next item, or the previous if BACKWARD.
+As `agent-shell-next-item': prompts, blocks, permission buttons,
+images, links, source blocks, blockquotes and table cells.  ARC has no
+elicitation forms, so agent-shell's form fields are not among them."
+  (delq nil
+        (list (save-mark-and-excursion
+                (when (comint-next-prompt (if backward -1 1))
+                  (point)))
+              (save-mark-and-excursion
+                (if backward (arc-ui-backward-block) (arc-ui-forward-block)))
+              (save-mark-and-excursion
+                (if backward
+                    (arc-chat-previous-permission-button)
+                  (arc-chat-next-permission-button)))
+              (save-mark-and-excursion
+                (if backward
+                    (arc-markdown--previous-visible-image)
+                  (arc-markdown--next-visible-image)))
+              (save-mark-and-excursion
+                (if backward
+                    (arc-markdown--previous-visible-link)
+                  (arc-markdown--next-visible-link)))
+              (save-mark-and-excursion
+                (if backward
+                    (arc-markdown--previous-visible-source-block)
+                  (arc-markdown--next-visible-source-block)))
+              (save-mark-and-excursion
+                (if backward
+                    (arc-markdown--previous-visible-blockquote)
+                  (arc-markdown--next-visible-blockquote)))
+              (save-mark-and-excursion
+                (arc-markdown--search-visible
+                 :property 'arc-markdown-table-cell-start
+                 :backwards backward)))))
+
+(defun arc-chat--goto-item (backward leave-table)
+  "Move to the next item, or the previous if BACKWARD, as agent-shell.
+LEAVE-TABLE first moves past the table point is in."
+  (if (arc-chat--typing-at-prompt-p)
+      (self-insert-command 1)
+    (when-let* ((leave-table)
+                (table (arc-markdown-table-at (point))))
+      (goto-char (map-elt table (if backward :start :end))))
+    (let* ((current-pos (point))
+           (prompt-pos (save-mark-and-excursion
+                         (when (comint-next-prompt (if backward -1 1))
+                           (point))))
+           (positions (seq-filter (lambda (position)
+                                    (if backward (< position current-pos) (> position current-pos)))
+                                  (seq-map (lambda (position)
+                                             (arc-markdown-table--entry-position
+                                              :position position :from current-pos))
+                                           (arc-chat--item-positions backward))))
+           (next-pos (when positions
+                       (if backward (seq-max positions) (seq-min positions)))))
+      (when next-pos
+        (deactivate-mark)
+        (goto-char next-pos)
+        (when (eq next-pos prompt-pos)
+          (comint-skip-prompt))))))
+
+(defun arc-chat-next-item (&optional leave-table)
+  "Go to the next item, as `agent-shell-next-item'.
+Could be a prompt, an expandable item, a permission button, a displayed
+image, a rendered link, a source block, a blockquote, or a rendered
+markdown table, entered at its first cell and walked a cell at a time.
+With prefix LEAVE-TABLE, carry on from the end of the table point is
+in.  At the prompt, a character key types itself."
+  (interactive "P" arc-chat-mode)
+  (arc-chat--goto-item nil leave-table))
+
+(defun arc-chat-previous-item (&optional leave-table)
+  "Go to the previous item, as `agent-shell-previous-item'.
+With prefix LEAVE-TABLE, carry on from the start of the table point is
+in.  At the prompt, a character key types itself."
+  (interactive "P" arc-chat-mode)
+  (arc-chat--goto-item t leave-table))
+
+(defun arc-chat-backward-up-item ()
+  "Go to the first cell of the table point is in, else `backward-up-list'.
+As `agent-shell-backward-up-item'."
+  (interactive nil arc-chat-mode)
+  (if-let* ((position (arc-markdown-table--first-cell (point))))
+      (goto-char position)
+    (call-interactively #'backward-up-list)))
+
+;;;; What the copied queue and completion files call
+
+(defun arc--shell-buffer (&rest _)
+  "Return the chat buffer a queue command acts on, as `agent-shell--shell-buffer'.
+The current buffer when it is one, else `arc-chat--region-target''s."
+  (if (derived-mode-p 'arc-chat-mode)
+      (current-buffer)
+    (arc-chat--region-target)))
+
+(defun arc-buffers ()
+  "Return the live chat buffers, as `agent-shell-buffers'."
+  (seq-filter (lambda (b) (eq (buffer-local-value 'major-mode b) 'arc-chat-mode))
+              (buffer-list)))
+
+(defun arc--echo (format-string &rest args)
+  "Echo FORMAT-STRING and ARGS without logging, as `agent-shell--echo'."
+  (let ((message-log-max nil))
+    (apply #'message format-string args)))
+
+(defun arc-steering-supported-p ()
+  "Return t: every ARC session can be steered.
+`arc-session-steer' uses the backend's steer, or failing that cancels
+the turn and sends the text first."
+  t)
+
+(defun arc-chat--submit (text)
+  "Send TEXT now, as a prompt submitted at the prompt is: it joins the ring."
+  (comint-add-to-input-history text)
+  (arc-shell--write-input-ring-history arc-shell--config)
+  (arc-session-send arc-chat--session text))
+
+(defvar projectile-mode)
+(declare-function projectile-project-p "projectile")
+(declare-function projectile-current-project-files "projectile")
+
+(defun arc--project-files ()
+  "Return the session project's files, as `agent-shell--project-files'."
+  (let ((default-directory (file-name-as-directory
+                            (arc-session-project arc-chat--session))))
+    (cond
+     ((and (boundp 'projectile-mode)
+           projectile-mode
+           (projectile-project-p))
+      (let ((root (file-name-as-directory (expand-file-name (projectile-project-root)))))
+        (mapcar (lambda (f) (string-remove-prefix root f))
+                (projectile-current-project-files))))
+     ((fboundp 'project-current)
+      (when-let* ((proj (project-current))
+                  (root (file-name-as-directory (expand-file-name (project-root proj)))))
+        (mapcar (lambda (f) (string-remove-prefix root f))
+                (project-files proj))))
+     (t nil))))
+
+(setq arc-diff-interrupt-command #'arc-chat-cancel)
+
 ;;;; The mode
 
 (defvar-keymap arc-chat-mode-map
   :parent arc-shell-mode-map
   :doc "Keys of the session buffer, as `agent-shell-mode-map'.
-Block motion (TAB, <backtab>, n, p, C-M-u) and the permission menu's
-C-c C-p are bound where those commands are defined."
+The permission menu's C-c C-p is bound where that command is defined."
+  "TAB" #'arc-chat-next-item
+  "<backtab>" #'arc-chat-previous-item
+  "n" #'arc-chat-next-item
+  "p" #'arc-chat-previous-item
+  "C-M-u" #'arc-chat-backward-up-item
   "r" #'arc-chat-quote-region
   "+" #'arc-chat-image-scale-increase
   "-" #'arc-chat-image-scale-decrease
@@ -3319,6 +3600,11 @@ C-c C-p are bound where those commands are defined."
                                                   (current-buffer))))
         (arc-ui-mode +1)
         (setq-local filter-buffer-substring-function #'arc-chat--filter-buffer-substring)
+        (setq-local beginning-of-defun-function #'arc--beginning-of-block)
+        (setq-local end-of-defun-function #'arc--end-of-block)
+        (arc-chat-completion--setup)
+        ;; The queue outlives the buffer, in the session, but not Emacs.
+        (add-hook 'kill-emacs-query-functions #'arc-chat--queue-confirm-kill-emacs)
         (add-hook 'arc-ui-post-expand-fragment-at-point-hook
                   #'arc-chat--render-markdown nil t)
         (arc-shell-finish-output :config arc-shell--config :success nil)

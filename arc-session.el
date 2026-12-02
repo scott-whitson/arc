@@ -21,8 +21,10 @@
 ;; to change.
 ;;
 ;; Prompts that arrive while the agent is busy are queued, not sent,
-;; because the agent takes one prompt per turn.  When a turn ends, every
-;; queued prompt goes out as one, joined by blank lines.  Steering ("do
+;; because the agent takes one prompt per turn.  When a turn finishes, every
+;; queued prompt goes out as one, joined by blank lines; as in agent-shell,
+;; a turn stopped short (max_tokens, refusal, an error) keeps the queue
+;; until it is resumed (`arc-session-send-queue') or emptied.  Steering ("do
 ;; this instead") uses the backend's own steer when it has one.  When it
 ;; does not, the text goes to the front of the queue and the turn is
 ;; cancelled, so the steer text opens the next prompt, before the agent
@@ -43,7 +45,8 @@
 ;;   user, agent, thought, notice   :text
 ;;                A notice for a failed prompt also has :error, the
 ;;                JSON-RPC error (:code :message).
-;;                A user entry replayed by `session/load' has :replayed t.
+;;                A user entry replayed by `session/load' has :replayed t,
+;;                one sent from the queue :queued t.
 ;;                A chunked entry (user, agent, thought) also has :messageId
 ;;                when the agent sends one, and :content once a block that
 ;;                is not text arrives: every block in arrival order, text
@@ -297,10 +300,25 @@ was asked, and nil otherwise."
   (if (memq (arc-session-status session) '(starting working needs-you))
       (setf (arc-session-queue session)
             (append (arc-session-queue session) (list text)))
-    (setf (arc-session-stop-reason session) nil)
-    (arc-session-add-entry session (list :type 'user :text text))
-    (arc-session-set-status session 'working)
-    (arc-backend-prompt (arc-session-backend session) session text)))
+    (arc-session--prompt session text nil)))
+
+(defun arc-session--prompt (session text props)
+  "Prompt SESSION with TEXT now; PROPS go on its user entry."
+  (setf (arc-session-stop-reason session) nil)
+  (arc-session-add-entry session (append (list :type 'user :text text) props))
+  (arc-session-set-status session 'working)
+  (arc-backend-prompt (arc-session-backend session) session text))
+
+(defun arc-session-send-queue (session &optional count)
+  "Send the first COUNT of SESSION's queued prompts, or all, as one prompt.
+They are joined by blank lines, and the user entry has :queued t.  Does
+nothing unless SESSION is `idle' and has a queue."
+  (when-let* ((queue (arc-session-queue session))
+              ((eq (arc-session-status session) 'idle)))
+    (let ((n (min (or count (length queue)) (length queue))))
+      (setf (arc-session-queue session) (nthcdr n queue))
+      (arc-session--prompt session (string-join (take n queue) "\n\n")
+                           '(:queued t)))))
 
 (defun arc-session-steer (session text)
   "Redirect SESSION's running turn with TEXT.
@@ -322,7 +340,11 @@ callback, such as a prompt reply arriving after `arc-session-end', must
 not bring a finished session back to `idle' or send its queue.
 STOP-REASON is kept as the session's `stop-reason'.  Permission
 requests still pending are marked `cancelled' and dropped.  Every
-queued prompt is sent, as one prompt joined by blank lines."
+queued prompt is sent, as one prompt joined by blank lines, when the
+turn finished (`end_turn'), when there was no turn (nil: the session
+became ready) or when it was cancelled (a person's cancel empties the
+queue, so only a steer's fallback leaves one).  As in agent-shell, any
+other stop reason keeps the queue for the person to resume or remove."
   (unless (memq (arc-session-status session) '(done failed))
     (setf (arc-session-stop-reason session) stop-reason)
     ;; A request still pending when the turn is over cannot be answered
@@ -332,9 +354,16 @@ queued prompt is sent, as one prompt joined by blank lines."
         (arc-session-update-entry session id '(:answer cancelled))))
     (setf (arc-session-permissions session) nil)
     (arc-session-set-status session 'idle)
-    (when-let* ((queue (arc-session-queue session)))
-      (setf (arc-session-queue session) nil)
-      (arc-session-send session (string-join queue "\n\n")))))
+    (unless (arc-session-queue-held-p session)
+      (arc-session-send-queue session))))
+
+(defun arc-session-queue-held-p (session)
+  "Return non-nil when SESSION's queue waits for the person to resume it.
+That is when it is `idle' with prompts queued and its last turn stopped
+short, as `arc-session-turn-ended' describes."
+  (and (arc-session-queue session)
+       (eq (arc-session-status session) 'idle)
+       (not (member (arc-session-stop-reason session) '(nil "end_turn" "cancelled")))))
 
 (defun arc-session--cancel-turn (session)
   "Cancel SESSION's turn, denying every pending permission request.

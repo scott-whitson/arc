@@ -59,6 +59,21 @@
     (should-not (arc-session-queue s))
     (should (eq (arc-session-status s) 'working))))
 
+(ert-deftest ases-a-turn-that-does-not-finish-keeps-the-queue ()
+  ;; As agent-shell: only a finished turn sends what was queued behind
+  ;; it; otherwise the queue waits to be resumed or removed.
+  (ases--with-session (b s)
+    (arc-session-set-status s 'working)
+    (arc-session-send s "later")
+    (arc-session-send s "and this")
+    (arc-session-turn-ended s "max_tokens")
+    (should (equal (arc-session-queue s) '("later" "and this")))
+    (should-not (ases--prompts b))
+    (arc-session-send-queue s 1)
+    (should (equal (ases--prompts b) '("later")))
+    (should (plist-get (arc-session-last-entry s 'user) :queued))
+    (should (equal (arc-session-queue s) '("and this")))))
+
 (ert-deftest ases-status-changed-fires-only-on-change ()
   (ases--with-session (b s)
     (arc-session-set-status s 'idle)

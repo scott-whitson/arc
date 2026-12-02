@@ -131,7 +131,8 @@ the old answer buffer or its status header."
           ;; deleted answer buffer's status header.
           (when (member (file-name-nondirectory file)
                         '("arc-chat.el" "arc-ui.el" "arc-markdown.el"
-                          "arc-faces.el" "arc-styles.el" "arc-shell.el"))
+                          "arc-faces.el" "arc-styles.el" "arc-shell.el"
+                          "arc-chat-diff.el"))
             (setq text (replace-regexp-in-string
                         "header[- ]line" "" text t t)))
           (dolist (name stale)

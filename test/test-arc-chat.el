@@ -930,7 +930,7 @@ CAPABILITIES are the agent's, as its startup reported them."
 
 (ert-deftest achat-keymap-complete ()
   ;; The spec's keymap table.  Motion (n, p, TAB, <backtab>, C-M-u) is
-  ;; Task 7's, C-c C-p Task 8's.
+  ;; checked by `achat-motion-next-item'; C-c C-p is Task 8's.
   (dolist (binding '(("r" . arc-chat-quote-region)
                      ("+" . arc-chat-image-scale-increase)
                      ("-" . arc-chat-image-scale-decrease)
@@ -1195,5 +1195,194 @@ VARS is (SESSION DIRECTORY)."
     (let ((copy (filter-buffer-substring (point) (point-min))))
       (should (equal copy "▼ Thought ▶\nask <arc-shell-x>\nquoted\nlines\n> kept\n"))
       (should-not (text-properties-at 0 copy)))))
+
+;;;; Task 7: motion, diff view, queue and completion
+
+(ert-deftest achat-motion-next-item ()
+  ;; As agent-shell-next-item: n and p walk the blocks and the prompts,
+  ;; and type themselves at the prompt.
+  (dolist (binding '(("n" . arc-chat-next-item) ("p" . arc-chat-previous-item)
+                     ("TAB" . arc-chat-next-item) ("<backtab>" . arc-chat-previous-item)
+                     ("C-M-u" . arc-chat-backward-up-item)))
+    (should (eq (keymap-lookup arc-chat-mode-map (car binding)) (cdr binding))))
+  (ach--with-chat (s b buf)
+    (arc-session-send s "first prompt")
+    (arc-session-add-entry s '(:type tool :toolCallId "t1" :title "Run ls" :kind "execute"
+                               :status "completed" :rawInput (:command "ls")))
+    (arc-session-turn-ended s "end_turn")
+    (switch-to-buffer buf)
+    (goto-char (point-min))
+    (search-forward "Available /commands")
+    (let ((stops nil))
+      (dotimes (_ 3)
+        (execute-kbd-macro "n")
+        (push (buffer-substring-no-properties (point) (min (point-max) (+ (point) 12))) stops))
+      (setq stops (nreverse stops))
+      ;; The submitted prompt's input, the tool call, then the live prompt.
+      (should (string-prefix-p "first prompt" (nth 0 stops)))
+      (should (string-prefix-p "▶ Ran" (nth 1 stops)))
+      (should (= (point) (arc-chat--input-start)))
+      (execute-kbd-macro "n")
+      (should (equal (ach--input) "n"))
+      (let ((inhibit-read-only t)) (delete-region (arc-chat--input-start) (point-max)))
+      (goto-char (point-max))
+      (forward-line -1)
+      (execute-kbd-macro "p")
+      (should (string-prefix-p "▶ Ran"
+                               (buffer-substring-no-properties (point) (+ (point) 12)))))
+    ;; C-M-a moves by block, as agent-shell's `beginning-of-defun-function'.
+    (should (eq beginning-of-defun-function #'arc--beginning-of-block))))
+
+(defun achat--diff-permission (session)
+  "Ask SESSION's permission to write src/new.el, with its diff."
+  (arc-session-request-permission
+   session (list :request 'r1 :title "Write src/new.el" :options ach--options
+                 :toolCall '(:toolCallId "w1" :title "Write src/new.el" :kind "edit"
+                             :content [(:type "diff" :path "/proj/src/new.el"
+                                        :oldText "old\n" :newText "new\n")]))))
+
+(ert-deftest achat-diff-view-accept-answers ()
+  ;; v on the card opens agent-shell's diff buffer; y there answers allow.
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (achat--diff-permission s)
+    (goto-char (point-min))
+    (search-forward "View (v)")
+    (should (eq (key-binding "v") #'arc-chat-diff-view))
+    (call-interactively #'arc-chat-diff-view)
+    (let ((diff (current-buffer)))
+      (should (derived-mode-p 'arc-diff-mode))
+      (should (string-match-p "^-old$" (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "^\\+new$" (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "new.el" (format "%s" header-line-format)))
+      (should (eq (key-binding "y") #'arc-diff-accept-all))
+      (call-interactively #'arc-diff-accept-all)
+      (should-not (buffer-live-p diff)))
+    (should (equal (cddr (car (arc-test-backend-methods b 'answer))) '(allow)))
+    (with-current-buffer buf
+      (should-not (string-match-p "Tool Permission" (ach--text))))))
+
+(ert-deftest achat-diff-view-reject-denies-and-cancels ()
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (achat--diff-permission s)
+    (goto-char (point-min))
+    (search-forward "View (v)")
+    (call-interactively #'arc-chat-diff-view)
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (call-interactively #'arc-diff-reject-all))
+    (should (equal (cddr (car (arc-test-backend-methods b 'answer))) '(deny)))
+    (should (arc-test-backend-methods b 'cancel))))
+
+(ert-deftest achat-diff-view-acts-at-point ()
+  ;; Point on a tool call's block shows that call's diff, not the pending card's.
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (arc-session-add-entry s '(:type tool :toolCallId "e1" :title "Edit a.el" :kind "edit"
+                               :status "completed"
+                               :content [(:type "diff" :path "/proj/a.el"
+                                          :oldText "alpha\n" :newText "beta\n")]))
+    (achat--diff-permission s)
+    (goto-char (point-min))
+    (search-forward "Edit a.el")
+    (call-interactively #'arc-chat-diff-view)
+    (unwind-protect
+        (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+          (should (string-match-p "^-alpha$" text))
+          (should-not (string-match-p "^\\+new$" text)))
+      (arc-diff-kill-buffer (current-buffer)))))
+
+(ert-deftest achat-pending-block-shows-queue ()
+  ;; As agent-shell: prompts queued while busy are echoed, and a turn that
+  ;; does not finish keeps them and lists them in a pending block.
+  (ach--with-chat (s b buf)
+    (arc-session-send s "running")
+    (dolist (text '("just the filenames" "sorted by size"))
+      (goto-char (point-max))
+      (insert text)
+      (arc-chat-send))
+    (should (equal (arc-session-queue s) '("just the filenames" "sorted by size")))
+    (should (equal (ach--input) ""))
+    ;; Queued prompts join the input ring only when they are sent.
+    (should-not (member "sorted by size" (ring-elements comint-input-ring)))
+    (arc-session-turn-ended s "max_tokens")
+    (should (equal (arc-session-queue s) '("just the filenames" "sorted by size")))
+    (should (string-match-p (regexp-quote "Pending prompts: 2
+
+  1: \"just the filenames\"
+  2: \"sorted by size\"
+
+Resume: M-x arc-chat-queue-resume
+Remove: M-x arc-chat-queue-remove")
+                            (ach--text)))
+    (arc-chat-queue-resume)
+    (should (equal (cadr (car (last (arc-test-backend-methods b 'prompt))))
+                   "just the filenames\n\nsorted by size"))
+    (should (equal (ring-ref comint-input-ring 0) "just the filenames\n\nsorted by size"))))
+
+(ert-deftest achat-queue-drains-on-end-turn ()
+  (ach--with-chat (s b buf)
+    (arc-session-send s "running")
+    (goto-char (point-max))
+    (insert "later")
+    (arc-chat-send)
+    (arc-session-turn-ended s "end_turn")
+    (should-not (arc-session-queue s))
+    (should-not (string-match-p "Pending prompts" (ach--text)))
+    (should (equal (ring-ref comint-input-ring 0) "later"))))
+
+(ert-deftest achat-queue-remove ()
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (setf (arc-session-queue s) (list "a" "b" "c"))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (arc-chat-queue-remove 1)
+      (should (equal (arc-session-queue s) '("a" "c")))
+      (arc-chat-queue-remove)
+      (should-not (arc-session-queue s)))))
+
+(ert-deftest achat-empty-steer-reroutes-the-last-queued-prompt ()
+  ;; M-RET at an empty prompt mid-turn steers the last queued prompt.
+  (ach--with-chat (s b buf)
+    (setf (arc-test-backend-can-steer b) t)
+    (arc-session-send s "running")
+    (setf (arc-session-queue s) (list "a" "meant as a steer"))
+    (goto-char (point-max))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (call-interactively (key-binding (kbd "M-RET"))))
+    (should (equal (arc-test-backend-methods b 'steer) (list (list s "meant as a steer"))))
+    (should (equal (arc-session-queue s) '("a")))))
+
+(ert-deftest achat-at-completion-lists-project-files ()
+  (ach--with-chat (s b buf)
+    (let ((dir (make-temp-file "achat-proj" t))
+          (project-find-functions (list (lambda (dir) (cons 'transient dir)))))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name "src" dir))
+            (write-region "" nil (expand-file-name "src/main.el" dir))
+            (setf (arc-session-project s) (file-name-as-directory dir))
+            (goto-char (point-max))
+            (insert "look at @src/ma")
+            (let ((capf (run-hook-wrapped 'completion-at-point-functions
+                                          (lambda (f) (funcall f)))))
+              (should capf)
+              (should (member "src/main.el" (all-completions "src/ma" (nth 2 capf))))))
+        (delete-directory dir t)))))
+
+(ert-deftest achat-slash-completion-lists-commands ()
+  (ach--with-chat (s b buf)
+    (setf (arc-session-commands s) [(:name "compact" :description "Compact the context")
+                                     (:name "review" :description "Review")])
+    (goto-char (point-max))
+    (insert "/co")
+    (let ((capf (arc--command-completion-at-point)))
+      (should capf)
+      (should (equal (all-completions "co" (nth 2 capf)) '("compact")))
+      (should (equal (funcall (plist-get (nthcdr 3 capf) :annotation-function) "compact")
+                     "  Compact the context")))
+    ;; Only at the start of the input.
+    (insert " /re")
+    (should-not (arc--command-completion-at-point))))
 
 (provide 'test-arc-chat)

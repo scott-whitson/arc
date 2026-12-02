@@ -8,7 +8,9 @@
 ;; keys: :prompt, the text the test sends, if any; :default-mode, the
 ;; session mode set at startup; :resume, to resume session "fake-1"
 ;; through `session/load'; :restore-verbosity, agent-shell's and ARC's
-;; restore verbosity, `minimal' when absent.  A scenario whose `session/new' fails
+;; restore verbosity, `minimal' when absent; :queue, a prompt typed and
+;; submitted while the first turn runs, which queues it, after which the
+;; capture waits for every turn in :turns.  A scenario whose `session/new' fails
 ;; (:new-error) is captured once the error is shown.  The scenario `permission'
 ;; answers each permission request with its `allow_once' option; its
 ;; golden `permission-pending' is the buffer just before that answer.
@@ -36,7 +38,8 @@
 (defconst arc-chat-parity-scenarios
   '("message" "thought" "tools" "edit-diff" "plan" "permission" "error"
     "usage" "image" "options" "models" "stop-reason" "default-mode"
-    "default-mode-refused" "load" "load-full" "load-default-mode" "start-failed")
+    "default-mode-refused" "load" "load-full" "load-default-mode" "start-failed"
+    "queue" "queue-drain")
   "Every scenario in test/fixtures/chat/, by name.")
 
 (defconst arc-chat-parity-goldens
@@ -206,6 +209,7 @@ the non-nil VALUE."
 (declare-function shell-maker-busy "shell-maker")
 (declare-function agent-shell--state "agent-shell")
 (declare-function agent-shell--send-permission-response "agent-shell")
+(declare-function agent-shell-submit "agent-shell")
 
 (defun arc-chat-parity--wait (pred what &optional timeout)
   "Run process output until PRED is non-nil; signal naming WHAT after TIMEOUT."
@@ -242,6 +246,8 @@ display settings are fixed here, since the tests load no init file."
          (plist (with-temp-buffer (insert-file-contents file)
                                   (read (current-buffer))))
          (prompt (plist-get plist :prompt))
+         (queue (plist-get plist :queue))
+         (turns (length (plist-get plist :turns)))
          (mode (plist-get plist :default-mode))
          (fails (plist-get plist :new-error))
          (tmp (make-temp-file "arc-parity" t))
@@ -277,7 +283,7 @@ display settings are fixed here, since the tests load no init file."
          (buffers (buffer-list))
          (buffer nil)
          (ready nil)
-         (done nil))
+         (done 0))
     (unwind-protect
         (progn
           (make-directory cwd)
@@ -289,7 +295,7 @@ display settings are fixed here, since the tests load no init file."
                                     :event (if fails 'error 'init-finished)
                                     :on-event (lambda (_) (setq ready t)))
           (agent-shell-subscribe-to :shell-buffer buffer :event 'turn-complete
-                                    :on-event (lambda (_) (setq done t)))
+                                    :on-event (lambda (_) (cl-incf done)))
           (when (equal scenario "permission")
             (agent-shell-subscribe-to :shell-buffer buffer :event 'permission-request
                                       :on-event (lambda (event)
@@ -298,8 +304,18 @@ display settings are fixed here, since the tests load no init file."
           (arc-chat-parity--wait (lambda () ready) "agent-shell to start")
           (when prompt
             (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer buffer)
+            (when queue
+              (arc-chat-parity--wait (lambda () (with-current-buffer buffer (shell-maker-busy)))
+                                     "the turn to start")
+              (with-current-buffer buffer
+                (goto-char (point-max))
+                (insert queue)
+                (agent-shell-submit)))
             (arc-chat-parity--wait
-             (lambda () (or done (not (with-current-buffer buffer (shell-maker-busy)))))
+             (lambda () (if queue
+                            (>= done turns)
+                          (or (> done 0)
+                              (not (with-current-buffer buffer (shell-maker-busy))))))
              "the turn to end"))
           ;; Late notifications and streamed text land on timers.
           (accept-process-output nil 0.2)
@@ -355,6 +371,8 @@ image cache is renamed to agent-shell's in the text."
          (plist (with-temp-buffer (insert-file-contents file)
                                   (read (current-buffer))))
          (prompt (plist-get plist :prompt))
+         (queue (plist-get plist :queue))
+         (turns (length (plist-get plist :turns)))
          (resume (or resume (plist-get plist :resume)))
          (fails (plist-get plist :new-error))
          (arc-chat-session-restore-verbosity
@@ -389,10 +407,18 @@ image cache is renamed to agent-shell's in the text."
             (with-current-buffer chat
               (goto-char (point-max))
               (insert prompt)
-              (arc-chat-send))
+              (arc-chat-send)
+              (when queue
+                (goto-char (point-max))
+                (insert queue)
+                (arc-chat-send)))
             (arc-chat-parity--wait
              (lambda ()
-               (pcase (arc-session-status session)
+               (pcase (and (or (not queue)
+                               (>= (seq-count (lambda (e) (eq (plist-get e :type) 'user))
+                                              (arc-session-entries session))
+                                   turns))
+                           (arc-session-status session))
                  ('needs-you
                   (when (equal scenario "permission")
                     (setq pending (arc-chat-parity--arc-normalize chat tmp))
@@ -426,12 +452,15 @@ arc-chat-; FACE may be a symbol or a list of faces and attributes."
 
 (defun arc-chat-parity--arc-normalize (chat tmp)
   "Return CHAT normalized, its image cache under TMP renamed to agent-shell's.
+The queue commands the pending block names are spelled as agent-shell's.
 Face names are agent-shell's, as `arc-chat-parity--upstream-face' spells
 them.  The value also has :visible-markers, from
 `arc-chat-parity-visible-markers'."
   (let ((value (arc-chat-parity-normalize
                 chat (list (cons (regexp-quote (expand-file-name "sessions/images/" tmp))
-                                 (expand-file-name "cache/agent-shell/content/" tmp))))))
+                                 (expand-file-name "cache/agent-shell/content/" tmp))
+                           ;; The pending block names the renamed queue commands.
+                           (cons "M-x arc-chat-queue-" "M-x agent-shell-prompt-queue-")))))
     (plist-put value :faces (mapcar (pcase-lambda (`(,start ,end ,face))
                                       (list start end (arc-chat-parity--upstream-face face)))
                                     (plist-get value :faces)))
