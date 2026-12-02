@@ -341,35 +341,30 @@ has text and later updates of it can draw it properly."
   (next-single-property-change start 'arc-entry-id nil
                                (marker-position (car comint-last-prompt))))
 
-(defun arc-chat--shift-undo (list pos delta)
-  "Return undo LIST with every position at or after POS moved by DELTA.
-Only the prompt's edits are recorded, and they all lie after POS."
-  (cl-flet ((sh (p) (if (>= p pos) (+ p delta) p)))
-    (mapcar (lambda (e)
-              (pcase e
-                ((pred integerp) (sh e))
-                (`(,(and b (pred integerp)) . ,(and end (pred integerp)))
-                 (cons (sh b) (sh end)))
-                (`(,(and text (pred stringp)) . ,(and p (pred integerp)))
-                 (cons text (if (< p 0) (- (sh (- p))) (sh p))))
-                (`(nil ,prop ,val ,(and b (pred integerp)) . ,(and end (pred integerp)))
-                 (cl-list* nil prop val (sh b) (sh end)))
-                (_ e)))
-            list)))
+(defun arc-chat--reset-undo-history ()
+  "Reset `buffer-undo-list' to undo the prompt's input only.
+As `agent-shell--reset-undo-history': undo entries hold positions that
+text drawn above the prompt makes stale, and everything but the input is
+output, so the history becomes one insertion of the whole input, or
+nothing when the input is empty.  No-op where undo is disabled."
+  (unless (eq buffer-undo-list t)
+    (setq buffer-undo-list
+          (when-let* (((arc-chat--live-prompt-p))
+                      (input-start (arc-chat--input-start))
+                      ((< input-start (point-max))))
+            (list (cons input-start (point-max)))))))
 
 (defun arc-chat--render (entry)
   "Draw ENTRY above the prompt, or redraw it in place once it is drawn.
 Text typed at the prompt is left alone, and point keeps its place: its
 offset inside the entry, or its place in the text around it.  The edit
-is not recorded for undo, so the positions of the prompt's own undo
-entries are moved past it."
+is not recorded for undo, and the undo history is reset to the input,
+whose recorded positions it made stale."
   (let* ((id (plist-get entry :id))
          (start (gethash id arc-chat--starts))
          (prompt (car comint-last-prompt))
          (type (marker-insertion-type prompt))
-         (inhibit-read-only t)
-         (old-to nil)
-         (delta 0))
+         (inhibit-read-only t))
     (save-restriction
       (widen)
       (let* ((from (if start (marker-position start) (marker-position prompt)))
@@ -377,7 +372,6 @@ entries are moved past it."
              (offset (and (<= from (point)) (< (point) to) (- (point) from)))
              (here (copy-marker (point) (>= (point) to)))
              (buffer-undo-list t))
-        (setq old-to to)
         ;; The prompt and what is typed after it move down past new text.
         (set-marker-insertion-type prompt t)
         (unwind-protect
@@ -385,8 +379,7 @@ entries are moved past it."
               (delete-region from to)
               (goto-char from)
               (arc-chat--print entry)
-              (setq to (point)
-                    delta (- to old-to))
+              (setq to (point))
               (add-text-properties from to `(arc-entry-id ,id read-only t
                                              front-sticky (read-only)
                                              rear-nonsticky t))
@@ -396,13 +389,9 @@ entries are moved past it."
           (set-marker-insertion-type prompt type)
           (goto-char (if offset (min (+ from offset) to) here))
           (set-marker here nil))))
-    (unless (or (zerop delta) (eq buffer-undo-list t))
-      (setq buffer-undo-list (arc-chat--shift-undo buffer-undo-list old-to delta))
-      ;; `pending-undo-list' is global: it is this buffer's only while
-      ;; this buffer is the one being undone in.
-      (when (and (consp pending-undo-list) (eq (window-buffer) (current-buffer)))
-        (setq pending-undo-list
-              (arc-chat--shift-undo pending-undo-list old-to delta))))))
+    ;; Outside the binding of `buffer-undo-list' above, which would
+    ;; swallow the reset.
+    (arc-chat--reset-undo-history)))
 
 ;;;; Header
 
@@ -471,10 +460,33 @@ only `arc-shell-finish-output-hook' runs."
                             (arc-chat--input-start) (point-max)))))
     (unless (string-empty-p text) text)))
 
+(defun arc-chat--expand-truncated-regions (prompt)
+  "Return PROMPT with each `arc-chat-region-id' span replaced by its full text.
+As `agent-shell--expand-truncated-regions': a region quoted into the
+prompt shows at most five lines, and the full text is what is sent."
+  (arc-with-work-buffer
+    (insert prompt)
+    (goto-char (point-min))
+    (let (match)
+      (while (setq match (text-property-search-forward
+                          'arc-chat-region-id nil (lambda (_ val) val)))
+        (when-let* ((full-text (get-text-property (prop-match-beginning match)
+                                                  'arc-chat-region-text))
+                    (beg (prop-match-beginning match)))
+          (delete-region beg (prop-match-end match))
+          (goto-char beg)
+          (insert full-text))))
+    (buffer-string)))
+
 (defun arc-chat--take-input ()
   "Clear the prompt and return its text, or signal when it is blank.
-`arc-chat-before-send-hook' runs first, and the text joins the input ring."
-  (let ((text (or (arc-chat--input) (user-error "The prompt is empty"))))
+Truncated regions in it are expanded.  `arc-chat-before-send-hook' runs
+first, and the text joins the input ring."
+  (unless (arc-chat--input) (user-error "The prompt is empty"))
+  (let ((text (string-trim
+               (substring-no-properties
+                (arc-chat--expand-truncated-regions
+                 (buffer-substring (arc-chat--input-start) (point-max)))))))
     (run-hooks 'arc-chat-before-send-hook)
     (comint-add-to-input-history text)
     (arc-shell--write-input-ring-history arc-shell--config)
@@ -501,7 +513,11 @@ they are queued like any prompt."
            (arc-session-send arc-chat--session (arc-chat--take-input)))
           ((not (arc-shell-busy))
            (arc-shell-submit)
-           (when (equal text "clear") (clrhash arc-chat--starts))))))
+           (when (equal text "clear")
+             (maphash (lambda (_id marker) (set-marker marker nil)) arc-chat--starts)
+             (clrhash arc-chat--starts)
+             ;; The cleared transcript is not the input's to bring back.
+             (arc-chat--reset-undo-history))))))
 
 (defun arc-chat-steer ()
   "Redirect the running turn with the prompt text, and clear the prompt."
