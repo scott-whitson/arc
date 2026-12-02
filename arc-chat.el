@@ -60,6 +60,7 @@
 (require 'arc-chat-completion)
 (require 'arc-chat-diff)
 (require 'arc-chat-motion)
+(require 'arc-chat-permission)
 (require 'arc-chat-queue)
 (require 'arc-chat-usage)
 (require 'arc-markdown)
@@ -1072,12 +1073,10 @@ As `agent-shell--permission-title'."
                   '((:label . "View (v)") (:option . "view diff") (:char . "v")
                     (:command . arc-chat-diff-view))
                   keymap))))
+    ;; With the permission menu on, its menu replaces the buttons.
     (format "╭─
 
-    %s %s %s%s
-
-
-    %s%s
+    %s %s %s%s%s
 
 
 ╰─"
@@ -1087,9 +1086,12 @@ As `agent-shell--permission-title'."
             (if title
                 (propertize (format "\n\n\n    %s" title) 'font-lock-face 'arc-input)
               "")
-            (if view (concat view " ") "")
-            (mapconcat (lambda (action) (arc-chat--permission-button action keymap))
-                       actions " "))))
+            (if arc-chat-permission-mode
+                ""
+              (concat "\n\n\n    "
+                      (if view (concat view " ") "")
+                      (mapconcat (lambda (action) (arc-chat--permission-button action keymap))
+                                 actions " "))))))
 
 (defun arc-chat--draw-permission-card (id)
   "Draw or redraw the permission card of tool call ID."
@@ -1110,7 +1112,11 @@ deleted, as agent-shell deletes it."
             (setf (alist-get :permission call) nil)
             ;; As agent-shell: a diff opened for the request goes with it.
             (arc-diff-kill-buffer (map-elt call :diff-buffer)))
-          (arc-chat--delete-fragment arc-chat--turn (format "permission-%s" id)))
+          (arc-chat--delete-fragment arc-chat--turn (format "permission-%s" id))
+          ;; As agent-shell after an answer: to the next buttons, or the end.
+          (when (arc-chat--jump-to-permission-p)
+            (or (arc-chat-jump-to-latest-permission-button-row)
+                (goto-char (point-max)))))
       (arc-chat--save-tool-call
        id (append (list (cons :title (or (plist-get tool :title) (plist-get entry :title)))
                         (cons :status (plist-get tool :status))
@@ -1130,7 +1136,16 @@ deleted, as agent-shell deletes it."
                                    :body (arc-chat--format-plan plan)
                                    :expanded t))
       (arc-chat--draw-permission-card id)
+      (when (arc-chat--jump-to-permission-p)
+        (arc-chat-jump-to-latest-permission-button-row))
       (setq arc-chat--last-type "session/request_permission"))))
+
+(defun arc-chat--jump-to-permission-p ()
+  "Return non-nil when point should go to the permission buttons.
+Ruling R10: as agent-shell, but only where the selected window shows
+this buffer, and not while `arc-chat-permission-mode' owns the answer."
+  (and (not arc-chat-permission-mode)
+       (eq (window-buffer (selected-window)) (current-buffer))))
 
 ;;;; ARC's own blocks
 
@@ -3401,6 +3416,26 @@ As `agent-shell--prompt-face-p': a live prompt carries
     (goto-char found)
     found))
 
+(defun arc-chat-jump-to-latest-permission-button-row ()
+  "Jump to the latest permission button row.
+As `agent-shell-jump-to-latest-permission-button-row': point goes to
+the first button of the latest row, in every window showing the buffer.
+Returns non-nil if a permission button was found, nil otherwise."
+  (interactive nil arc-chat-mode)
+  (when-let* ((found (save-mark-and-excursion
+                       (goto-char (point-max))
+                       (arc-chat-previous-permission-button))))
+    (deactivate-mark)
+    (let ((target (save-excursion
+                    (goto-char found)
+                    (beginning-of-line)
+                    (arc-chat-next-permission-button)
+                    (point))))
+      (goto-char target)
+      (dolist (window (get-buffer-window-list (current-buffer) nil t))
+        (set-window-point window target)))
+    t))
+
 (defun arc-chat--item-positions (backward)
   "Return the candidate positions of the next item, or the previous if BACKWARD.
 As `agent-shell-next-item': prompts, blocks, permission buttons,
@@ -3548,7 +3583,7 @@ the turn and sends the text first."
 (defvar-keymap arc-chat-mode-map
   :parent arc-shell-mode-map
   :doc "Keys of the session buffer, as `agent-shell-mode-map'.
-The permission menu's C-c C-p is bound where that command is defined."
+C-c C-p opens ARC's permission menu."
   "TAB" #'arc-chat-next-item
   "<backtab>" #'arc-chat-previous-item
   "n" #'arc-chat-next-item
@@ -3565,6 +3600,7 @@ The permission menu's C-c C-p is bound where that command is defined."
   "C-c C-t" #'arc-chat-set-thought-level
   "C-c C-o" #'arc-chat-other-buffer
   "C-c C-s" #'arc-chat-set-config-option
+  "C-c C-p" #'arc-chat-permission-menu-open
   "<remap> <yank>" #'arc-chat-yank-dwim
   "<remap> <comint-send-input>" #'arc-chat-send
   "<remap> <comint-delchar-or-maybe-eof>" #'delete-char
