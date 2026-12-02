@@ -219,6 +219,26 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
       (arc-session-add-entry s '(:type agent :text "still fine"))
       (should (arc-session-get (arc-session-id s))))))
 
+(ert-deftest ach-the-chat-runs-in-the-session-project ()
+  "As agent-shell: the chat buffer's directory is the session's project,
+whichever buffer opened it."
+  (let* ((arc-session-events-functions nil)
+         (arc-shell-root-path ach--shell-root)
+         (project (make-temp-file "ach-proj" t))
+         (elsewhere (file-name-as-directory (make-temp-file "ach-else" t)))
+         (s (arc-session-create (make-arc-test-backend) project "p"))
+         buf)
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (setq default-directory elsewhere)
+            (setq buf (arc-chat-open s)))
+          (should (equal (buffer-local-value 'default-directory buf)
+                         (file-name-as-directory project))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (delete-directory project t)
+      (delete-directory elsewhere t))))
+
 (ert-deftest ach-a-subscriber-error-is-reported-not-raised ()
   (ach--with-chat (s b buf)
     (let ((messages nil))

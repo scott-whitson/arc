@@ -3652,6 +3652,11 @@ C-c C-p opens ARC's permission menu."
         (let ((inhibit-read-only t))
           (erase-buffer))
         (set-marker (process-mark (arc-shell--process)) (point-max))
+        ;; As agent-shell, whose buffer runs in its cwd.  Only a directory
+        ;; that exists: processes started here (diff, git) need one.
+        (let ((project (file-name-as-directory (arc-session-project session))))
+          (when (file-directory-p project)
+            (setq default-directory project)))
         (setq arc-chat--session session
               arc-chat--starts (make-hash-table)
               arc-chat--drawn (make-hash-table)
