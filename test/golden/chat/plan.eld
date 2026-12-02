@@ -9,4 +9,5 @@
   (206 210 agent-shell-section-heading) (212 213 agent-shell-success)
   (228 229 agent-shell-warning) (245 246 agent-shell-pending)
   (268 274 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (176 203 t)) :header
+ " Fake ➤ project")

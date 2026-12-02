@@ -29,4 +29,5 @@
   (332 339 agent-shell-markdown-table-zebra)
   (339 340 agent-shell-markdown-table-border)
   (343 349 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (186 213 t) (340 341 t)) :header
+ " Fake ➤ project")

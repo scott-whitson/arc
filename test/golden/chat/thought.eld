@@ -9,4 +9,5 @@
   (219 227 agent-shell-section-heading)
   (229 290 agent-shell-thought-body)
   (308 314 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (176 203 t) (213 290 t)) :header
+ " Fake ➤ project")

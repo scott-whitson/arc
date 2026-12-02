@@ -9,4 +9,5 @@
   (226 227 agent-shell-success) (228 232 agent-shell-section-heading)
   (233 249 default) (250 252 diff-added) (327 340 diff-hunk-header)
   (341 356 diff-added) (369 375 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (179 206 t) (222 356 t)) :header
+ " Fake ➤ project")

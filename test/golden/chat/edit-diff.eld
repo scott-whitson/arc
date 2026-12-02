@@ -10,4 +10,5 @@
   (232 243 default) (244 246 diff-added) (247 249 diff-removed)
   (327 342 diff-hunk-header) (356 372 diff-removed)
   (373 389 diff-added) (400 406 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (178 205 t) (221 389 t)) :header
+ " Fake ➤ project")

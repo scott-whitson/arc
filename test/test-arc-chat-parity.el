@@ -32,10 +32,11 @@
            (actual (arc-chat-parity-agent-shell ,name)))
        (should (equal (plist-get actual :text) (plist-get golden :text)))
        (should (equal (plist-get actual :header) (plist-get golden :header)))
-       (should (equal (plist-get actual :faces) (plist-get golden :faces))))))
+       (should (equal (plist-get actual :faces) (plist-get golden :faces)))
+       (should (equal (plist-get actual :invisible) (plist-get golden :invisible))))))
 
 (defmacro atcp--deftests ()
-  `(progn ,@(mapcar (lambda (name) `(atcp--deftest ,name)) arc-chat-parity-scenarios)))
+  `(progn ,@(mapcar (lambda (name) `(atcp--deftest ,name)) arc-chat-parity-goldens)))
 
 (atcp--deftests)
 

@@ -6,7 +6,8 @@
 ;; Helpers for the chat parity tests.  A scenario in test/fixtures/chat/
 ;; is a `fake-acp-agent' scenario (see test/fake-acp-agent.el) with one
 ;; more key, :prompt, the text the test sends.  The scenario `permission'
-;; answers each permission request with its `allow_once' option.
+;; answers each permission request with its `allow_once' option; its
+;; golden `permission-pending' is the buffer just before that answer.
 ;;
 ;; `arc-chat-parity-agent-shell' plays a scenario through the real
 ;; agent-shell and returns the buffer as `arc-chat-parity-normalize'
@@ -32,6 +33,11 @@
   '("message" "thought" "tools" "edit-diff" "plan" "permission" "error"
     "usage" "image")
   "Every scenario in test/fixtures/chat/, by name.")
+
+(defconst arc-chat-parity-goldens
+  (append arc-chat-parity-scenarios '("permission-pending"))
+  "Every golden in test/golden/chat/, by name.
+Each is named after its scenario, except `permission-pending'.")
 
 (defun arc-chat-parity-scenario-file (name)
   "Return the file of scenario NAME."
@@ -87,14 +93,33 @@
   (dolist (r arc-chat-parity--replacements string)
     (setq string (replace-regexp-in-string (car r) (cdr r) string t t))))
 
+(defun arc-chat-parity--runs (props value-at)
+  "Return the runs (START END VALUE) of the current buffer.
+A run ends at each change of a property in PROPS.  VALUE-AT returns the
+value at a position; runs whose value is nil are left out.  START and
+END count from 0."
+  (let ((pos (point-min)) runs)
+    (while (< pos (point-max))
+      (let ((next (apply #'min (mapcar (lambda (p)
+                                         (next-single-property-change
+                                          pos p nil (point-max)))
+                                       props)))
+            (value (funcall value-at pos)))
+        (when value
+          (push (list (1- pos) (1- next) value) runs))
+        (setq pos next)))
+    (nreverse runs)))
+
 (defun arc-chat-parity-normalize (buffer)
-  "Return BUFFER as the plist (:text TEXT :faces RUNS :header HEADER).
+  "Return BUFFER as (:text TEXT :faces RUNS :invisible FOLDS :header HEADER).
 TEXT is the whole buffer text and HEADER the shown header line, both
 with session ids, ISO timestamps, durations, BUFFER's name and the
 capture's scratch directory replaced by SID, TS, DUR, BUF and TMP.
 RUNS is a list of (START END FACE), one per stretch of the normalized
 text over which the `face' and `font-lock-face' properties do not
-change and are not both nil."
+change and are not both nil.  FOLDS is a list of (START END VALUE),
+one per stretch over which `invisible', from text or an overlay, has
+the non-nil VALUE."
   (let ((name (buffer-name buffer))
         (header (with-current-buffer buffer
                   (and header-line-format
@@ -102,27 +127,30 @@ change and are not both nil."
                         (if noninteractive
                             (arc-chat-parity--batch-mode-line header-line-format)
                           (format-mode-line header-line-format nil nil buffer))))))
-        text faces)
+        text faces folds)
     (with-temp-buffer
       (setq-local inhibit-read-only t)  ; the copied text keeps `read-only'
       (insert (with-current-buffer buffer
                 (save-restriction (widen) (buffer-string))))
+      ;; Overlay folds become text properties, so they move with the
+      ;; text when normalization below changes its length.
+      (dolist (o (with-current-buffer buffer
+                   (overlays-in (point-min) (point-max))))
+        (when-let* ((value (overlay-get o 'invisible)))
+          (put-text-property (overlay-start o) (overlay-end o) 'invisible value)))
       ;; `replace-match' keeps the properties of the text it replaces.
       (dolist (r (cons (cons (regexp-quote name) "BUF") arc-chat-parity--replacements))
         (goto-char (point-min))
         (while (re-search-forward (car r) nil t)
           (replace-match (cdr r) t t)))
       (setq text (buffer-substring-no-properties (point-min) (point-max)))
-      (let ((pos (point-min)))
-        (while (< pos (point-max))
-          (let ((next (min (next-single-property-change pos 'face nil (point-max))
-                           (next-single-property-change pos 'font-lock-face nil (point-max))))
-                (face (arc-chat-parity--face-at pos)))
-            (when face
-              (push (list (1- pos) (1- next) face) faces))
-            (setq pos next)))))
+      (setq faces (arc-chat-parity--runs '(face font-lock-face)
+                                         #'arc-chat-parity--face-at)
+            folds (arc-chat-parity--runs '(invisible)
+                                         (lambda (pos) (get-text-property pos 'invisible)))))
     (list :text text
-          :faces (nreverse faces)
+          :faces faces
+          :invisible folds
           :header (and header
                        (arc-chat-parity--normalize-string
                         (replace-regexp-in-string (regexp-quote name) "BUF" header t t))))))
@@ -170,9 +198,14 @@ This is what pressing the Allow button does."
 
 (defun arc-chat-parity-agent-shell (scenario)
   "Play SCENARIO, a scenario name, through agent-shell; return it normalized.
-The display settings are fixed here, since the tests load no init file."
+SCENARIO may also be `permission-pending', which plays `permission' and
+returns the buffer as it is when the permission request arrives.  The
+display settings are fixed here, since the tests load no init file."
   (require 'agent-shell)
-  (let* ((file (arc-chat-parity-scenario-file scenario))
+  (let* ((pending-p (equal scenario "permission-pending"))
+         (scenario (if pending-p "permission" scenario))
+         (pending nil)
+         (file (arc-chat-parity-scenario-file scenario))
          (prompt (plist-get (with-temp-buffer (insert-file-contents file)
                                               (read (current-buffer)))
                             :prompt))
@@ -217,13 +250,17 @@ The display settings are fixed here, since the tests load no init file."
                                     :on-event (lambda (_) (setq done t)))
           (when (equal scenario "permission")
             (agent-shell-subscribe-to :shell-buffer buffer :event 'permission-request
-                                      :on-event #'arc-chat-parity--allow-once))
+                                      :on-event (lambda (event)
+                                                  (setq pending (arc-chat-parity-normalize buffer))
+                                                  (arc-chat-parity--allow-once event))))
           (arc-chat-parity--wait (lambda () ready) "agent-shell to start")
           (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer buffer)
           (arc-chat-parity--wait
            (lambda () (or done (not (with-current-buffer buffer (shell-maker-busy)))))
            "the turn to end")
-          (arc-chat-parity-normalize buffer))
+          (if pending-p
+              (or pending (error "No permission request arrived"))
+            (arc-chat-parity-normalize buffer)))
       ;; Kill the shell and every buffer it made.  acp.el leaves its
       ;; stderr buffer behind, whose `default-directory' is TMP; a later
       ;; capture that reused it would then fail to run diff.
@@ -234,7 +271,7 @@ The display settings are fixed here, since the tests load no init file."
 
 (defun arc-chat-parity-write-goldens ()
   "Write test/golden/chat/NAME.eld from agent-shell for every scenario."
-  (dolist (name arc-chat-parity-scenarios)
+  (dolist (name arc-chat-parity-goldens)
     (let ((value (arc-chat-parity-agent-shell name)))
       (with-temp-file (arc-chat-parity--golden-file name)
         (let ((print-length nil) (print-level nil) (print-escape-newlines nil))

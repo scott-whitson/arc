@@ -8,4 +8,5 @@
   (163 175 comint-highlight-input) (223 224 agent-shell-error)
   (240 241 agent-shell-error) (281 292 (:box t))
   (298 304 (comint-highlight-prompt)))
- :header " Fake ➤ project")
+ :invisible ((2 32 t) (51 132 t) (176 203 t)) :header
+ " Fake ➤ project")
