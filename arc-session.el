@@ -179,17 +179,21 @@ expanded and given a trailing slash before they are compared."
   "Reattach SESSION to an agent that already ran it."
   (ignore session)
   (user-error "%s cannot resume sessions" (arc-backend-name backend)))
-(cl-defgeneric arc-backend-set-mode (backend session mode-id)
-  "Ask SESSION's agent to switch to MODE-ID."
-  (ignore session mode-id)
+(cl-defgeneric arc-backend-set-mode (backend session mode-id &optional then)
+  "Ask SESSION's agent to switch to MODE-ID.
+THEN, when non-nil, is called with no argument once the agent answers,
+whether it agreed or not."
+  (ignore session mode-id then)
   (user-error "%s cannot set modes" (arc-backend-name backend)))
-(cl-defgeneric arc-backend-set-model (backend session model-id)
-  "Ask SESSION's agent to switch to MODEL-ID."
-  (ignore session model-id)
+(cl-defgeneric arc-backend-set-model (backend session model-id &optional then)
+  "Ask SESSION's agent to switch to MODEL-ID.
+THEN is as for `arc-backend-set-mode'."
+  (ignore session model-id then)
   (user-error "%s cannot set models" (arc-backend-name backend)))
-(cl-defgeneric arc-backend-set-config-option (backend session id value)
-  "Ask SESSION's agent to set its config option ID to VALUE."
-  (ignore session id value)
+(cl-defgeneric arc-backend-set-config-option (backend session id value &optional then)
+  "Ask SESSION's agent to set its config option ID to VALUE.
+THEN is as for `arc-backend-set-mode'."
+  (ignore session id value then)
   (user-error "%s cannot set config options" (arc-backend-name backend)))
 (cl-defgeneric arc-backend-steer (backend session text)
   "Redirect SESSION's running turn with TEXT and return non-nil.
@@ -355,17 +359,21 @@ next.  Steering keeps the queue: see `arc-session--cancel-turn'."
 
 ;;;; Modes, models and usage
 
-(defun arc-session-set-mode (session mode-id)
-  "Ask SESSION's agent to switch to MODE-ID."
-  (arc-backend-set-mode (arc-session-backend session) session mode-id))
+(defun arc-session-set-mode (session mode-id &optional then)
+  "Ask SESSION's agent to switch to MODE-ID.
+THEN, when non-nil, is called with no argument once the agent answers,
+whether it agreed or not."
+  (arc-backend-set-mode (arc-session-backend session) session mode-id then))
 
-(defun arc-session-set-model (session model-id)
-  "Ask SESSION's agent to switch to MODEL-ID."
-  (arc-backend-set-model (arc-session-backend session) session model-id))
+(defun arc-session-set-model (session model-id &optional then)
+  "Ask SESSION's agent to switch to MODEL-ID.
+THEN is as for `arc-session-set-mode'."
+  (arc-backend-set-model (arc-session-backend session) session model-id then))
 
-(defun arc-session-set-config-option (session id value)
-  "Ask SESSION's agent to set its config option ID to VALUE."
-  (arc-backend-set-config-option (arc-session-backend session) session id value))
+(defun arc-session-set-config-option (session id value &optional then)
+  "Ask SESSION's agent to set its config option ID to VALUE.
+THEN is as for `arc-session-set-mode'."
+  (arc-backend-set-config-option (arc-session-backend session) session id value then))
 
 (defun arc-session-set-thought-level (session value)
   "Ask SESSION's agent to set its thought level to VALUE.

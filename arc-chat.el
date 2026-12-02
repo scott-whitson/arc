@@ -2072,22 +2072,55 @@ As `agent-shell-get-mode-name'."
               (current (map-elt option :current-value)))
     (arc-chat--config-option-value-name option current)))
 
+(defun arc-chat--echo-when-set (check text)
+  "Return a function echoing TEXT if CHECK, called in this buffer, holds.
+For a setter's THEN, which runs whether the agent agreed or not: CHECK
+reads the session to tell, so only a set the agent agreed to echoes, as
+in agent-shell."
+  (let ((buffer (current-buffer)))
+    (lambda ()
+      (when (and (buffer-live-p buffer)
+                 (with-current-buffer buffer (funcall check)))
+        (message "%s" text)))))
+
+(defun arc-chat--option-by-id (id)
+  "Return the session's config option ID, or nil."
+  (seq-find (lambda (option) (equal (map-elt option :id) id)) (arc-chat--config-options)))
+
 (defun arc-chat--set-model-id (model-id)
-  "Ask the agent for MODEL-ID, as `agent-shell--config-option-set-model-id'."
-  (arc-session-set-model arc-chat--session model-id))
+  "Ask the agent for MODEL-ID, as `agent-shell--config-option-set-model-id'.
+\"Model: NAME\" is echoed once the agent agrees."
+  (arc-session-set-model
+   arc-chat--session model-id
+   (arc-chat--echo-when-set
+    (lambda () (equal (arc-chat--current-model-id) model-id))
+    (format "Model: %s"
+            (or (map-elt (seq-find (lambda (model) (equal (map-elt model :model-id) model-id))
+                                   (arc-chat--available-models))
+                         :name)
+                model-id)))))
 
 (defun arc-chat--set-mode-id (mode-id)
   "Ask the agent for MODE-ID, as `agent-shell--config-option-set-mode-id'.
-Through the mode config option when the agent has one."
-  (if-let* ((option (arc-chat--option "mode")))
-      (arc-session-set-config-option arc-chat--session (map-elt option :id) mode-id)
-    (arc-session-set-mode arc-chat--session mode-id)))
+Through the mode config option when the agent has one.  \"Session mode:
+NAME\" is echoed once the agent agrees."
+  (let ((then (arc-chat--echo-when-set
+               (lambda () (equal (arc-chat--current-mode-id) mode-id))
+               (format "Session mode: %s" (arc-chat--mode-name mode-id)))))
+    (if-let* ((option (arc-chat--option "mode")))
+        (arc-session-set-config-option arc-chat--session (map-elt option :id) mode-id then)
+      (arc-session-set-mode arc-chat--session mode-id then))))
 
 (defun arc-chat--set-thought-level-id (id)
   "Ask the agent for thought level ID.
-As `agent-shell--config-option-set-thought-level-id'."
+As `agent-shell--config-option-set-thought-level-id': \"Thought level:
+NAME\" is echoed once the agent agrees."
   (if-let* ((option (arc-chat--option "thought_level")))
-      (arc-session-set-config-option arc-chat--session (map-elt option :id) id)
+      (arc-session-set-config-option
+       arc-chat--session (map-elt option :id) id
+       (arc-chat--echo-when-set
+        (lambda () (equal (arc-chat--current-thought-level-id) id))
+        (format "Thought level: %s" (arc-chat--config-option-value-name option id))))
     (user-error "Agent does not advertise a thought level option for this session")))
 
 (defun arc-chat--check-session ()
@@ -2232,7 +2265,12 @@ As `agent-shell-set-session-config-option'."
                     (user-error "Unknown session config value: %s" value-name))))
     (when (equal value current)
       (error "%s already %s" name value-name))
-    (arc-session-set-config-option arc-chat--session (map-elt option :id) value)))
+    (let ((id (map-elt option :id)))
+      (arc-session-set-config-option
+       arc-chat--session id value
+       (arc-chat--echo-when-set
+        (lambda () (equal (map-elt (arc-chat--option-by-id id) :current-value) value))
+        (format "%s: %s" name value-name))))))
 
 (defun arc-chat--model-menu ()
   "Return the header's model menu, as `agent-shell--mode-line-model-menu'."
@@ -2461,19 +2499,83 @@ With CACHE-ENABLED, used by heartbeat ticks, only the busy frame is new."
                                    (or (arc-chat--busy-indicator-frame) "")))
   (force-mode-line-update))
 
+(defcustom arc-prompt-busy-frames '("|" "/" "-" "\\")
+  "Frames animating the prompt while the agent works.
+A list or vector of strings, drawn ahead of the prompt's chevron, a
+string shown as is, without animating, or a function returning either
+\(or nil to show nothing).  For example, \"Claude|> \".
+
+A function takes no arguments and is called in the chat buffer on every
+heartbeat tick, so keep it cheap."
+  :type '(choice (repeat :tag "Frames" string)
+                 (string :tag "Static string")
+                 (function :tag "Function"))
+  :group 'arc)
+
+(defvar-local arc-chat--busy-prompt-overlay nil
+  "Overlay drawing the busy frame ahead of the live prompt, or nil.
+See `arc-chat--animate-busy-prompt'.")
+
+(defun arc-chat--prompt-busy-frame ()
+  "Return the prompt's busy frame for the heartbeat's beat, or nil when idle.
+As `agent-shell-chat--busy-frame'."
+  (when-let* ((arc-show-busy-indicator)
+              ((eq (map-elt arc-chat--heartbeat :status) 'busy))
+              (frames (if (functionp arc-prompt-busy-frames)
+                          (funcall arc-prompt-busy-frames)
+                        arc-prompt-busy-frames))
+              ((not (seq-empty-p frames))))
+    (if (stringp frames)
+        frames
+      (seq-elt frames (mod (map-elt arc-chat--heartbeat :value) (seq-length frames))))))
+
+(defun arc-chat--animate-busy-prompt ()
+  "Draw the heartbeat's busy frame ahead of the live prompt's chevron.
+As `agent-shell--animate-busy-prompt': \"Claude> \" shows as
+\"Claude|> \" while the agent works, and as \"Claude> \" once it ends."
+  (if-let* ((frame (arc-chat--prompt-busy-frame))
+            ((arc-chat--live-prompt-p))
+            (chevron (save-excursion
+                       (goto-char (cdr comint-last-prompt))
+                       (skip-chars-backward " \t" (car comint-last-prompt))
+                       (1- (point))))
+            ((>= chevron (car comint-last-prompt))))
+      (let ((overlay (or arc-chat--busy-prompt-overlay
+                         (setq arc-chat--busy-prompt-overlay
+                               (make-overlay chevron (cdr comint-last-prompt)))))
+            (drawn (propertize frame 'face 'arc-secondary)))
+        ;; Runs on every heartbeat tick, so an unchanged overlay is left
+        ;; alone rather than trigger a redisplay.
+        (unless (and (eql (overlay-start overlay) chevron)
+                     (eql (overlay-end overlay)
+                          (marker-position (cdr comint-last-prompt))))
+          (move-overlay overlay chevron (cdr comint-last-prompt)))
+        (unless (equal (overlay-get overlay 'before-string) drawn)
+          (overlay-put overlay 'before-string drawn)))
+    (arc-chat--clear-busy-prompt)))
+
+(defun arc-chat--clear-busy-prompt ()
+  "Remove the busy frame drawn by `arc-chat--animate-busy-prompt'."
+  (when arc-chat--busy-prompt-overlay
+    (delete-overlay arc-chat--busy-prompt-overlay)
+    (setq arc-chat--busy-prompt-overlay nil)))
+
 (defun arc-chat--make-heartbeat-handler (buffer)
-  "Return a heartbeat handler redrawing BUFFER's header.
-As `agent-shell--make-heartbeat-handler': a tick redraws only a header
-that shows and whose frame changed, and the last tick always redraws."
+  "Return a heartbeat handler redrawing BUFFER's header and busy prompt.
+As `agent-shell--make-heartbeat-handler': a tick redraws only a buffer
+that shows and whose frames changed, and the last tick always redraws."
   (let ((drawn nil))
     (lambda (_value status)
       (when (buffer-live-p buffer)
         (if (or (eq status 'ended) (get-buffer-window buffer t))
-            (let ((frame (with-current-buffer buffer (arc-chat--busy-indicator-frame))))
-              (unless (and (eq status 'busy) (equal frame drawn))
-                (setq drawn frame)
+            (let ((frames (with-current-buffer buffer
+                            (list (arc-chat--busy-indicator-frame)
+                                  (arc-chat--prompt-busy-frame)))))
+              (unless (and (eq status 'busy) (equal frames drawn))
+                (setq drawn frames)
                 (with-current-buffer buffer
-                  (arc-chat--update-header (eq status 'busy)))))
+                  (arc-chat--update-header (eq status 'busy))
+                  (arc-chat--animate-busy-prompt))))
           (setq drawn nil))))))
 
 (defun arc-chat--follow-heartbeat ()
@@ -2512,7 +2614,10 @@ kept, so only `arc-shell-finish-output-hook' runs."
        (setq arc-shell--busy nil)
        (unless (arc-chat--live-prompt-p)
          (arc-shell--output-filter (arc-shell--process)
-                                   (arc-shell-prompt arc-shell--config)))
+                                   (arc-shell-prompt arc-shell--config))
+         ;; As `agent-shell--print-prompt': a busy frame moves to the
+         ;; new prompt at once.
+         (arc-chat--animate-busy-prompt))
        (run-hooks 'arc-shell-finish-output-hook)))))
 
 (defun arc-chat--handle (event entry)
@@ -2686,9 +2791,11 @@ the turn stops for the person to say."
 
 ;;;; Sending a region
 
-(defun arc-chat--file-link (label file line-start line-end)
+(cl-defun arc-chat--file-link (label file line-start line-end
+                                     &key (face 'arc-link) (hint "open file"))
   "Return LABEL as a link opening FILE at lines LINE-START to LINE-END.
-As `agent-shell--make-file-link' with the hint \"open file\"."
+As `agent-shell--make-file-link': FACE nil leaves LABEL's own face, and
+HINT is echoed when the cursor enters the link."
   (arc-chat--make-button
    :text label
    :boxed nil
@@ -2696,11 +2803,11 @@ As `agent-shell--make-file-link' with the hint \"open file\"."
              (interactive)
              (arc-markdown-visit-file :file file :line-start line-start
                                       :line-end line-end))
-   :properties (list 'font-lock-face 'arc-link 'face 'arc-link
-                     'cursor-sensor-functions
-                     (list (lambda (_window _old-pos action)
-                             (when (eq action 'entered)
-                               (message "Press RET to open file")))))))
+   :properties (append (when face (list 'font-lock-face face 'face face))
+                       (list 'cursor-sensor-functions
+                             (list (lambda (_window _old-pos action)
+                                     (when (eq action 'entered)
+                                       (message "Press RET to %s" hint))))))))
 
 (defun arc-chat--substring-with-faces (start end)
   "Return the text from START to END with only its face properties."
@@ -2810,6 +2917,228 @@ shown with point after the text.  The session is the one
     (pop-to-buffer buffer)
     (goto-char (point-max))
     (insert "\n\n" text)))
+
+;;;; Copying and yanking
+
+(defun arc-chat--filter-buffer-substring (start end &optional delete)
+  "Return the text between START and END, adjusted for copying.
+If DELETE is non-nil, delete the text between START and END.
+As `agent-shell--filter-buffer-substring': every text property goes,
+arc-shell's hidden markers go, one \"> \" per line goes from text
+`arc-chat--block-quote' marked, and a collapsed fold indicator is
+copied pointing down, since the body it hides is copied along with it.
+START and END may be given in either order."
+  (let* ((beg (min start end))
+         (fin (max start end))
+         (text (buffer-substring beg fin)))
+    (when delete
+      (delete-region beg fin))
+    ;; Indicators carry `read-only', which travels with the text into the
+    ;; temp buffer and would otherwise block `replace-match'.
+    (when (string-search "▶" text)
+      (setq text
+            (with-temp-buffer
+              (let ((inhibit-read-only t))
+                (insert text)
+                (goto-char (point-min))
+                (while (search-forward "▶" nil t)
+                  (when (eq (get-text-property (match-beginning 0) 'arc-ui-section)
+                            'indicator)
+                    (replace-match "▼" t t)))
+                (buffer-string)))))
+    ;; Keyed on the property arc-shell tags its markers with, so a
+    ;; response that only mentions one keeps its words.
+    (when (string-search "<arc-shell-" text)
+      (setq text (replace-regexp-in-string
+                  (rx "<arc-shell-" (+ (any "a-z-")) ">")
+                  (lambda (match)
+                    (if (get-text-property 0 'arc-shell--marker match) "" match))
+                  text nil t)))
+    (substring-no-properties
+     (replace-regexp-in-string
+      (rx line-start "> ")
+      (lambda (match)
+        (if (get-text-property 0 'arc-block-quote match) "" match))
+      text nil t))))
+
+(defcustom arc-clipboard-image-handlers
+  (list
+   (list (cons :command "wl-paste")
+         (cons :save (lambda (file-path)
+                       (with-temp-buffer
+                         (let* ((coding-system-for-read 'binary)
+                                (exit-code (call-process "wl-paste" nil (list t nil) nil "--type" "image/png")))
+                           (if (zerop exit-code)
+                               (write-region nil nil file-path)
+                             (error "Command wl-paste failed with exit code %d" exit-code)))))))
+   (list (cons :command "pngpaste")
+         (cons :save (lambda (file-path)
+                       (let ((exit-code (call-process "pngpaste" nil nil nil file-path)))
+                         (unless (zerop exit-code)
+                           (error "Command pngpaste failed with exit code %d" exit-code))))))
+   (list (cons :command "xclip")
+         (cons :save (lambda (file-path)
+                       (when-let* ((targets (and (eq (window-system) 'x)
+                                                 (gui-get-selection 'CLIPBOARD 'TARGETS)))
+                                   ((vectorp targets))
+                                   ((not (seq-contains-p targets 'image/png))))
+                         (error "No image/png in clipboard"))
+                       (with-temp-buffer
+                         (set-buffer-multibyte nil)
+                         (let ((exit-code (call-process "xclip" nil t nil
+                                                        "-selection" "clipboard"
+                                                        "-t" "image/png" "-o")))
+                           (unless (zerop exit-code)
+                             (error "Command xclip failed with exit code %d" exit-code))
+                           (write-region (point-min) (point-max) file-path nil 'silent))))))
+   (list (cons :command "powershell")
+         (cons :save (lambda (file-path)
+                       (let ((exit-code (call-process "powershell" nil nil nil
+                                                      "-Command"
+                                                      (format "& {(Get-Clipboard -Format image).Save(%s)}"
+                                                              (shell-quote-argument file-path)))))
+                         (unless (zerop exit-code)
+                           (error "Command powershell failed with exit code %d" exit-code)))))))
+  "Handlers for saving clipboard images to a file.
+As `agent-shell-clipboard-image-handlers'.  Each handler is an alist
+with the following keys:
+
+  :command  The executable name to look up via `executable-find'.
+  :save     A function taking FILE-PATH that saves the clipboard
+            image there, signaling an error on failure.
+
+Handlers are tried in order.  The first whose :command is found
+on the system is used."
+  :type '(repeat (alist :key-type symbol :value-type sexp))
+  :group 'arc)
+
+(defun arc-chat--ensure-gitignore (project-root)
+  "If .arc/ is not ignored under PROJECT-ROOT, add it to .git/info/exclude.
+As `agent-shell--ensure-gitignore' does for .agent-shell/."
+  (condition-case nil
+      (when-let* (((eq 'Git (vc-responsible-backend project-root t)))
+                  (default-directory project-root)
+                  ((not (zerop (process-file "git" nil nil nil
+                                             "check-ignore" "-q" ".arc"))))
+                  (git-dir (with-temp-buffer
+                             (when (zerop (process-file "git" nil t nil
+                                                        "rev-parse" "--git-dir"))
+                               (string-trim (buffer-string)))))
+                  (exclude-file (expand-file-name "info/exclude" git-dir)))
+        (make-directory (file-name-directory exclude-file) t)
+        (with-temp-buffer
+          (when (file-exists-p exclude-file)
+            (insert-file-contents exclude-file))
+          (goto-char (point-max))
+          (unless (bolp)
+            (insert "\n"))
+          (insert "/.arc/\n")
+          (write-region nil nil exclude-file)))
+    (error nil)))
+
+(defun arc-chat--dot-subdir (subdir)
+  "Return the project's .arc/SUBDIR, creating it if needed.
+As `agent-shell--dot-subdir': the files are in the project so the agent
+can read them, and when the directory is first made, .arc/ is added to
+.git/info/exclude unless git already ignores it."
+  (let* ((root (file-name-as-directory (arc-session-project arc-chat--session)))
+         (dir (expand-file-name (file-name-concat ".arc" subdir) root)))
+    (unless (file-directory-p dir)
+      (make-directory dir t)
+      (arc-chat--ensure-gitignore root))
+    dir))
+
+(cl-defun arc-chat--save-clipboard-image (&key destination-dir no-error)
+  "Save the clipboard image to DESTINATION-DIR and return its file.
+When NO-ERROR is non-nil, return nil instead of signaling errors.
+As `agent-shell--save-clipboard-image'; see `arc-clipboard-image-handlers'."
+  (unless destination-dir
+    (error "Destination-dir is required"))
+  (let* ((file-path (expand-file-name
+                     (format "clipboard-%s.png" (format-time-string "%Y%m%d-%H%M%S"))
+                     destination-dir))
+         (handler (seq-find (lambda (h) (executable-find (map-elt h :command)))
+                            arc-clipboard-image-handlers)))
+    (cond
+     ((not handler)
+      (unless no-error
+        (error "No clipboard image utility found (tried: %s)"
+               (mapconcat (lambda (h) (map-elt h :command))
+                          arc-clipboard-image-handlers ", "))))
+     (t
+      (condition-case err
+          (funcall (map-elt handler :save) file-path)
+        (error
+         (unless no-error
+           (signal (car err) (cdr err)))))
+      (cond
+       ((not (file-exists-p file-path))
+        (unless no-error
+          (error "Clipboard image file was not created")))
+       ((zerop (file-attribute-size (file-attributes file-path)))
+        (delete-file file-path)
+        (unless no-error
+          (error "No image found in clipboard")))
+       (t
+        file-path))))))
+
+(defun arc-chat--file-mention (path)
+  "Return PATH as an @ mention, quoted when it holds whitespace.
+As `agent-shell--file-mention'."
+  (if (string-match-p "[[:space:]]" path)
+      (format "@\"%s\"" path)
+    (concat "@" path)))
+
+(defun arc-chat--files-context (files)
+  "Return FILES as @ mentions for the prompt, images previewed.
+As `agent-shell--get-files-context' with no agent directory."
+  (mapconcat
+   (lambda (file)
+     (if-let* (((display-graphic-p))
+               ((image-supported-file-p file))
+               (image (create-image file nil nil :max-width 200)))
+         (arc-chat--file-link
+          (propertize (arc-chat--file-mention file)
+                      'display image
+                      'pointer 'hand
+                      'arc-context-image t
+                      'modification-hooks
+                      ;; Delete the whole image if any of it is deleted.
+                      (list (lambda (edit-start edit-end)
+                              (when-let* (((get-text-property edit-start 'arc-context-image))
+                                          (image-start (or (previous-single-property-change
+                                                            (1+ edit-start) 'arc-context-image)
+                                                           (point-min)))
+                                          (image-end (or (next-single-property-change
+                                                          edit-start 'arc-context-image)
+                                                         (point-max)))
+                                          (inhibit-modification-hooks t))
+                                (when (> image-end edit-end)
+                                  (delete-region edit-end image-end))
+                                (when (< image-start edit-start)
+                                  (delete-region image-start edit-start))))))
+          file nil nil :face nil :hint "open image")
+       (arc-chat--file-link (propertize (arc-chat--file-mention file) 'pointer 'hand)
+                            file nil nil)))
+   files "\n\n"))
+
+;; Inherit yank's `delete-selection' property so `delete-selection-mode'
+;; replaces the active region on paste.
+(put 'arc-chat-yank-dwim 'delete-selection 'yank)
+(defun arc-chat-yank-dwim (&optional arg)
+  "Yank, or paste the clipboard's image into the prompt.
+As `agent-shell-yank-dwim': an image is saved under the project's
+.arc/screenshots/ and its @ mention is added to the prompt.  Otherwise
+`yank' runs with ARG as usual.  See `arc-clipboard-image-handlers'."
+  (interactive "*P")
+  (if-let* (((window-system))
+            (dir (arc-chat--dot-subdir "screenshots"))
+            (image (arc-chat--save-clipboard-image :destination-dir dir :no-error t)))
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-max))
+          (insert "\n\n" (arc-chat--files-context (list image)))))
+    (yank arg)))
 
 ;;;; Single-key commands
 
@@ -2922,6 +3251,7 @@ C-c C-p are bound where those commands are defined."
   "C-c C-t" #'arc-chat-set-thought-level
   "C-c C-o" #'arc-chat-other-buffer
   "C-c C-s" #'arc-chat-set-config-option
+  "<remap> <yank>" #'arc-chat-yank-dwim
   "<remap> <comint-send-input>" #'arc-chat-send
   "<remap> <comint-delchar-or-maybe-eof>" #'delete-char
   "<remap> <comint-history-isearch-backward-regexp>" #'arc-shell-search-history
@@ -2979,6 +3309,7 @@ C-c C-p are bound where those commands are defined."
                                    :on-heartbeat (arc-chat--make-heartbeat-handler
                                                   (current-buffer))))
         (arc-ui-mode +1)
+        (setq-local filter-buffer-substring-function #'arc-chat--filter-buffer-substring)
         (add-hook 'arc-ui-post-expand-fragment-at-point-hook
                   #'arc-chat--render-markdown nil t)
         (arc-shell-finish-output :config arc-shell--config :success nil)

@@ -305,14 +305,17 @@ ON-ERROR is as for `arc-acp--ask'."
 (cl-defmethod arc-backend-mode ((_backend arc-acp-backend) session)
   (plist-get (arc-session-modes session) :currentModeId))
 
-(cl-defmethod arc-backend-set-mode ((_backend arc-acp-backend) session mode-id)
-  (arc-acp--set-mode session mode-id))
+(cl-defmethod arc-backend-set-mode ((_backend arc-acp-backend) session mode-id
+                                    &optional then)
+  (arc-acp--set-mode session mode-id then))
 
-(cl-defmethod arc-backend-set-model ((_backend arc-acp-backend) session model-id)
-  (arc-acp--set-config session (arc-acp--model-id session) model-id))
+(cl-defmethod arc-backend-set-model ((_backend arc-acp-backend) session model-id
+                                     &optional then)
+  (arc-acp--set-config session (arc-acp--model-id session) model-id then))
 
-(cl-defmethod arc-backend-set-config-option ((_backend arc-acp-backend) session id value)
-  (arc-acp--set-config session id value))
+(cl-defmethod arc-backend-set-config-option ((_backend arc-acp-backend) session id value
+                                             &optional then)
+  (arc-acp--set-config session id value then))
 
 (defun arc-acp--launch (backend session on-ready)
   "Run BACKEND's agent for SESSION, initialize it, and call ON-READY.

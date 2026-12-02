@@ -1016,12 +1016,25 @@ An answer is a string prefix: the first candidate it starts is chosen."
                         (error "No candidate for %s" prefix))))))
        ,@body)))
 
+(defmacro achat--echoes (vars &rest body)
+  "Run BODY with the car of VARS bound to the messages echoed, newest first."
+  (declare (indent 1))
+  `(let ((,(car vars) nil))
+     (cl-letf* ((orig (symbol-function 'message))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (when fmt (push (apply #'format-message fmt args) ,(car vars)))
+                   (apply orig fmt args))))
+       ,@body)))
+
 (ert-deftest achat-set-mode-command ()
   (require 'arc-chat-parity)
   (achat--with-agent "usage" (s log)
     (should (string-prefix-p " Fake ➤ Default ➤ achat-agent" (achat--header)))
-    (achat--answering '("Plan") (arc-chat-set-mode))
-    (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "plan")))
+    (achat--echoes (echoes)
+      (achat--answering '("Plan") (arc-chat-set-mode))
+      (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "plan")))
+      (arc-test-wait-until (lambda () (member "Session mode: Plan" echoes))))
     (should (equal (plist-get (achat--sent log "session/set_mode") :modeId) "plan"))
     (should (string-prefix-p " Fake ➤ Plan ➤ " (achat--header)))
     ;; Cycling goes on to the next mode, round to the first.
@@ -1033,17 +1046,45 @@ An answer is a string prefix: the first candidate it starts is chosen."
   (require 'arc-chat-parity)
   (achat--with-agent "options" (s log)
     (should (string-prefix-p " Fake ➤ Sonnet ➤ High ➤ " (achat--header)))
-    (achat--answering '("Opus") (arc-chat-set-model))
-    (arc-test-wait-until (lambda () (equal (arc-session-model s) "opus")))
+    (achat--echoes (echoes)
+      (achat--answering '("Opus") (arc-chat-set-model))
+      (arc-test-wait-until (lambda () (member "Model: Opus" echoes))))
+    (should (equal (arc-session-model s) "opus"))
     (should (equal (achat--sent log "session/set_config_option")
                    '(:sessionId "fake-1" :configId "model" :value "opus")))
     ;; The agent did not echo its options, so the local option follows.
     (should (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header)))
-    (achat--answering '("Low") (arc-chat-set-thought-level))
-    (arc-test-wait-until (lambda () (string-prefix-p " Fake ➤ Opus ➤ Low ➤ " (achat--header))))
+    (achat--echoes (echoes)
+      (achat--answering '("Low") (arc-chat-set-thought-level))
+      (arc-test-wait-until (lambda () (member "Thought level: Low" echoes))))
+    (should (string-prefix-p " Fake ➤ Opus ➤ Low ➤ " (achat--header)))
     (should (equal (plist-get (achat--sent log "session/set_config_option") :configId) "effort"))
-    (achat--answering '("Effort" "High") (arc-chat-set-config-option))
-    (arc-test-wait-until (lambda () (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header))))))
+    (achat--echoes (echoes)
+      (achat--answering '("Effort" "High") (arc-chat-set-config-option))
+      (arc-test-wait-until (lambda () (member "Effort: High" echoes))))
+    (should (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header)))))
+
+(ert-deftest achat-refused-set-echoes-nothing ()
+  ;; The echo is for a set the agent agreed to.
+  (require 'arc-chat-parity)
+  (let ((file (make-temp-file "achat-refuse" nil ".eld")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (prin1 (list :mode-error '(-32602 "no")
+                         :new-result '(:sessionId "fake-1"
+                                       :modes (:currentModeId "default"
+                                               :availableModes [(:id "default" :name "Default")
+                                                                (:id "plan" :name "Plan")])))
+                   (current-buffer)))
+          (cl-letf (((symbol-function 'arc-chat-parity-scenario-file) (lambda (_) file)))
+            (achat--with-agent "refuse" (s log)
+              (achat--echoes (echoes)
+                (achat--answering '("Plan") (arc-chat-set-mode))
+                (arc-test-wait-until (lambda () (achat--sent log "session/set_mode")))
+                (accept-process-output nil 0.2)
+                (should-not (cl-some (lambda (m) (string-prefix-p "Session mode" m)) echoes))))))
+      (delete-file file))))
 
 (ert-deftest achat-other-buffer ()
   (ach--with-chat (s b buf)
@@ -1054,5 +1095,88 @@ An answer is a string prefix: the first candidate it starts is chosen."
             (achat--answering (list (buffer-name other)) (arc-chat-other-buffer))
             (should (eq (current-buffer) other)))
         (kill-buffer other)))))
+
+;;;; Yank, busy prompt and copy filter
+
+(defmacro achat--in-project (vars &rest body)
+  "Run BODY in a chat on a session in a new git project.
+VARS is (SESSION DIRECTORY)."
+  (declare (indent 1))
+  `(let* ((arc-session-events-functions nil)
+          (arc-shell-root-path ach--shell-root)
+          (,(cadr vars) (file-name-as-directory (make-temp-file "achat-project" t)))
+          (,(car vars) (let ((s (arc-session-create (make-arc-test-backend) ,(cadr vars) "t")))
+                         (setf (arc-session-status s) 'idle)
+                         s))
+          (chat (arc-chat-open ,(car vars))))
+     (unwind-protect
+         (with-current-buffer chat
+           (let ((default-directory ,(cadr vars)))
+             (call-process "git" nil nil nil "init" "-q"))
+           ,@body)
+       (kill-buffer chat)
+       (delete-directory ,(cadr vars) t))))
+
+(ert-deftest achat-yank-saves-clipboard-image ()
+  ;; As agent-shell-yank-dwim: a clipboard image is saved under the
+  ;; project's .arc/screenshots/, which git is told to ignore, and the
+  ;; prompt gets an @ mention of it.
+  (achat--in-project (s dir)
+    (let ((arc-clipboard-image-handlers
+           (list (list (cons :command "true")
+                       (cons :save (lambda (file) (write-region "png" nil file nil 'silent)))))))
+      (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'x)))
+        (goto-char (point-max))
+        (arc-chat-yank-dwim))
+      (let ((files (directory-files (expand-file-name ".arc/screenshots" dir) t "\\`clipboard-.*\\.png\\'")))
+        (should (= (length files) 1))
+        (should (equal (ach--input) (concat "\n\n@" (car files)))))
+      (should (string-match-p "^/\\.arc/$"
+                              (with-temp-buffer
+                                (insert-file-contents (expand-file-name ".git/info/exclude" dir))
+                                (buffer-string)))))))
+
+(ert-deftest achat-yank-without-an-image-yanks ()
+  (achat--in-project (s dir)
+    (let ((arc-clipboard-image-handlers
+           (list (list (cons :command "true")
+                       (cons :save (lambda (_file) (error "No image")))))))
+      (kill-new "plain text")
+      (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'x)))
+        (goto-char (point-max))
+        (arc-chat-yank-dwim))
+      (should (equal (ach--input) "plain text"))
+      (should (eq (keymap-lookup arc-chat-mode-map "<remap> <yank>") #'arc-chat-yank-dwim)))))
+
+(ert-deftest achat-busy-prompt ()
+  ;; While the agent works, the frame is drawn before the prompt's
+  ;; chevron: "Test|> ".  It goes when the turn ends.
+  (ach--with-chat (s b buf)
+    (arc-session-send s "go")
+    (map-put! arc-chat--heartbeat :status 'busy)
+    (map-put! arc-chat--heartbeat :value 2)
+    (arc-chat--animate-busy-prompt)
+    (let ((overlay arc-chat--busy-prompt-overlay))
+      (should (equal (overlay-get overlay 'before-string) "-"))
+      (should (equal (buffer-substring-no-properties (overlay-start overlay) (overlay-end overlay))
+                     "> ")))
+    (arc-session-turn-ended s "end_turn")
+    (should-not arc-chat--busy-prompt-overlay)
+    (should-not (cl-some (lambda (o) (overlay-get o 'before-string))
+                         (overlays-in (point-min) (point-max))))))
+
+(ert-deftest achat-copy-filter ()
+  ;; As agent-shell's copy: no properties, no hidden markers, quotes
+  ;; without "> ", and a collapsed fold copied pointing down.
+  (ach--with-chat (s b buf)
+    (let ((inhibit-read-only t))
+      (goto-char (point-min))
+      (insert (propertize "▶" 'arc-ui-section 'indicator) " Thought ▶\n"
+              "ask" (propertize "<arc-shell-end-of-prompt>" 'arc-shell--marker t)
+              " <arc-shell-x>\n"
+              (arc-chat--block-quote "quoted\nlines") "\n> kept\n"))
+    (let ((copy (filter-buffer-substring (point) (point-min))))
+      (should (equal copy "▼ Thought ▶\nask <arc-shell-x>\nquoted\nlines\n> kept\n"))
+      (should-not (text-properties-at 0 copy)))))
 
 (provide 'test-arc-chat)
