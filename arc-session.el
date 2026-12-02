@@ -21,10 +21,12 @@
 ;; to change.
 ;;
 ;; Prompts that arrive while the agent is busy are queued, not sent,
-;; because the agent takes one prompt per turn.  Steering ("do this
-;; instead") uses the backend's own steer when it has one.  When it does
-;; not, the text goes to the front of the queue and the turn is cancelled,
-;; so the steer is the next prompt sent, before the agent acts again.
+;; because the agent takes one prompt per turn.  When a turn ends, every
+;; queued prompt goes out as one, joined by blank lines.  Steering ("do
+;; this instead") uses the backend's own steer when it has one.  When it
+;; does not, the text goes to the front of the queue and the turn is
+;; cancelled, so the steer text opens the next prompt, before the agent
+;; acts again.
 ;;
 ;; A session outlives Emacs in two forms.  A row in the `sessions' table
 ;; is what Emacs lists and resumes from.  A markdown transcript, one file
@@ -39,12 +41,17 @@
 ;; Every entry has `:id' and `:type', both set here and never by a backend:
 ;;
 ;;   user, agent, thought, notice   :text
+;;                A chunked entry (user, agent, thought) also has :messageId
+;;                when the agent sends one, and :content once a block that
+;;                is not text arrives: every block in arrival order, text
+;;                chunks joined, so an image keeps its place in the text.
 ;;   tool         :toolCallId :title :kind :status :locations :content :rawInput
 ;;                :locations is a sequence of (:path PATH).  :content items
 ;;                are (:type "content" :content (:type "text" :text TEXT))
 ;;                or (:type "diff" :path PATH :oldText OLD :newText NEW).
 ;;   plan         :entries, a sequence of (:content TEXT :status STATUS)
-;;   permission   :request :title :options :answer
+;;   permission   :request :title :options :answer :toolCall
+;;                :toolCall is the request's whole `toolCall' plist.
 ;;   conflict     :path :incoming :answer :resolve
 ;;   proposal     :diff :files :verdict :approved :applied :superseded :act
 ;;
@@ -70,10 +77,12 @@
 (cl-defstruct (arc-session (:constructor arc-session--make))
   ;; MCP-SERVERS is a list of plists in the `arc-session-mcp-servers'
   ;; format, nil meaning that defcustom.  MODEL is the agent's model id
-  ;; or nil, and USAGE the last `usage_update' payload.
+  ;; or nil, and USAGE the `usage_update' payloads merged, newest field
+  ;; winning.  MODES is the agent's `modes' object (:currentModeId
+  ;; :availableModes), and CONFIG-OPTIONS its list of `configOptions'.
   id backend backend-id project title status entries queue permissions state created
   stale appended
-  mcp-servers model usage)
+  mcp-servers model usage modes config-options)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -108,6 +117,13 @@ speak ACP on its standard input and output."
   "Name, in `arc-session-backends', of the agent a new session uses.
 `arc-session-project-backends' overrides it per project."
   :type 'string
+  :group 'arc)
+
+(defcustom arc-session-default-modes nil
+  "Alist of backend name to the mode id a new session of it starts in.
+The mode is asked for once the agent has opened the session, before the
+first prompt.  A resumed session keeps the mode its agent stored."
+  :type '(alist :key-type string :value-type string)
   :group 'arc)
 
 (declare-function make-arc-acp-backend "arc-acp")
@@ -153,6 +169,18 @@ expanded and given a trailing slash before they are compared."
   "Reattach SESSION to an agent that already ran it."
   (ignore session)
   (user-error "%s cannot resume sessions" (arc-backend-name backend)))
+(cl-defgeneric arc-backend-set-mode (backend session mode-id)
+  "Ask SESSION's agent to switch to MODE-ID."
+  (ignore session mode-id)
+  (user-error "%s cannot set modes" (arc-backend-name backend)))
+(cl-defgeneric arc-backend-set-model (backend session model-id)
+  "Ask SESSION's agent to switch to MODEL-ID."
+  (ignore session model-id)
+  (user-error "%s cannot set models" (arc-backend-name backend)))
+(cl-defgeneric arc-backend-set-config-option (backend session id value)
+  "Ask SESSION's agent to set its config option ID to VALUE."
+  (ignore session id value)
+  (user-error "%s cannot set config options" (arc-backend-name backend)))
 (cl-defgeneric arc-backend-steer (backend session text)
   "Redirect SESSION's running turn with TEXT and return non-nil.
 Return nil when BACKEND cannot, so the session cancels and requeues."
@@ -257,7 +285,8 @@ ahead of the prompts already queued, which are kept."
 Does nothing once the session is `done' or `failed': a backend's late
 callback, such as a prompt reply arriving after `arc-session-end', must
 not bring a finished session back to `idle' or send its queue.
-Permission requests still pending are marked `cancelled' and dropped."
+Permission requests still pending are marked `cancelled' and dropped.
+Every queued prompt is sent, as one prompt joined by blank lines."
   (unless (memq (arc-session-status session) '(done failed))
     (when (equal stop-reason "refusal")
       (arc-session-add-entry
@@ -269,8 +298,9 @@ Permission requests still pending are marked `cancelled' and dropped."
         (arc-session-update-entry session id '(:answer cancelled))))
     (setf (arc-session-permissions session) nil)
     (arc-session-set-status session 'idle)
-    (when (arc-session-queue session)
-      (arc-session-send session (pop (arc-session-queue session))))))
+    (when-let* ((queue (arc-session-queue session)))
+      (setf (arc-session-queue session) nil)
+      (arc-session-send session (string-join queue "\n\n")))))
 
 (defun arc-session--cancel-turn (session)
   "Cancel SESSION's turn, denying every pending permission request.
@@ -297,6 +327,42 @@ next.  Steering keeps the queue: see `arc-session--cancel-turn'."
   (arc-session-set-status session 'done)
   (arc-session--run session 'ended))
 
+;;;; Modes, models and usage
+
+(defun arc-session-set-mode (session mode-id)
+  "Ask SESSION's agent to switch to MODE-ID."
+  (arc-backend-set-mode (arc-session-backend session) session mode-id))
+
+(defun arc-session-set-model (session model-id)
+  "Ask SESSION's agent to switch to MODEL-ID."
+  (arc-backend-set-model (arc-session-backend session) session model-id))
+
+(defun arc-session-set-config-option (session id value)
+  "Ask SESSION's agent to set its config option ID to VALUE."
+  (arc-backend-set-config-option (arc-session-backend session) session id value))
+
+(defun arc-session-set-thought-level (session value)
+  "Ask SESSION's agent to set its thought level to VALUE.
+The thought level is the config option whose category is `thought_level'."
+  (let ((option (cl-find "thought_level" (arc-session-config-options session)
+                         :key (lambda (o) (plist-get o :category)) :test #'equal)))
+    (unless option
+      (user-error "This agent has no thought level"))
+    (arc-session-set-config-option session (plist-get option :id) value)))
+
+(defun arc-session-usage-summary (session)
+  "Return SESSION's usage as (:used N :size N :cost FLOAT-OR-NIL :currency C).
+By agent-shell-usage's rules: `used' is the context tokens in use and
+`size' the context window, each 0 when the agent sent none.  The cost is
+the `amount' of the payload's `cost' object and C its `currency', a
+string or nil.  This is the one
+place ARC reads a usage payload."
+  (let ((usage (arc-session-usage session)))
+    (list :used (or (plist-get usage :used) 0)
+          :size (or (plist-get usage :size) 0)
+          :cost (plist-get (plist-get usage :cost) :amount)
+          :currency (plist-get (plist-get usage :cost) :currency))))
+
 ;;;; Permissions
 
 (defun arc-session--show-permission (session request)
@@ -305,13 +371,15 @@ next.  Steering keeps the queue: see `arc-session--cancel-turn'."
                 session (list :type 'permission
                               :request (plist-get request :request)
                               :title (plist-get request :title)
-                              :options (plist-get request :options)))))
+                              :options (plist-get request :options)
+                              :toolCall (plist-get request :toolCall)))))
     (plist-put request :entry-id (plist-get entry :id))))
 
 (defun arc-session-request-permission (session plist)
   "Queue the permission request PLIST on SESSION, and set `needs-you'.
-PLIST has `:request' (opaque, handed back to the backend), `:title' and
-`:options'.  Only the head is shown; later requests wait their turn."
+PLIST has `:request' (opaque, handed back to the backend), `:title',
+`:options' and `:toolCall', the tool call asking.  Only the head is
+shown; later requests wait their turn."
   (let ((request (copy-sequence plist)))
     (setf (arc-session-permissions session)
           (append (arc-session-permissions session) (list request)))

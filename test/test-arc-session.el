@@ -95,8 +95,9 @@
     (should (arc-test-backend-methods b 'cancel))
     (should (equal (arc-session-queue s) '("now" "earlier")))
     (arc-session-turn-ended s "cancelled")
-    (should (equal (ases--prompts b) '("now")))
-    (should (equal (arc-session-queue s) '("earlier")))))
+    ;; The queue goes out as one prompt, the steer text first.
+    (should (equal (ases--prompts b) '("now\n\nearlier")))
+    (should-not (arc-session-queue s))))
 
 (ert-deftest ases-a-persons-cancel-clears-the-queue ()
   (ases--with-session (b s)
@@ -191,5 +192,34 @@
     (should-not (arc-session-permissions s))
     (should (eq (plist-get (arc-session-last-entry s 'permission) :answer) 'cancelled))
     (should-not (arc-test-backend-methods b 'answer))))
+
+(ert-deftest asess-queue-merges ()
+  (ases--with-session (b s)
+    (arc-session-set-status s 'working)
+    (dolist (text '("a" "b" "c")) (arc-session-send s text))
+    (should (equal (arc-session-queue s) '("a" "b" "c")))
+    (arc-session-turn-ended s "end_turn")
+    (should (equal (ases--prompts b) '("a\n\nb\n\nc")))
+    (should (equal (plist-get (arc-session-last-entry s 'user) :text) "a\n\nb\n\nc"))
+    (should-not (arc-session-queue s))))
+
+(ert-deftest asess-usage-summary ()
+  (ases--with-session (b s)
+    (should (equal (arc-session-usage-summary s) '(:used 0 :size 0 :cost nil :currency nil)))
+    (setf (arc-session-usage s)
+          '(:sessionUpdate "usage_update" :used 68000 :size 1000000
+            :cost (:amount 0.42 :currency "USD")))
+    (should (equal (arc-session-usage-summary s)
+                   '(:used 68000 :size 1000000 :cost 0.42 :currency "USD")))
+    (setf (arc-session-usage s)
+          '(:sessionUpdate "usage_update" :used 5 :size 10
+            :cost (:amount 0.4237 :currency "CHF")))
+    (should (equal (arc-session-usage-summary s)
+                   '(:used 5 :size 10 :cost 0.4237 :currency "CHF")))))
+
+(ert-deftest asess-set-mode-unsupported-is-a-user-error ()
+  (ases--with-session (b s)
+    (should-error (arc-session-set-mode s "auto") :type 'user-error)
+    (should-error (arc-session-set-thought-level s "high") :type 'user-error)))
 
 ;;; test-arc-session.el ends here

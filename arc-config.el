@@ -61,7 +61,8 @@ init file, such as a batch Emacs or a serving daemon, at a file."
     (:session-backends . arc-session-backends)
     (:session-default-backend . arc-session-default-backend)
     (:session-project-backends . arc-session-project-backends)
-    (:session-mcp-servers . arc-session-mcp-servers))
+    (:session-mcp-servers . arc-session-mcp-servers)
+    (:session-default-modes . arc-session-default-modes))
   "Configuration keys that set one variable each, verbatim.
 `:embedding' is not here: it is a description of a provider, which
 `arc-config--provider' turns into the struct `arc-embeddings-provider'
@@ -101,7 +102,7 @@ instead of surfacing later as a query that matches nothing or a
                                (arc-config--string-list-p (cdr cell))))
                         value)))
         (:session-default-backend (stringp value))
-        (:session-project-backends
+        ((or :session-project-backends :session-default-modes)
          (and (listp value)
               (cl-every (lambda (cell)
                           (and (consp cell) (stringp (car cell))

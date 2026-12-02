@@ -186,8 +186,10 @@ variable set after arc loads replaces the file's."
   (acf-with-file "(:session-backends ((\"pi\" \"pi-bolt\" \"--acp\") (\"x\" \"x-agent\"))
  :session-default-backend \"x\"
  :session-project-backends ((\"/p/\" . \"x\"))
- :session-mcp-servers ((:name \"arc\" :command \"arc\" :args (\"mcp\"))))"
+ :session-mcp-servers ((:name \"arc\" :command \"arc\" :args (\"mcp\")))
+ :session-default-modes ((\"claude\" . \"auto\")))"
     (let ((settings (arc-config-read file)))
+      (should (equal (alist-get 'arc-session-default-modes settings) '(("claude" . "auto"))))
       (should (equal (alist-get 'arc-session-backends settings)
                      '(("pi" "pi-bolt" "--acp") ("x" "x-agent"))))
       (should (equal (alist-get 'arc-session-default-backend settings) "x"))

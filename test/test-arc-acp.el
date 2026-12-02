@@ -231,7 +231,6 @@ SECOND is that option's kind, or t for `reject_once'."
     (should (equal (plist-get (arc-session-state s) :commands)
                    '(:sessionUpdate "available_commands_update"
                                     :availableCommands [(:name "x")])))
-    (should (plist-get (arc-session-state s) :mode))
     (should (equal (arc-backend-mode (arc-session-backend s) s) "plan"))))
 
 (ert-deftest aac-a-mode-update-runs-info-changed-and-does-not-save ()
@@ -522,3 +521,196 @@ SECOND is that option's kind, or t for `reject_once'."
       (let ((notices (aac--entries s 'notice)))
         (should (= 1 (length notices)))
         (should (string-match-p "m1" (plist-get (car notices) :text)))))))
+
+;;;; Data agent-shell renders
+
+(defmacro aac--with-unit (spec &rest body)
+  "Run BODY with (SESSION EVENTS) of SPEC bound to a test-backend session.
+EVENTS names a variable holding the events seen, newest first."
+  (declare (indent 1))
+  `(let* ((,(cadr spec) nil)
+          (arc-session-events-functions
+           (list (lambda (_s event _e) (push event ,(cadr spec)))))
+          (,(car spec) (arc-session-create (make-arc-test-backend) "/tmp" "t")))
+     (setq ,(cadr spec) nil)
+     ,@body))
+
+(ert-deftest aacp-message-id-splits ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "agent_message_chunk" :messageId "m1"
+                         :content (:type "text" :text "a")))
+    (arc-acp--update s '(:sessionUpdate "agent_message_chunk" :messageId "m2"
+                         :content (:type "text" :text "b")))
+    (arc-acp--update s '(:sessionUpdate "agent_message_chunk" :messageId "m2"
+                         :content (:type "text" :text "c")))
+    (let ((agents (aac--entries s 'agent)))
+      (should (equal (mapcar (lambda (e) (plist-get e :text)) agents) '("a" "bc")))
+      (should (equal (mapcar (lambda (e) (plist-get e :messageId)) agents) '("m1" "m2"))))))
+
+(ert-deftest aacp-image-content-kept ()
+  (aac--with-unit (s seen)
+    (let ((image '(:type "image" :mimeType "image/png" :data "iVBO")))
+      (arc-acp--update s '(:sessionUpdate "agent_message_chunk"
+                           :content (:type "text" :text "a")))
+      (arc-acp--update s `(:sessionUpdate "agent_message_chunk" :content ,image))
+      (arc-acp--update s '(:sessionUpdate "agent_message_chunk"
+                           :content (:type "text" :text "b")))
+      (let ((agents (aac--entries s 'agent)))
+        (should (= 1 (length agents)))
+        (should (equal (plist-get (car agents) :text) "ab"))
+        (should (equal (plist-get (car agents) :content)
+                       `((:type "text" :text "a") ,image (:type "text" :text "b"))))))))
+
+(ert-deftest aacp-permission-keeps-tool-call ()
+  (aac--with-unit (s seen)
+    (arc-acp--hold-permission
+     s 7 '(:sessionId "fake-1"
+           :toolCall (:toolCallId "t1" :title "Edit /a" :kind "edit"
+                      :rawInput (:path "/a")
+                      :content [(:type "diff" :path "/a" :oldText "x" :newText "y")])
+           :options [(:optionId "ok" :name "Allow" :kind "allow_once")]))
+    (let* ((entry (arc-session-last-entry s 'permission))
+           (call (plist-get entry :toolCall)))
+      (should (equal (plist-get entry :title) "Edit /a"))
+      (should (equal (plist-get call :kind) "edit"))
+      (should (equal (plist-get (aref (plist-get call :content) 0) :newText) "y")))))
+
+(ert-deftest aacp-session-info-title ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "session_info_update" :title "Fix the parser"))
+    (should (equal (arc-session-title s) "Fix the parser"))
+    (should (equal seen '(info-changed)))))
+
+(ert-deftest aacp-empty-title-kept ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "session_info_update" :title ""))
+    (should (equal (arc-session-title s) "t"))
+    (arc-acp--update s '(:sessionUpdate "tool_call" :toolCallId "c1" :title "Read /a"))
+    (arc-acp--update s '(:sessionUpdate "tool_call_update" :toolCallId "c1" :title ""
+                         :status "in_progress"))
+    (let ((tool (arc-session-last-entry s 'tool)))
+      (should (equal (plist-get tool :title) "Read /a"))
+      (should (equal (plist-get tool :status) "in_progress")))))
+
+(ert-deftest aacp-config-option-update ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "config_option_update"
+                         :configOptions [(:id "model" :category "model" :currentValue "m2")
+                                         (:id "effort" :category "thought_level"
+                                          :currentValue "low")]))
+    (should (equal (mapcar (lambda (o) (plist-get o :id)) (arc-session-config-options s))
+                   '("model" "effort")))
+    (should (equal (arc-session-model s) "m2"))
+    (should (memq 'info-changed seen))))
+
+(defconst aac--modes
+  '(:currentModeId "default"
+    :availableModes [(:id "default" :name "Default") (:id "auto" :name "Auto")])
+  "A `modes' object as `session/new' sends it.")
+
+(ert-deftest aacp-modes-kept ()
+  (aac--with-session (s `(:turns nil :new-result (:sessionId "fake-1" :modes ,aac--modes)))
+    (aac--wait-status s 'idle)
+    (should (equal (arc-session-modes s) aac--modes))
+    (should (equal (arc-backend-mode (arc-session-backend s) s) "default"))
+    (arc-acp--update s '(:sessionUpdate "current_mode_update" :currentModeId "auto"))
+    (should (equal (plist-get (arc-session-modes s) :currentModeId) "auto")))
+  ;; `session/load' keeps them too.
+  (let* ((aac--log (make-temp-file "aac-log"))
+         (arc-session-events-functions nil)
+         (backend (make-arc-acp-backend
+                   :name "fake"
+                   :command (arc-test-fake-agent
+                             (aac--scenario `(:capabilities (:loadSession t)
+                                              :load-result (:modes ,aac--modes)))
+                             aac--log)))
+         (s (arc-session-create backend "/tmp" "t")))
+    (setf (arc-session-backend-id s) "fake-1"
+          (arc-session-status s) 'done)
+    (unwind-protect
+        (progn
+          (arc-backend-resume backend s)
+          (aac--wait-status s 'idle)
+          (should (equal (arc-session-modes s) aac--modes)))
+      (when-let* ((p (plist-get (arc-session-state s) :process)))
+        (set-process-sentinel p #'ignore)
+        (delete-process p)))))
+
+(defun aac--sent (method)
+  "Return the params of the last METHOD request the fake agent received."
+  (plist-get (cl-find method (reverse (arc-test-fake-log aac--log))
+                      :key (lambda (m) (plist-get m :method)) :test #'equal)
+             :params))
+
+(ert-deftest aacp-set-mode-sends ()
+  (aac--with-session (s `(:turns nil :new-result (:sessionId "fake-1" :modes ,aac--modes)))
+    (aac--wait-status s 'idle)
+    (arc-session-set-mode s "auto")
+    (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "auto")))
+    (should (equal (aac--sent "session/set_mode") '(:sessionId "fake-1" :modeId "auto")))))
+
+(ert-deftest aacp-set-thought-level-sends ()
+  (aac--with-session (s '(:turns nil
+                          :new-result (:sessionId "fake-1"
+                                       :configOptions [(:id "effort" :category "thought_level"
+                                                        :currentValue "low")])
+                          :config-result (:configOptions [(:id "effort" :category "thought_level"
+                                                           :currentValue "high")])))
+    (aac--wait-status s 'idle)
+    (arc-session-set-thought-level s "high")
+    (arc-test-wait-until
+     (lambda () (equal (plist-get (car (arc-session-config-options s)) :currentValue) "high")))
+    (should (equal (aac--sent "session/set_config_option")
+                   '(:sessionId "fake-1" :configId "effort" :value "high")))))
+
+(ert-deftest aacp-default-mode-applied ()
+  (let* ((arc-session-default-modes '(("claude" . "auto")))
+         (aac--log (make-temp-file "aac-log"))
+         (arc-session-events-functions nil)
+         (backend (make-arc-acp-backend
+                   :name "claude"
+                   :command (arc-test-fake-agent
+                             (aac--scenario `(:turns nil :new-result (:sessionId "fake-1"
+                                                                      :modes ,aac--modes)))
+                             aac--log)))
+         (s (arc-session-create backend "/tmp" "t")))
+    (unwind-protect
+        (progn
+          (arc-backend-start backend s)
+          (aac--wait-status s 'idle)
+          (should (equal (aac--methods) '("initialize" "session/new" "session/set_mode")))
+          (should (equal (aac--sent "session/set_mode") '(:sessionId "fake-1" :modeId "auto")))
+          (should (equal (arc-backend-mode backend s) "auto")))
+      (when-let* ((p (plist-get (arc-session-state s) :process)))
+        (set-process-sentinel p #'ignore)
+        (delete-process p)))))
+
+(ert-deftest aacp-model-found-by-category ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "config_option_update"
+                         :configOptions [(:id "effort" :category "thought_level"
+                                          :currentValue "low")
+                                         (:id "llm" :category "model" :currentValue "m3")]))
+    (should (equal (arc-session-model s) "m3"))
+    (should (equal (arc-acp--model-id s) "llm"))))
+
+(ert-deftest aacp-model-found-by-id-without-category ()
+  (aac--with-unit (s seen)
+    (arc-acp--update s '(:sessionUpdate "config_option_update"
+                         :configOptions [(:id "mode" :currentValue "x")
+                                         (:id "model" :currentValue "m4")]))
+    (should (equal (arc-session-model s) "m4"))
+    (should (equal (arc-acp--model-id s) "model"))))
+
+(ert-deftest aacp-set-model-uses-the-category-option ()
+  (aac--with-session (s '(:turns nil
+                          :new-result (:sessionId "fake-1"
+                                       :configOptions [(:id "llm" :category "model"
+                                                        :currentValue "m0")])
+                          :config-result (:configOptions [(:id "llm" :category "model"
+                                                           :currentValue "m1")])))
+    (aac--wait-status s 'idle)
+    (arc-session-set-model s "m1")
+    (arc-test-wait-until (lambda () (equal (arc-session-model s) "m1")))
+    (should (equal (aac--sent "session/set_config_option")
+                   '(:sessionId "fake-1" :configId "llm" :value "m1")))))
