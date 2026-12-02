@@ -1034,7 +1034,10 @@ An answer is a string prefix: the first candidate it starts is chosen."
     (achat--echoes (echoes)
       (achat--answering '("Plan") (arc-chat-set-mode))
       (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "plan")))
-      (arc-test-wait-until (lambda () (member "Session mode: Plan" echoes))))
+      (arc-test-wait-until (lambda () (member "Session mode: Plan" echoes)))
+      ;; As agent-shell: a set the agent agrees to echoes once.
+      (accept-process-output nil 0.2)
+      (should (= (cl-count "Session mode: Plan" echoes :test #'equal) 1)))
     (should (equal (plist-get (achat--sent log "session/set_mode") :modeId) "plan"))
     (should (string-prefix-p " Fake ➤ Plan ➤ " (achat--header)))
     ;; Cycling goes on to the next mode, round to the first.
@@ -1063,6 +1066,20 @@ An answer is a string prefix: the first candidate it starts is chosen."
       (achat--answering '("Effort" "High") (arc-chat-set-config-option))
       (arc-test-wait-until (lambda () (member "Effort: High" echoes))))
     (should (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header)))))
+
+(ert-deftest achat-agent-mode-change-echoes ()
+  ;; As agent-shell on `current_mode_update': the agent switching mode
+  ;; itself echoes once.  The modes listed at start echo nothing.
+  (require 'arc-chat-parity)
+  (achat--echoes (echoes)
+    (achat--with-agent "usage" (s log)
+      (should-not (cl-some (lambda (m) (string-prefix-p "Session mode" m)) echoes))
+      (goto-char (point-max))
+      (insert "Switch mode.")
+      (arc-chat-send)
+      (arc-test-wait-until (lambda () (eq (arc-session-status s) 'idle)))
+      (should (equal (cl-remove-if-not (lambda (m) (string-prefix-p "Session mode" m)) echoes)
+                     '("Session mode: Plan"))))))
 
 (ert-deftest achat-refused-set-echoes-nothing ()
   ;; The echo is for a set the agent agreed to.

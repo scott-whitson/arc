@@ -2103,13 +2103,16 @@ in agent-shell."
 (defun arc-chat--set-mode-id (mode-id)
   "Ask the agent for MODE-ID, as `agent-shell--config-option-set-mode-id'.
 Through the mode config option when the agent has one.  \"Session mode:
-NAME\" is echoed once the agent agrees."
-  (let ((then (arc-chat--echo-when-set
-               (lambda () (equal (arc-chat--current-mode-id) mode-id))
-               (format "Session mode: %s" (arc-chat--mode-name mode-id)))))
-    (if-let* ((option (arc-chat--option "mode")))
-        (arc-session-set-config-option arc-chat--session (map-elt option :id) mode-id then)
-      (arc-session-set-mode arc-chat--session mode-id then))))
+NAME\" is echoed once the agent agrees: here for the config option, and
+by `arc-chat--handle' for `session/set_mode', whose success the session
+reports as a mode switch."
+  (if-let* ((option (arc-chat--option "mode")))
+      (arc-session-set-config-option
+       arc-chat--session (map-elt option :id) mode-id
+       (arc-chat--echo-when-set
+        (lambda () (equal (arc-chat--current-mode-id) mode-id))
+        (format "Session mode: %s" (arc-chat--mode-name mode-id))))
+    (arc-session-set-mode arc-chat--session mode-id)))
 
 (defun arc-chat--set-thought-level-id (id)
   "Ask the agent for thought level ID.
@@ -2626,6 +2629,12 @@ kept, so only `arc-shell-finish-output-hook' runs."
     ((or 'entry-added 'entry-updated) (arc-chat--render entry))
     ('status-changed (arc-chat--follow-status) (arc-chat--follow-heartbeat))
     ('info-changed
+     ;; As agent-shell on `current_mode_update' and on a `session/set_mode'
+     ;; the agent agreed to: each echoes, the modes first listed do not.
+     (when (eq entry 'mode)
+       (message "Session mode: %s"
+                (arc-chat--mode-name
+                 (plist-get (arc-session-modes arc-chat--session) :currentModeId))))
      (arc-chat--draw-startup)
      ;; As agent-shell: slash commands fill their block whenever they
      ;; come.  Options and modes are listed once, at Ready; later changes

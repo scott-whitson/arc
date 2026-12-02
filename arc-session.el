@@ -99,7 +99,9 @@
 EVENT is `created', `entry-added', `entry-updated', `status-changed',
 `info-changed' or `ended'.  `info-changed' means a session's mode, commands,
 model, usage or other display information changed, and its status did not.
-ENTRY is the entry for the two entry events and nil otherwise.
+ENTRY is the entry for the two entry events.  For `info-changed' it is
+`mode' when the agent switched mode (see `arc-session-info-changed'),
+and nil otherwise.  For the other events it is nil.
 This is the only way other code learns of session changes.")
 
 (defvar arc-session--registry (make-hash-table :test #'equal)
@@ -275,10 +277,12 @@ A backend that reports no steps is shown as one that started at once."
         (append (arc-session-startup session) (list step)))
   (arc-session-info-changed session))
 
-(defun arc-session-info-changed (session)
+(defun arc-session-info-changed (session &optional what)
   "Run `info-changed' for SESSION: its display information changed.
-The status did not, so nothing is saved."
-  (arc-session--run session 'info-changed))
+The status did not, so nothing is saved.  WHAT, passed as the event's
+ENTRY, is `mode' when the agent switched mode, by itself or because it
+was asked, and nil otherwise."
+  (arc-session--run session 'info-changed what))
 
 (defun arc-session-set-status (session status)
   "Set SESSION's STATUS, and run `status-changed' only if it differs."

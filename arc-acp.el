@@ -232,10 +232,11 @@ RESULT is the reply to `session/new' or `session/load'."
   (arc-acp--keep-config session (plist-get result :configOptions)))
 
 (defun arc-acp--current-mode (session mode-id)
-  "Record MODE-ID as SESSION's current mode, and say so."
+  "Record MODE-ID as SESSION's current mode, and say the agent switched mode.
+Called on `current_mode_update' and when `session/set_mode' succeeds."
   (setf (arc-session-modes session)
         (plist-put (copy-sequence (arc-session-modes session)) :currentModeId mode-id))
-  (arc-session-info-changed session))
+  (arc-session-info-changed session 'mode))
 
 (defun arc-acp--ask (session method params what on-result &optional then on-error)
   "Send SESSION's agent METHOD with PARAMS, and pass its result to ON-RESULT.
