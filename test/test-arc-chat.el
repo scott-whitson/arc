@@ -7,6 +7,8 @@
 (require 'cl-lib)
 (require 'arc-chat)
 (require 'arc-test-helpers)
+(require 'arc-acp)
+(require 'arc-chat-parity)
 
 (defvar ach--shell-root (make-temp-file "arc-chat-shell" t)
   "Scratch `arc-shell-root-path', so the input ring is not written to the
@@ -225,12 +227,6 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
                  (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
         (should (arc-session-add-entry s '(:type agent :text "x"))))
       (should (cl-some (lambda (m) (string-match-p "bang" m)) messages)))))
-
-(ert-deftest ach-the-header-shows-backend-status-and-mode ()
-  (ach--with-chat (s b buf)
-    (should (equal (arc-chat--header) "test · idle"))
-    (cl-letf (((symbol-function 'arc-backend-mode) (lambda (&rest _) "plan")))
-      (should (equal (arc-chat--header) "test · idle · plan")))))
 
 ;;;; Proposals
 
@@ -872,5 +868,191 @@ CAPABILITIES are the agent's, as its startup reported them."
                           (and (string-match-p "truncated history" (ach--text)) t)))
               (when note (should (string-match-p note (ach--text)))))
           (kill-buffer buf))))))
+
+;;;; Header, keymap and session settings
+
+(ert-deftest achat-header-text ()
+  ;; The usage scenario's header: mode, project and context used.
+  (require 'arc-chat-parity)
+  (should (equal (plist-get (arc-chat-parity-arc "usage") :header)
+                 (plist-get (arc-chat-parity-read-golden "usage") :header))))
+
+(defun achat--select (id name category current values)
+  "Return a `select' config option plist with VALUES, (VALUE . NAME) pairs."
+  (list :id id :name name :category category :type "select" :currentValue current
+        :options (vconcat (mapcar (lambda (v) (list :value (car v) :name (cdr v))) values))))
+
+(ert-deftest achat-header-parts ()
+  ;; Every part of agent-shell's text header, in its order.
+  (ach--with-chat (s b buf)
+    (setf (arc-session-backend-id s) "sid-1"
+          (arc-session-modes s) '(:currentModeId "plan"
+                                  :availableModes [(:id "default" :name "Default")
+                                                   (:id "plan" :name "Plan")])
+          (arc-session-config-options s)
+          (list (achat--select "model" "Model" "model" "sonnet"
+                               '(("sonnet" . "Sonnet") ("opus" . "Opus")))
+                (achat--select "effort" "Effort" "thought_level" "high"
+                               '(("low" . "Low") ("high" . "High")))
+                (achat--select "speed" "Speed" "speed" "fast" '(("fast" . "Fast"))))
+          (arc-session-usage s) '(:used 68000 :size 1000000
+                                  :cost (:amount 0.4237 :currency "USD")))
+    (let ((arc-show-session-id t)
+          (arc-show-cost-indicator t))
+      (arc-chat--update-header)
+      (should (equal (substring-no-properties header-line-format)
+                     " Test ➤ Sonnet ➤ High ➤ Plan (+1) ➤ proj ➤ sid-1 ➤ 68k/1m (7%%) ➤ $0.43"))
+      ;; Model, thought level, mode and the count open menus on a click.
+      (dolist (label '("Sonnet" "High" "Plan" "(+1)"))
+        (let ((map (get-text-property (string-search label header-line-format)
+                                      'local-map header-line-format)))
+          (should (keymapp (keymap-lookup map "<header-line> <mouse-1>")))))
+      (should (string-match-p "C-c C-v"
+                              (get-text-property (string-search "Sonnet" header-line-format)
+                                                 'help-echo header-line-format)))
+      ;; While the agent works, the busy frame ends the header.
+      (setq arc-chat--heartbeat '((:status . busy) (:value . 1)))
+      (arc-chat--update-header)
+      (should (string-suffix-p "$0.43 ░░  " header-line-format)))))
+
+(ert-deftest achat-heartbeat-follows-status ()
+  ;; The busy indicator runs while the session works and stops after.
+  (ach--with-chat (s b buf)
+    (arc-session-send s "go")
+    (should (timerp (map-elt arc-chat--heartbeat :heartbeat-timer)))
+    (arc-session-turn-ended s "end_turn")
+    (should-not (map-elt arc-chat--heartbeat :heartbeat-timer))
+    (should (eq (map-elt arc-chat--heartbeat :status) 'ended))
+    (arc-session-send s "go")
+    (let ((timer (map-elt arc-chat--heartbeat :heartbeat-timer)))
+      (kill-buffer buf)
+      (should-not (memq timer timer-list)))))
+
+(ert-deftest achat-keymap-complete ()
+  ;; The spec's keymap table.  Motion (n, p, TAB, <backtab>, C-M-u) is
+  ;; Task 7's, C-c C-p Task 8's.
+  (dolist (binding '(("r" . arc-chat-quote-region)
+                     ("+" . arc-chat-image-scale-increase)
+                     ("-" . arc-chat-image-scale-decrease)
+                     ("0" . arc-chat-image-scale-reset)
+                     ("C-<tab>" . arc-chat-cycle-mode)
+                     ("C-c C-m" . arc-chat-set-mode)
+                     ("C-c C-v" . arc-chat-set-model)
+                     ("C-c C-t" . arc-chat-set-thought-level)
+                     ("C-c C-s" . arc-chat-set-config-option)
+                     ("C-c C-o" . arc-chat-other-buffer)
+                     ("C-c C-c" . arc-chat-cancel)
+                     ("<remap> <comint-send-input>" . arc-chat-send)
+                     ("M-RET" . arc-chat-steer)
+                     ("M-<return>" . arc-chat-steer)))
+    (should (eq (keymap-lookup arc-chat-mode-map (car binding)) (cdr binding))))
+  (should (eq arc-markdown-image-scale-increase-command #'arc-chat-image-scale-increase)))
+
+(ert-deftest achat-single-keys-type-at-the-prompt ()
+  ;; At the prompt the single-letter keys type; in the transcript they act.
+  (ach--with-chat (s b buf)
+    (arc-session-add-entry s '(:type agent :text "quote me"))
+    ;; Keyboard macros run in the selected window's buffer.
+    (switch-to-buffer buf)
+    (goto-char (point-max))
+    (execute-kbd-macro "r+0")
+    (should (equal (ach--input) "r+0"))
+    (let ((inhibit-read-only t)) (delete-region (arc-chat--input-start) (point-max)))
+    (goto-char (point-min))
+    (search-forward "quote me")
+    (transient-mark-mode 1)
+    (set-mark (match-beginning 0))
+    (activate-mark)
+    (execute-kbd-macro "r")
+    (should (= (point) (point-max)))
+    (should (equal (ach--input) "\n\n> quote me\n\n"))))
+
+(defmacro achat--with-agent (scenario vars &rest body)
+  "Run BODY in a chat whose session runs the fake agent on SCENARIO.
+VARS is (SESSION LOG): the session, started and idle, and the file the
+agent logs what it receives to."
+  (declare (indent 2))
+  `(let* ((arc-session-events-functions nil)
+          (arc-shell-root-path ach--shell-root)
+          (arc-chat--stream-render-interval nil)
+          (tmp (make-temp-file "achat-agent" t))
+          (arc-session-directory (expand-file-name "sessions" tmp))
+          (,(cadr vars) (expand-file-name "fake.log" tmp))
+          (backend (make-arc-acp-backend
+                    :name "fake"
+                    :command (arc-test-fake-agent (arc-chat-parity-scenario-file ,scenario)
+                                                  ,(cadr vars))))
+          (,(car vars) (arc-session-create backend tmp "t"))
+          (chat (arc-chat-open ,(car vars))))
+     (unwind-protect
+         (with-current-buffer chat
+           (arc-backend-start backend ,(car vars))
+           (arc-test-wait-until (lambda () (eq (arc-session-status ,(car vars)) 'idle)))
+           ,@body)
+       (arc-chat-parity--stop-agent ,(car vars))
+       (kill-buffer chat)
+       (delete-directory tmp t))))
+
+(defun achat--sent (log method)
+  "Return the params of the last METHOD request the fake agent logged to LOG."
+  (plist-get (car (last (cl-remove-if-not (lambda (m) (equal (plist-get m :method) method))
+                                          (arc-test-fake-log log))))
+             :params))
+
+(defun achat--header ()
+  "Return the chat's header line as shown."
+  (arc-chat-parity--batch-mode-line header-line-format))
+
+(defmacro achat--answering (answers &rest body)
+  "Run BODY with `completing-read' answering ANSWERS in turn.
+An answer is a string prefix: the first candidate it starts is chosen."
+  (declare (indent 1))
+  `(let ((answers ,answers))
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (_prompt collection &rest _)
+                  (let ((prefix (pop answers)))
+                    (or (seq-find (lambda (c) (string-prefix-p prefix c))
+                                  (all-completions "" collection))
+                        (error "No candidate for %s" prefix))))))
+       ,@body)))
+
+(ert-deftest achat-set-mode-command ()
+  (require 'arc-chat-parity)
+  (achat--with-agent "usage" (s log)
+    (should (string-prefix-p " Fake ➤ Default ➤ achat-agent" (achat--header)))
+    (achat--answering '("Plan") (arc-chat-set-mode))
+    (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "plan")))
+    (should (equal (plist-get (achat--sent log "session/set_mode") :modeId) "plan"))
+    (should (string-prefix-p " Fake ➤ Plan ➤ " (achat--header)))
+    ;; Cycling goes on to the next mode, round to the first.
+    (arc-chat-cycle-mode)
+    (arc-test-wait-until (lambda () (equal (arc-backend-mode (arc-session-backend s) s) "default")))
+    (should (string-prefix-p " Fake ➤ Default ➤ " (achat--header)))))
+
+(ert-deftest achat-set-model-command ()
+  (require 'arc-chat-parity)
+  (achat--with-agent "options" (s log)
+    (should (string-prefix-p " Fake ➤ Sonnet ➤ High ➤ " (achat--header)))
+    (achat--answering '("Opus") (arc-chat-set-model))
+    (arc-test-wait-until (lambda () (equal (arc-session-model s) "opus")))
+    (should (equal (achat--sent log "session/set_config_option")
+                   '(:sessionId "fake-1" :configId "model" :value "opus")))
+    ;; The agent did not echo its options, so the local option follows.
+    (should (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header)))
+    (achat--answering '("Low") (arc-chat-set-thought-level))
+    (arc-test-wait-until (lambda () (string-prefix-p " Fake ➤ Opus ➤ Low ➤ " (achat--header))))
+    (should (equal (plist-get (achat--sent log "session/set_config_option") :configId) "effort"))
+    (achat--answering '("Effort" "High") (arc-chat-set-config-option))
+    (arc-test-wait-until (lambda () (string-prefix-p " Fake ➤ Opus ➤ High ➤ " (achat--header))))))
+
+(ert-deftest achat-other-buffer ()
+  (ach--with-chat (s b buf)
+    (should-error (arc-chat-other-buffer) :type 'user-error)
+    (let ((other (arc-chat-open (arc-session-create b "/proj" "u"))))
+      (unwind-protect
+          (progn
+            (achat--answering (list (buffer-name other)) (arc-chat-other-buffer))
+            (should (eq (current-buffer) other)))
+        (kill-buffer other)))))
 
 (provide 'test-arc-chat)

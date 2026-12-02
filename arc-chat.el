@@ -56,6 +56,8 @@
 (require 'seq)
 (require 'subr-x)
 (require 'arc-faces)
+(require 'arc-chat-heartbeat)
+(require 'arc-chat-usage)
 (require 'arc-markdown)
 (require 'arc-session)
 (require 'arc-shell)
@@ -1863,21 +1865,9 @@ Each is an alist of :model-id, :name and :description."
   "Draw the agent's config options, models and modes.
 As `agent-shell--display-session-options': models and modes come from
 the config options of their category when there is one."
-  (let* ((options (arc-chat--config-options))
-         (model-option (arc-chat--config-option-by-category options "model"))
-         (mode-option (arc-chat--config-option-by-category options "mode"))
-         (models (if model-option
-                     (arc-chat--option-values model-option '(:model-id :name :description))
-                   (mapcar (lambda (m) `((:model-id . ,(plist-get m :modelId))
-                                         (:name . ,(plist-get m :name))
-                                         (:description . ,(plist-get m :description))))
-                           (plist-get (arc-session-models arc-chat--session) :availableModels))))
-         (modes (if mode-option
-                    (arc-chat--option-values mode-option '(:id :name :description))
-                  (mapcar (lambda (m) `((:id . ,(plist-get m :id))
-                                        (:name . ,(plist-get m :name))
-                                        (:description . ,(plist-get m :description))))
-                          (plist-get (arc-session-modes arc-chat--session) :availableModes)))))
+  (let ((options (arc-chat--config-options))
+        (models (arc-chat--available-models))
+        (modes (arc-chat--available-modes)))
     (dolist (block `(("available_config_options" "Available config options"
                       ,options arc-chat--format-config-options)
                      ("available_models" "Available models" ,models arc-chat--format-models)
@@ -1972,16 +1962,534 @@ reached.  Either way, entries added meanwhile are drawn, below it."
         (unless (plist-get entry :replayed)
           (arc-chat--render entry t))))))
 
+;;;; Session settings
+;;
+;; As agent-shell-config.el reads them: the model, mode and thought level
+;; are those of the config option in their category when the agent sends
+;; one, else the legacy `models' and `modes' objects.
+
+(defun arc-chat--option (category)
+  "Return the session's config option in CATEGORY, or nil.
+As `agent-shell--config-option-by-category'."
+  (arc-chat--config-option-by-category (arc-chat--config-options) category))
+
+(defun arc-chat--current-model-id ()
+  "Return the session's model id, as `agent-shell--current-model-id'."
+  (or (map-elt (arc-chat--option "model") :current-value)
+      (arc-session-model arc-chat--session)
+      (plist-get (arc-session-models arc-chat--session) :currentModelId)))
+
+(defun arc-chat--current-mode-id ()
+  "Return the session's mode id, as `agent-shell--current-mode-id'."
+  (or (map-elt (arc-chat--option "mode") :current-value)
+      (plist-get (arc-session-modes arc-chat--session) :currentModeId)))
+
+(defun arc-chat--current-thought-level-id ()
+  "Return the session's thought level, as `agent-shell--current-thought-level-id'."
+  (map-elt (arc-chat--option "thought_level") :current-value))
+
+(defun arc-chat--available-models ()
+  "Return the models, alists of :model-id, :name and :description.
+As `agent-shell--get-available-models'."
+  (if-let* ((option (arc-chat--option "model")))
+      (arc-chat--option-values option '(:model-id :name :description))
+    (mapcar (lambda (m) `((:model-id . ,(plist-get m :modelId))
+                          (:name . ,(plist-get m :name))
+                          (:description . ,(plist-get m :description))))
+            (plist-get (arc-session-models arc-chat--session) :availableModels))))
+
+(defun arc-chat--available-modes ()
+  "Return the modes, alists of :id, :name and :description.
+As `agent-shell--get-available-modes'."
+  (if-let* ((option (arc-chat--option "mode")))
+      (arc-chat--option-values option '(:id :name :description))
+    (mapcar (lambda (m) `((:id . ,(plist-get m :id))
+                          (:name . ,(plist-get m :name))
+                          (:description . ,(plist-get m :description))))
+            (plist-get (arc-session-modes arc-chat--session) :availableModes))))
+
+(defun arc-chat--available-thought-levels ()
+  "Return the thought level option's values, as agent-shell's."
+  (map-elt (arc-chat--option "thought_level") :options))
+
+(defun arc-chat--select-config-options ()
+  "Return the `select' config options, as `agent-shell--select-config-options'."
+  (seq-filter (lambda (option) (equal (map-elt option :type) "select"))
+              (arc-chat--config-options)))
+
+(defun arc-chat--more-config-options ()
+  "Return the `select' options the header has no segment for.
+As `agent-shell--more-config-options'."
+  (let ((shown (mapcar (lambda (option) (map-elt option :id))
+                       (delq nil (mapcar #'arc-chat--option
+                                         '("model" "thought_level" "mode"))))))
+    (seq-remove (lambda (option) (member (map-elt option :id) shown))
+                (arc-chat--select-config-options))))
+
+(defun arc-chat--config-option-value-name (option value)
+  "Return the name of VALUE in OPTION, or VALUE itself.
+As `agent-shell--config-option-value-name'."
+  (or (map-elt (seq-find (lambda (candidate) (equal value (map-elt candidate :value)))
+                         (map-elt option :options))
+               :name)
+      value))
+
+(defun arc-chat--config-option-value-choices (option)
+  "Return (LABEL . VALUE) choices for OPTION's values.
+As `agent-shell--config-option-value-choices': a name that two values
+share is qualified with each one's group."
+  (mapcar (lambda (value)
+            (cons (if (and (map-elt value :group)
+                           (< 1 (seq-count (lambda (other)
+                                             (equal (map-elt other :name)
+                                                    (map-elt value :name)))
+                                           (map-elt option :options))))
+                      (format "%s (%s)" (map-elt value :name) (map-elt value :group))
+                    (map-elt value :name))
+                  value))
+          (map-elt option :options)))
+
+(defun arc-chat--model-name ()
+  "Return the model's name, or its id, or nil, as `agent-shell-get-model-name'."
+  (let ((id (arc-chat--current-model-id)))
+    (or (map-elt (seq-find (lambda (model) (equal (map-elt model :model-id) id))
+                           (arc-chat--available-models))
+                 :name)
+        id)))
+
+(defun arc-chat--mode-name (&optional mode-id)
+  "Return the name of MODE-ID, default the current mode, or the id itself.
+As `agent-shell-get-mode-name'."
+  (when-let* ((id (or mode-id (arc-chat--current-mode-id))))
+    (or (map-elt (seq-find (lambda (mode) (equal (map-elt mode :id) id))
+                           (arc-chat--available-modes))
+                 :name)
+        id)))
+
+(defun arc-chat--thought-level-name ()
+  "Return the thought level's name, as `agent-shell-get-thought-level-name'."
+  (when-let* ((option (arc-chat--option "thought_level"))
+              (current (map-elt option :current-value)))
+    (arc-chat--config-option-value-name option current)))
+
+(defun arc-chat--set-model-id (model-id)
+  "Ask the agent for MODEL-ID, as `agent-shell--config-option-set-model-id'."
+  (arc-session-set-model arc-chat--session model-id))
+
+(defun arc-chat--set-mode-id (mode-id)
+  "Ask the agent for MODE-ID, as `agent-shell--config-option-set-mode-id'.
+Through the mode config option when the agent has one."
+  (if-let* ((option (arc-chat--option "mode")))
+      (arc-session-set-config-option arc-chat--session (map-elt option :id) mode-id)
+    (arc-session-set-mode arc-chat--session mode-id)))
+
+(defun arc-chat--set-thought-level-id (id)
+  "Ask the agent for thought level ID.
+As `agent-shell--config-option-set-thought-level-id'."
+  (if-let* ((option (arc-chat--option "thought_level")))
+      (arc-session-set-config-option arc-chat--session (map-elt option :id) id)
+    (user-error "Agent does not advertise a thought level option for this session")))
+
+(defun arc-chat--check-session ()
+  "Signal a `user-error' unless this is a chat with a started session."
+  (unless (derived-mode-p 'arc-chat-mode)
+    (user-error "Not in an ARC chat buffer"))
+  (unless (arc-session-backend-id arc-chat--session)
+    (user-error "No active session")))
+
+(defun arc-chat-cycle-mode ()
+  "Switch the session to its next mode, as `agent-shell-cycle-session-mode'."
+  (interactive nil arc-chat-mode)
+  (arc-chat--check-session)
+  (unless (arc-chat--available-modes)
+    (user-error "No session modes available"))
+  (let* ((ids (mapcar (lambda (mode) (map-elt mode :id)) (arc-chat--available-modes)))
+         (index (or (seq-position ids (arc-chat--current-mode-id)) -1)))
+    (arc-chat--set-mode-id (nth (mod (1+ index) (length ids)) ids))))
+
+(defun arc-chat-set-mode ()
+  "Read a mode and switch the session to it, as `agent-shell-set-session-mode'."
+  (interactive nil arc-chat-mode)
+  (arc-chat--check-session)
+  (unless (arc-chat--available-modes)
+    (user-error "No session modes available"))
+  (let* ((current (arc-chat--current-mode-id))
+         (choices (mapcar (lambda (mode) (cons (map-elt mode :name) (map-elt mode :id)))
+                          (arc-chat--available-modes)))
+         (selection (completing-read "Set session mode: " (mapcar #'car choices) nil t nil nil
+                                     (and current (arc-chat--mode-name current))))
+         (selected (cdr (assoc selection choices))))
+    (unless selected
+      (user-error "Unknown session mode: %s" selection))
+    (when (equal selected current)
+      (error "Session mode already %s" selection))
+    (arc-chat--set-mode-id selected)))
+
+(defun arc-chat-set-model ()
+  "Read a model and switch the session to it, as `agent-shell-set-session-model'."
+  (interactive nil arc-chat-mode)
+  (arc-chat--check-session)
+  (unless (arc-chat--available-models)
+    (user-error "No session models available"))
+  (let* ((current (arc-chat--current-model-id))
+         (models (arc-chat--available-models))
+         (current-name (map-elt (seq-find (lambda (m) (equal (map-elt m :model-id) current))
+                                          models)
+                                :name))
+         (choices (seq-mapn (lambda (title model) (cons title (map-elt model :model-id)))
+                            (split-string
+                             (arc-chat--align
+                              (mapcar (lambda (m) (list (map-elt m :name)
+                                                        (format "(%s)" (map-elt m :model-id))))
+                                      models)
+                              "  " "\n")
+                             "\n")
+                            models))
+         (selection (completing-read "Set model: " (mapcar #'car choices) nil t nil nil
+                                     (and current-name
+                                          (car (seq-find (lambda (choice)
+                                                           (string-prefix-p current-name (car choice)))
+                                                         choices)))))
+         (selected (cdr (assoc selection choices))))
+    (unless selected
+      (user-error "Unknown model: %s" selection))
+    (when (equal selected current)
+      (error "Session model already %s"
+             (map-elt (seq-find (lambda (m) (equal (map-elt m :model-id) selected)) models)
+                      :name)))
+    (arc-chat--set-model-id selected)))
+
+(defun arc-chat-set-thought-level ()
+  "Read a thought level and set it, as `agent-shell-set-session-thought-level'."
+  (interactive nil arc-chat-mode)
+  (arc-chat--check-session)
+  (unless (arc-chat--available-thought-levels)
+    (user-error "Agent does not advertise a thought level option for this session"))
+  (let* ((current (arc-chat--current-thought-level-id))
+         (option (arc-chat--option "thought_level"))
+         (choices (mapcar (lambda (value) (cons (map-elt value :name) (map-elt value :value)))
+                          (arc-chat--available-thought-levels)))
+         (selection (completing-read "Set thought level: " (mapcar #'car choices) nil t nil nil
+                                     (and current
+                                          (arc-chat--config-option-value-name option current))))
+         (selected (cdr (assoc selection choices))))
+    (unless selected
+      (user-error "Unknown thought level: %s" selection))
+    (when (equal selected current)
+      (error "Thought level already %s" selection))
+    (arc-chat--set-thought-level-id selected)))
+
+(defun arc-chat-set-config-option ()
+  "Read a `select' config option and a value, and set it.
+As `agent-shell-set-session-config-option'."
+  (interactive nil arc-chat-mode)
+  (arc-chat--check-session)
+  (unless (arc-chat--select-config-options)
+    (user-error "No session config options available"))
+  (let* ((options (mapcar (lambda (option) (cons (map-elt option :name) option))
+                          (arc-chat--select-config-options)))
+         (name (completing-read
+                "Set session option: "
+                (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (annotation-function
+                         . ,(lambda (name)
+                              (when-let* ((option (map-elt options name)))
+                                (concat "  (current: "
+                                        (or (arc-chat--config-option-value-name
+                                             option (map-elt option :current-value))
+                                            "")
+                                        ") "
+                                        (or (map-elt option :description) "")))))
+                        (eager-display . t))
+                    (complete-with-action action options string pred)))
+                nil t))
+         (option (or (cdr (assoc name options))
+                     (user-error "Unknown session config option: %s" name)))
+         (choices (arc-chat--config-option-value-choices option))
+         (current (map-elt option :current-value))
+         (value-name
+          (completing-read
+           "Set value: "
+           (lambda (string pred action)
+             (if (eq action 'metadata)
+                 `(metadata
+                   (annotation-function
+                    . ,(lambda (label)
+                         (when-let* ((value (map-elt choices label)))
+                           (concat (if (equal (map-elt value :value) current)
+                                       "  [current]"
+                                     "   ")
+                                   (when-let* ((description (map-elt value :description)))
+                                     (concat " " description))))))
+                   (eager-display . t))
+               (complete-with-action action choices string pred)))
+           nil t nil nil (car (seq-find (lambda (choice)
+                                          (equal (map-elt (cdr choice) :value) current))
+                                        choices))))
+         (value (or (map-elt (cdr (assoc value-name choices)) :value)
+                    (user-error "Unknown session config value: %s" value-name))))
+    (when (equal value current)
+      (error "%s already %s" name value-name))
+    (arc-session-set-config-option arc-chat--session (map-elt option :id) value)))
+
+(defun arc-chat--model-menu ()
+  "Return the header's model menu, as `agent-shell--mode-line-model-menu'."
+  (let ((menu (make-sparse-keymap "LLM model"))
+        (buffer (current-buffer))
+        (current (arc-chat--current-model-id)))
+    (dolist (model (reverse (arc-chat--available-models)))
+      (let ((id (map-elt model :model-id)))
+        (define-key menu (vector (intern (concat "model-" id)))
+                    `(menu-item ,(map-elt model :name)
+                                ,(lambda () (interactive)
+                                   (with-current-buffer buffer (arc-chat--set-model-id id)))
+                                :button (:toggle . ,(equal id current))))))
+    menu))
+
+(defun arc-chat--mode-menu ()
+  "Return the header's mode menu, as `agent-shell--mode-line-mode-menu'."
+  (let ((menu (make-sparse-keymap "Session mode"))
+        (buffer (current-buffer))
+        (current (arc-chat--current-mode-id)))
+    (dolist (mode (reverse (arc-chat--available-modes)))
+      (let ((id (map-elt mode :id)))
+        (define-key menu (vector (intern (concat "mode-" id)))
+                    `(menu-item ,(map-elt mode :name)
+                                ,(lambda () (interactive)
+                                   (with-current-buffer buffer (arc-chat--set-mode-id id)))
+                                :button (:toggle . ,(equal id current))))))
+    menu))
+
+(defun arc-chat--thought-level-menu ()
+  "Return the header's thought level menu.
+As `agent-shell--mode-line-thought-level-menu'."
+  (let ((menu (make-sparse-keymap "Thought level"))
+        (buffer (current-buffer))
+        (current (arc-chat--current-thought-level-id)))
+    (dolist (value (reverse (arc-chat--available-thought-levels)))
+      (let ((id (map-elt value :value)))
+        (define-key menu (vector (intern (concat "thought-level-" id)))
+                    `(menu-item ,(map-elt value :name)
+                                ,(lambda () (interactive)
+                                   (with-current-buffer buffer (arc-chat--set-thought-level-id id)))
+                                :button (:toggle . ,(equal id current))))))
+    menu))
+
+(defun arc-chat--config-option-menu (option)
+  "Return a menu of OPTION's values.
+As `agent-shell--mode-line-config-option-menu'."
+  (let ((menu (make-sparse-keymap (map-elt option :name)))
+        (buffer (current-buffer)))
+    (dolist (choice (reverse (arc-chat--config-option-value-choices option)))
+      (let ((value (map-elt (cdr choice) :value)))
+        (define-key menu (vector (intern (concat "value-" value)))
+                    `(menu-item ,(car choice)
+                                ,(lambda () (interactive)
+                                   (with-current-buffer buffer
+                                     (arc-session-set-config-option
+                                      arc-chat--session (map-elt option :id) value)))
+                                :button (:toggle . ,(equal value (map-elt option :current-value)))))))
+    menu))
+
+(defun arc-chat--more-menu ()
+  "Return the menu of the options the header has no segment for.
+As `agent-shell--mode-line-more-menu': one submenu per option, labelled
+with the option's name and current value."
+  (let ((menu (make-sparse-keymap "More")))
+    (dolist (option (reverse (arc-chat--more-config-options)))
+      (define-key menu (vector (intern (concat "config-" (map-elt option :id))))
+                  `(menu-item ,(format "%s (%s)" (map-elt option :name)
+                                       (arc-chat--config-option-value-name
+                                        option (map-elt option :current-value)))
+                              ,(arc-chat--config-option-menu option))))
+    menu))
+
 ;;;; Header
 
-(defun arc-chat--header ()
-  "Return the header line: backend, status and, when it has one, mode."
-  (let* ((s arc-chat--session)
-         (backend (arc-session-backend s)))
-    (string-join (delq nil (list (arc-backend-name backend)
-                                 (symbol-name (arc-session-status s))
-                                 (arc-backend-mode backend s)))
-                 " · ")))
+(defcustom arc-show-session-id nil
+  "Non-nil to display the session ID in the header."
+  :type 'boolean
+  :group 'arc)
+
+(defcustom arc-show-busy-indicator t
+  "Non-nil to show the busy indicator animation in the header and mode line."
+  :type 'boolean
+  :group 'arc)
+
+(defcustom arc-busy-indicator-frames 'wide
+  "Frames for the busy indicator animation.
+Can be a symbol selecting a predefined style, a list of frame strings,
+a string shown as is, without animating, or a function returning any of
+these (or nil to show nothing).  When providing custom frames, do not
+include leading spaces as padding is added automatically.
+
+A function takes no arguments and is called in the chat buffer on
+every heartbeat tick, so keep it cheap."
+  :type '(choice (const :tag "Circle" circle)
+                 (const :tag "Wave" wave)
+                 (const :tag "Dots block" dots-block)
+                 (const :tag "Dots round" dots-round)
+                 (const :tag "Wide" wide)
+                 (string :tag "Static string")
+                 (repeat :tag "Custom frames" string)
+                 (function :tag "Function"))
+  :group 'arc)
+
+(defvar-local arc-chat--heartbeat nil
+  "The busy indicator's heartbeat, from `arc-heartbeat-make'.")
+
+(defvar-local arc-chat--header-base nil
+  "The header from the last full update, without its busy frame.
+Heartbeat ticks reuse it, as agent-shell's reuse its header model.")
+
+(defun arc-chat--busy-indicator-frame ()
+  "Return the busy frame, or nil when not busy.
+As `agent-shell--busy-indicator-frame'."
+  (when-let* ((arc-show-busy-indicator)
+              ((eq 'busy (map-elt arc-chat--heartbeat :status)))
+              (frames (pcase (if (functionp arc-busy-indicator-frames)
+                                 (funcall arc-busy-indicator-frames)
+                               arc-busy-indicator-frames)
+                        ('circle '("●" "●" "●" "●" "●" " " " " " " " "  " "))
+                        ('wave '("▁" "▂" "▃" "▄" "▅" "▆" "▇" "█" "▇" "▆" "▅" "▄" "▃" "▂"))
+                        ('dots-block '("⣷" "⣯" "⣟" "⡿" "⢿" "⣻" "⣽" "⣾"))
+                        ('dots-round '("⢎⡰" "⢎⡡" "⢎⡑" "⢎⠱" "⠎⡱" "⢊⡱" "⢌⡱" "⢆⡱"))
+                        ('wide '("░   " "░░  " "░░░ " "░░░░" "░░░ " "░░  " "░   " "    "))
+                        ((and (pred stringp) frame) (list frame))
+                        ((and (or (pred listp) (pred vectorp)) frames) frames)
+                        (_ '("▁" "▂" "▃" "▄" "▅" "▆" "▇" "█" "▇" "▆" "▅" "▄" "▃" "▂"))))
+              (value (map-elt arc-chat--heartbeat :value)))
+    (concat " " (seq-elt frames (mod value (length frames))))))
+
+(defvar projectile-mode)
+(declare-function projectile-project-root "projectile")
+(declare-function projectile-project-name "projectile")
+
+(defun arc-chat--project-name ()
+  "Return the name of the session's project, as `agent-shell--project-name'."
+  (let ((default-directory (file-name-as-directory
+                            (arc-session-project arc-chat--session))))
+    (or (when-let* (((boundp 'projectile-mode))
+                    projectile-mode
+                    ((fboundp 'projectile-project-name))
+                    (root (projectile-project-root)))
+          (projectile-project-name root))
+        (when-let* (((fboundp 'project-name))
+                    (project (project-current)))
+          (project-name project))
+        (file-name-nondirectory (string-remove-suffix "/" default-directory)))))
+
+(defun arc-chat--session-id-indicator ()
+  "Return the agent's session id for the header, or nil.
+As `agent-shell--session-id-indicator'."
+  (when-let* ((arc-show-session-id)
+              (id (arc-session-backend-id arc-chat--session))
+              ((not (string-empty-p id))))
+    (propertize id 'font-lock-face 'arc-chat-session-id)))
+
+(defun arc-chat--header-segment (text face what command menu)
+  "Return TEXT in FACE, opening MENU on a click.
+WHAT names the menu in the tooltip, with COMMAND's key."
+  (propertize text
+              'font-lock-face face
+              'help-echo (concat (format "Open %s menu " what)
+                                 (propertize (key-description
+                                              (where-is-internal command arc-chat-mode-map t))
+                                             'face 'arc-key-binding))
+              'mouse-face 'mode-line-highlight
+              'local-map (let ((map (make-sparse-keymap)))
+                           (define-key map [header-line down-mouse-1] #'ignore)
+                           (define-key map [header-line mouse-1] menu)
+                           map)))
+
+(defun arc-chat--header-text ()
+  "Return the header without its busy frame.
+As agent-shell's text header (`agent-shell--render-header-model'):
+backend, model, thought level, mode with the count of the other
+options, project, session id, context used and cost, joined by \" ➤ \"."
+  (let ((model (arc-chat--model-name))
+        (thought-level (arc-chat--thought-level-name))
+        (mode (arc-chat--mode-name))
+        (more (length (arc-chat--more-config-options)))
+        (session-id (arc-chat--session-id-indicator))
+        (context (arc--context-usage-indicator))
+        (cost (arc--cost-indicator)))
+    (concat
+     " "
+     (propertize (capitalize (arc-backend-name (arc-session-backend arc-chat--session)))
+                 'font-lock-face 'arc-buffer-name)
+     (if model
+         (concat " ➤ " (arc-chat--header-segment model 'arc-model "LLM model"
+                                                 'arc-chat-set-model (arc-chat--model-menu)))
+       "")
+     (if thought-level
+         (concat " ➤ " (arc-chat--header-segment thought-level 'arc-thought-level "thought level"
+                                                 'arc-chat-set-thought-level
+                                                 (arc-chat--thought-level-menu)))
+       "")
+     (if mode
+         (concat " ➤ " (arc-chat--header-segment mode 'arc-session-mode "session mode"
+                                                 'arc-chat-set-mode (arc-chat--mode-menu)))
+       "")
+     (if (> more 0)
+         (concat " " (propertize (format "(+%d)" more)
+                                 'font-lock-face 'shadow
+                                 'help-echo "Open more session options"
+                                 'mouse-face 'mode-line-highlight
+                                 'local-map (let ((map (make-sparse-keymap)))
+                                              (define-key map [header-line down-mouse-1] #'ignore)
+                                              (define-key map [header-line mouse-1]
+                                                          (arc-chat--more-menu))
+                                              map)))
+       "")
+     " ➤ "
+     (propertize (arc-chat--project-name) 'font-lock-face 'arc-chat-session-directory)
+     (if session-id (concat " ➤ " session-id) "")
+     (if context
+         (concat (if (> (length context) 1) " ➤ " " ") context)
+       "")
+     (if cost (concat " ➤ " cost) ""))))
+
+(defun arc-chat--update-header (&optional cache-enabled)
+  "Set the header line, as `agent-shell--update-header-and-mode-line'.
+With CACHE-ENABLED, used by heartbeat ticks, only the busy frame is new."
+  (unless (and cache-enabled arc-chat--header-base)
+    (setq arc-chat--header-base (arc-chat--header-text)))
+  (setq header-line-format (concat arc-chat--header-base
+                                   (or (arc-chat--busy-indicator-frame) "")))
+  (force-mode-line-update))
+
+(defun arc-chat--make-heartbeat-handler (buffer)
+  "Return a heartbeat handler redrawing BUFFER's header.
+As `agent-shell--make-heartbeat-handler': a tick redraws only a header
+that shows and whose frame changed, and the last tick always redraws."
+  (let ((drawn nil))
+    (lambda (_value status)
+      (when (buffer-live-p buffer)
+        (if (or (eq status 'ended) (get-buffer-window buffer t))
+            (let ((frame (with-current-buffer buffer (arc-chat--busy-indicator-frame))))
+              (unless (and (eq status 'busy) (equal frame drawn))
+                (setq drawn frame)
+                (with-current-buffer buffer
+                  (arc-chat--update-header (eq status 'busy)))))
+          (setq drawn nil))))))
+
+(defun arc-chat--follow-heartbeat ()
+  "Run the busy indicator while the session starts or works.
+As agent-shell's heartbeat, which runs from a prompt's send, or the
+agent's start, until the turn or the start ends."
+  (if (and arc-show-busy-indicator
+           (memq (arc-session-status arc-chat--session) '(starting working needs-you)))
+      (arc-heartbeat-start :heartbeat arc-chat--heartbeat)
+    (when (map-elt arc-chat--heartbeat :heartbeat-timer)
+      (arc-heartbeat-stop :heartbeat arc-chat--heartbeat))))
+
+(defun arc-chat--stop-heartbeat ()
+  "Stop the busy indicator's timer, for `kill-buffer-hook'."
+  (when-let* ((timer (map-elt arc-chat--heartbeat :heartbeat-timer)))
+    (cancel-timer timer)))
 
 ;;;; Events
 
@@ -2011,7 +2519,7 @@ kept, so only `arc-shell-finish-output-hook' runs."
   "Update this buffer for session EVENT and ENTRY."
   (pcase event
     ((or 'entry-added 'entry-updated) (arc-chat--render entry))
-    ('status-changed (arc-chat--follow-status) (force-mode-line-update))
+    ('status-changed (arc-chat--follow-status) (arc-chat--follow-heartbeat))
     ('info-changed
      (arc-chat--draw-startup)
      ;; As agent-shell: slash commands fill their block whenever they
@@ -2020,8 +2528,7 @@ kept, so only `arc-shell-finish-output-hook' runs."
      (when (or arc-chat--ready
                (not (seq-empty-p (arc-session-commands arc-chat--session))))
        (arc-chat--draw-commands))
-     (force-mode-line-update))
-    ('ended (force-mode-line-update))))
+     (arc-chat--update-header))))
 
 (defun arc-chat--make-subscriber (buffer session)
   "Return the hook function that feeds BUFFER with events of SESSION."
@@ -2304,15 +2811,120 @@ shown with point after the text.  The session is the one
     (goto-char (point-max))
     (insert "\n\n" text)))
 
+;;;; Single-key commands
+
+(defun arc-chat--typing-at-prompt-p ()
+  "Return non-nil when a character key was typed at the live prompt.
+As `agent-shell--typing-at-prompt-p': the single-letter keys type there,
+and act anywhere else in the buffer."
+  (and (arc-chat--live-prompt-p)
+       (>= (point) (arc-chat--input-start))
+       (integerp last-command-event)
+       (> (length (this-command-keys-vector)) 0)
+       (eq (key-binding (this-command-keys-vector)) this-command)))
+
+(defun arc-chat--block-quote (text)
+  "Return TEXT with each line prefixed by \"> \", displayed as a bar.
+As `agent-shell--block-quote'."
+  (let* ((bar (propertize "▌" 'face 'arc-markdown-blockquote))
+         (wrap (propertize "▌ " 'face 'arc-markdown-blockquote))
+         (rendered (concat "> " (replace-regexp-in-string (rx "\n") "\n> " text)))
+         (pos 0))
+    (add-text-properties 0 (length rendered)
+                         (list 'wrap-prefix wrap
+                               'face 'arc-markdown-blockquote
+                               'font-lock-face 'arc-markdown-blockquote
+                               'arc-block-quote t)
+                         rendered)
+    (while (string-match (rx line-start ">") rendered pos)
+      (put-text-property (match-beginning 0) (match-end 0) 'display bar rendered)
+      (setq pos (match-end 0)))
+    rendered))
+
+(defun arc-chat-quote-region ()
+  "Quote the active region into the prompt, as `agent-shell-quote-region'.
+At the prompt, or with no region, the key types itself.  The mark is
+left where point was."
+  (interactive nil arc-chat-mode)
+  (if (or (arc-chat--typing-at-prompt-p)
+          (arc-shell-point-at-last-prompt-p)
+          (not (region-active-p)))
+      (self-insert-command 1)
+    ;; ARC's prompt stays live for the whole turn, so agent-shell's
+    ;; fallback for a shell without one, the prompt queue, is not needed.
+    (let ((quoted (arc-chat--block-quote
+                   (string-trim (buffer-substring-no-properties
+                                 (region-beginning) (region-end))))))
+      (deactivate-mark)
+      (push-mark nil t)
+      (let ((inhibit-read-only t))
+        (goto-char (point-max))
+        (insert "\n\n" quoted "\n\n")))))
+
+(defun arc-chat-image-scale-increase ()
+  "Widen the image at point, or every image.
+As `agent-shell-image-scale-increase': at the prompt the key types itself."
+  (interactive nil arc-chat-mode)
+  (if (arc-chat--typing-at-prompt-p)
+      (self-insert-command 1)
+    (arc-markdown-image-scale-increase)))
+
+(defun arc-chat-image-scale-decrease ()
+  "Narrow the image at point, or every image.
+As `agent-shell-image-scale-decrease': at the prompt the key types itself."
+  (interactive nil arc-chat-mode)
+  (if (arc-chat--typing-at-prompt-p)
+      (self-insert-command 1)
+    (arc-markdown-image-scale-decrease)))
+
+(defun arc-chat-image-scale-reset ()
+  "Reset image sizes, as `agent-shell-image-scale-reset'.
+At the prompt the key types itself."
+  (interactive nil arc-chat-mode)
+  (if (arc-chat--typing-at-prompt-p)
+      (self-insert-command 1)
+    (arc-markdown-image-scale-reset)))
+
+(setq arc-markdown-image-scale-increase-command #'arc-chat-image-scale-increase
+      arc-markdown-image-scale-decrease-command #'arc-chat-image-scale-decrease
+      arc-markdown-image-scale-reset-command #'arc-chat-image-scale-reset)
+
+(defun arc-chat-other-buffer ()
+  "Switch to another session's chat buffer.
+agent-shell's key switches between a shell and its viewport; ARC has no
+viewport, so it reads another ARC chat buffer, the most recent first."
+  (interactive)
+  (let ((others (mapcar #'buffer-name
+                        (seq-filter (lambda (b)
+                                      (and (not (eq b (current-buffer)))
+                                           (eq (buffer-local-value 'major-mode b)
+                                               'arc-chat-mode)))
+                                    (buffer-list)))))
+    (unless others
+      (user-error "No other ARC chat buffer"))
+    (switch-to-buffer (completing-read "ARC chat: " others nil t nil nil (car others)))))
+
 ;;;; The mode
 
 (defvar-keymap arc-chat-mode-map
   :parent arc-shell-mode-map
-  :doc "Keys of the session buffer."
+  :doc "Keys of the session buffer, as `agent-shell-mode-map'.
+Block motion (TAB, <backtab>, n, p, C-M-u) and the permission menu's
+C-c C-p are bound where those commands are defined."
+  "r" #'arc-chat-quote-region
+  "+" #'arc-chat-image-scale-increase
+  "-" #'arc-chat-image-scale-decrease
+  "0" #'arc-chat-image-scale-reset
+  "C-<tab>" #'arc-chat-cycle-mode
+  "C-c C-c" #'arc-chat-cancel
+  "C-c C-m" #'arc-chat-set-mode
+  "C-c C-v" #'arc-chat-set-model
+  "C-c C-t" #'arc-chat-set-thought-level
+  "C-c C-o" #'arc-chat-other-buffer
+  "C-c C-s" #'arc-chat-set-config-option
   "<remap> <comint-send-input>" #'arc-chat-send
   "<remap> <comint-delchar-or-maybe-eof>" #'delete-char
   "<remap> <comint-history-isearch-backward-regexp>" #'arc-shell-search-history
-  "C-c C-c" #'arc-chat-cancel
   "M-RET" #'arc-chat-steer
   "M-<return>" #'arc-chat-steer)
 
@@ -2363,7 +2975,9 @@ shown with point after the text.  The session is the one
         (setq arc-chat--session session
               arc-chat--starts (make-hash-table)
               arc-chat--drawn (make-hash-table)
-              header-line-format '(:eval (arc-chat--header)))
+              arc-chat--heartbeat (arc-heartbeat-make
+                                   :on-heartbeat (arc-chat--make-heartbeat-handler
+                                                  (current-buffer))))
         (arc-ui-mode +1)
         (add-hook 'arc-ui-post-expand-fragment-at-point-hook
                   #'arc-chat--render-markdown nil t)
@@ -2377,9 +2991,12 @@ shown with point after the text.  The session is the one
           (unless (memq status '(starting working needs-you))
             (arc-chat--turn-over)))
         (setq arc-shell--busy (eq (arc-session-status session) 'working))
+        (arc-chat--update-header)
+        (arc-chat--follow-heartbeat)
         (setq arc-chat--subscriber (arc-chat--make-subscriber (current-buffer) session))
         (add-hook 'arc-session-events-functions arc-chat--subscriber)
         (add-hook 'kill-buffer-hook #'arc-chat--unsubscribe nil t)
+        (add-hook 'kill-buffer-hook #'arc-chat--stop-heartbeat nil t)
         (set-buffer-modified-p nil)
         (goto-char (point-max))
         (arc-chat--reset-undo-history)

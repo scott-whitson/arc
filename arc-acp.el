@@ -269,14 +269,22 @@ agreed."
 (defun arc-acp--set-config (session id value &optional then on-error)
   "Ask SESSION's agent to set config option ID to VALUE, then call THEN.
 ON-ERROR is as for `arc-acp--ask'.
-The reply's `configOptions' replace SESSION's.  A model the reply does
-not name is taken to be VALUE."
+The reply's `configOptions' replace SESSION's.  A reply without them
+sets option ID's `currentValue' to VALUE, as agent-shell does.  A model
+the reply does not name is taken to be VALUE."
   (arc-acp--ask session "session/set_config_option"
                 (list :sessionId (arc-session-backend-id session) :configId id :value value)
                 (format "set %s %s" id value)
                 (lambda (result)
                   (let ((options (plist-get result :configOptions)))
-                    (arc-acp--keep-config session options)
+                    (arc-acp--keep-config
+                     session
+                     (or options
+                         (mapcar (lambda (option)
+                                   (if (equal (plist-get option :id) id)
+                                       (plist-put (copy-sequence option) :currentValue value)
+                                     option))
+                                 (arc-session-config-options session))))
                     (when (and (equal id (arc-acp--model-id session))
                                (not (arc-acp--config-model options)))
                       (arc-acp--record-model session value))))

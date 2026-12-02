@@ -765,15 +765,16 @@ Records on ID what the member's session spent since its last close (see
 work (see `arc-crew-queue-record-run'), then marks the member due
 a fresh context (see `arc-crew--fresh-due')."
   (when-let* ((session (arc-crew-member-session member root)))
-    ;; The agent's last `usage_update': `used' is the context in tokens,
-    ;; `cost' (:amount :currency) the session's cost so far.
-    (let* ((usage (arc-session-usage session))
-           (cost (or (plist-get (plist-get usage :cost) :amount) 0))
+    ;; The agent's usage: `used' is the context in tokens, 0 when the
+    ;; agent sent none, and `cost' the session's cost so far.
+    (let* ((usage (arc-session-usage-summary session))
+           (used (plist-get usage :used))
+           (cost (or (plist-get usage :cost) 0))
            (spent (max 0 (- cost (or (arc-crew--get session :cost-baseline) 0)))))
       (arc-crew--put session :cost-baseline cost)
       (when (> spent 0)
         (condition-case err
-            (arc-crew-queue-record-usage root id spent (plist-get usage :used))
+            (arc-crew-queue-record-usage root id spent (and (> used 0) used))
           (error (message "arc-crew: usage for %s not recorded: %s"
                           id (error-message-string err)))))
       (condition-case err

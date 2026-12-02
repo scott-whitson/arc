@@ -38,13 +38,13 @@
 (defmacro atcp--arc-deftest (name)
   "Define the test that ARC draws scenario NAME as its golden says."
   `(ert-deftest ,(intern (format "atcp-arc-matches-golden/%s" name)) ()
-     ,(format "ARC draws scenario %s as agent-shell does.
-The header is Task 6's and is compared there." name)
+     ,(format "ARC draws scenario %s as agent-shell does." name)
      (let ((golden (arc-chat-parity-read-golden ,name))
            (actual (arc-chat-parity-arc ,name)))
        ;; Ruling R9: the normalizer renames only hidden markers.
        (should-not (plist-get actual :visible-markers))
        (should (equal (plist-get actual :text) (plist-get golden :text)))
+       (should (equal (plist-get actual :header) (plist-get golden :header)))
        (should (equal (plist-get actual :faces) (plist-get golden :faces)))
        (should (equal (plist-get actual :invisible) (plist-get golden :invisible))))))
 
