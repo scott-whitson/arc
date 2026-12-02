@@ -1499,7 +1499,28 @@ activity group folds and held-back markup renders."
                                         unfinished))))
                       arc-chat--tool-calls)))
   (arc-chat--collapse-expanded-group)
+  (arc-chat--draw-stop-reason)
   (arc-chat--render-deferred-markup))
+
+(defun arc-chat--stop-reason-description (stop-reason)
+  "Return agent-shell's text for STOP-REASON."
+  (pcase stop-reason
+    ("end_turn" "Finished")
+    ("max_tokens" "Max token limit reached")
+    ("max_turn_requests" "Exceeded request limit")
+    ("refusal" "Refused")
+    ("cancelled" "Cancelled")
+    (_ (format "Stop for unknown reason: %s" stop-reason))))
+
+(defun arc-chat--draw-stop-reason ()
+  "Draw the line for a turn that did not end with `end_turn', as agent-shell.
+A turn that failed has its error box instead, and one with no stop
+reason (a session made ready, a replay) draws nothing.  Drawn again in
+place, so a second status change after the turn adds nothing."
+  (when-let* ((reason (arc-session-stop-reason arc-chat--session))
+              ((not (member reason '("end_turn" "error")))))
+    (arc-chat--update-fragment :block-id (format "%s-stop-reason" arc-chat--turn)
+                               :body (arc-chat--stop-reason-description reason))))
 
 ;;;; The bootstrap block
 
@@ -1520,17 +1541,17 @@ activity group folds and held-back markup renders."
                              :create-new t))
 
 (defun arc-chat--format-modes (modes)
-  "Return MODES, ACP mode plists, as agent-shell lists them."
+  "Return MODES, alists of :id :name :description, as agent-shell lists them."
   (mapconcat (lambda (mode)
-               (let ((name (when (plist-get mode :name)
-                             (propertize (format "%s (id: %s)" (plist-get mode :name)
-                                                 (plist-get mode :id))
+               (let ((name (when (map-elt mode :name)
+                             (propertize (format "%s (id: %s)" (map-elt mode :name)
+                                                 (map-elt mode :id))
                                          'font-lock-face 'arc-list-name)))
-                     (desc (when (plist-get mode :description)
-                             (propertize (plist-get mode :description)
+                     (desc (when (map-elt mode :description)
+                             (propertize (map-elt mode :description)
                                          'font-lock-face 'arc-secondary))))
                  (if desc (concat name "\n" desc) name)))
-             (append modes nil)
+             modes
              "\n\n"))
 
 (defun arc-chat--format-commands (commands)
@@ -1554,23 +1575,138 @@ activity group folds and held-back markup renders."
                                :body (and (not (seq-empty-p commands))
                                           (arc-chat--format-commands commands)))))
 
+(defun arc-chat--config-options ()
+  "Return the session's config options as agent-shell keeps them.
+Alists of :id :name :description :category :type :current-value and
+:options, each value an alist of :value :name :description and, from a
+group, :group.  As `agent-shell--normalize-config-options'."
+  (mapcar
+   (lambda (option)
+     `((:id . ,(plist-get option :id))
+       (:name . ,(plist-get option :name))
+       (:description . ,(plist-get option :description))
+       (:category . ,(plist-get option :category))
+       (:type . ,(plist-get option :type))
+       (:current-value . ,(plist-get option :currentValue))
+       (:options . ,(seq-mapcat
+                     (lambda (entry)
+                       (if (plist-get entry :group)
+                           (mapcar (lambda (value)
+                                     `((:value . ,(plist-get value :value))
+                                       (:name . ,(plist-get value :name))
+                                       (:description . ,(plist-get value :description))
+                                       (:group . ,(plist-get entry :name))))
+                                   (append (plist-get entry :options) nil))
+                         (list `((:value . ,(plist-get entry :value))
+                                 (:name . ,(plist-get entry :name))
+                                 (:description . ,(plist-get entry :description))))))
+                     (append (plist-get option :options) nil)))))
+   (arc-session-config-options arc-chat--session)))
+
+(defun arc-chat--config-option-by-category (options category)
+  "Return the option of OPTIONS in CATEGORY, preferring one whose id is CATEGORY."
+  (let ((matches (seq-filter (lambda (o) (equal category (map-elt o :category))) options)))
+    (or (seq-find (lambda (o) (equal category (map-elt o :id))) matches)
+        (car matches))))
+
+(defun arc-chat--option-values (option keys)
+  "Return OPTION's values as alists of KEYS, (ID-KEY NAME-KEY DESCRIPTION-KEY)."
+  (mapcar (lambda (value)
+            (list (cons (nth 0 keys) (map-elt value :value))
+                  (cons (nth 1 keys) (map-elt value :name))
+                  (cons (nth 2 keys) (map-elt value :description))))
+          (map-elt option :options)))
+
+(defun arc-chat--value-label (name id)
+  "Return NAME annotated with ID, or ID alone when NAME adds nothing."
+  (if (and name (not (equal name id)))
+      (format "%s (id: %s)" name id)
+    (format "%s" id)))
+
+(defun arc-chat--format-config-options (options)
+  "Return config OPTIONS as agent-shell lists them."
+  (mapconcat
+   (lambda (option)
+     (let* ((prefix "values: ")
+            (current (map-elt option :current-value))
+            (name (concat (propertize (format "%s (id: %s)" (map-elt option :name)
+                                              (map-elt option :id))
+                                      'font-lock-face 'arc-list-name)
+                          (when (map-elt option :description)
+                            (concat ": " (map-elt option :description)))))
+            (current-line
+             (concat (propertize "current: " 'font-lock-face 'arc-secondary)
+                     (arc-chat--value-label
+                      (or (map-elt (seq-find (lambda (v) (equal current (map-elt v :value)))
+                                             (map-elt option :options))
+                                   :name)
+                          current)
+                      current)))
+            (values (when-let* ((values (map-elt option :options)))
+                      (concat (propertize prefix 'font-lock-face 'arc-secondary)
+                              (mapconcat (lambda (v) (arc-chat--value-label (map-elt v :name)
+                                                                            (map-elt v :value)))
+                                         values
+                                         (concat "\n" (make-string (length prefix) ?\s)))))))
+       (string-join (delq nil (list name current-line values)) "\n")))
+   options "\n\n"))
+
+(defun arc-chat--format-models (models)
+  "Return MODELS as agent-shell lists them.
+Each is an alist of :model-id, :name and :description."
+  (mapconcat (lambda (model)
+               (let ((name (concat (when (map-elt model :name)
+                                     (propertize (map-elt model :name)
+                                                 'font-lock-face 'arc-list-name))
+                                   (when (map-elt model :model-id)
+                                     (propertize (format " (id: %s)" (map-elt model :model-id))
+                                                 'font-lock-face 'arc-list-name))))
+                     (desc (when (map-elt model :description)
+                             (propertize (map-elt model :description)
+                                         'font-lock-face 'arc-secondary))))
+                 (if desc (concat name "\n" desc) name)))
+             models "\n\n"))
+
+(defun arc-chat--draw-session-options ()
+  "Draw the agent's config options, models and modes.
+As `agent-shell--display-session-options': models and modes come from
+the config options of their category when there is one."
+  (let* ((options (arc-chat--config-options))
+         (model-option (arc-chat--config-option-by-category options "model"))
+         (mode-option (arc-chat--config-option-by-category options "mode"))
+         (models (if model-option
+                     (arc-chat--option-values model-option '(:model-id :name :description))
+                   (mapcar (lambda (m) `((:model-id . ,(plist-get m :modelId))
+                                         (:name . ,(plist-get m :name))
+                                         (:description . ,(plist-get m :description))))
+                           (plist-get (arc-session-models arc-chat--session) :availableModels))))
+         (modes (if mode-option
+                    (arc-chat--option-values mode-option '(:id :name :description))
+                  (mapcar (lambda (m) `((:id . ,(plist-get m :id))
+                                        (:name . ,(plist-get m :name))
+                                        (:description . ,(plist-get m :description))))
+                          (plist-get (arc-session-modes arc-chat--session) :availableModes)))))
+    (dolist (block `(("available_config_options" "Available config options"
+                      ,options arc-chat--format-config-options)
+                     ("available_models" "Available models" ,models arc-chat--format-models)
+                     ("available_modes" "Available modes" ,modes arc-chat--format-modes)))
+      (pcase-let ((`(,id ,label ,items ,format) block))
+        (when items
+          (arc-chat--update-fragment :namespace-id "bootstrapping" :block-id id
+                                     :label-left (propertize label 'font-lock-face
+                                                             'arc-section-heading)
+                                     :body (funcall format items)))))))
+
 (defun arc-chat--bootstrap-done ()
   "Finish the bootstrap block, then draw the entries held back meanwhile.
-As agent-shell once its session is ready: Ready, the agent's modes and
-the slash commands."
+As agent-shell once its session is ready: Ready, the agent's options,
+and the slash commands' block, which later commands fill in place."
   (unless arc-chat--bootstrapped
     (arc-chat--update-fragment :namespace-id "bootstrapping" :block-id "starting"
                                :label-left (arc-chat--bootstrap-label "completed")
                                :body "\n\nReady"
                                :append t)
-    ;; ponytail: agent-shell also lists the agent's config options and
-    ;; models here; ARC does when its permission and mode work needs them.
-    (when-let* ((modes (plist-get (arc-session-modes arc-chat--session) :availableModes))
-                ((not (seq-empty-p modes))))
-      (arc-chat--update-fragment :namespace-id "bootstrapping" :block-id "available_modes"
-                                 :label-left (propertize "Available modes"
-                                                         'font-lock-face 'arc-section-heading)
-                                 :body (arc-chat--format-modes modes)))
+    (arc-chat--draw-session-options)
     (arc-chat--draw-commands)
     (setq arc-chat--bootstrapped t)
     (dolist (entry (arc-session-entries arc-chat--session))
@@ -1617,7 +1753,12 @@ kept, so only `arc-shell-finish-output-hook' runs."
     ((or 'entry-added 'entry-updated) (arc-chat--render entry))
     ('status-changed (arc-chat--follow-status) (force-mode-line-update))
     ('info-changed
-     (when arc-chat--bootstrapped (arc-chat--draw-commands))
+     ;; As agent-shell: slash commands fill their block whenever they
+     ;; come.  Options and modes are listed once, at Ready; later changes
+     ;; show in the header only.
+     (when (or arc-chat--bootstrapped
+               (not (seq-empty-p (arc-session-commands arc-chat--session))))
+       (arc-chat--draw-commands))
      (force-mode-line-update))
     ('ended (force-mode-line-update))))
 

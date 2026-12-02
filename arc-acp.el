@@ -192,8 +192,10 @@ Nil OPTIONS changes nothing."
     (arc-session-info-changed session)))
 
 (defun arc-acp--keep-info (session result)
-  "Keep the `modes' and `configOptions' of RESULT.
+  "Keep the `modes', legacy `models' and `configOptions' of RESULT.
 RESULT is the reply to `session/new' or `session/load'."
+  (when-let* ((models (plist-get result :models)))
+    (setf (arc-session-models session) models))
   (when-let* ((modes (plist-get result :modes)))
     (setf (arc-session-modes session) modes)
     (arc-session-info-changed session))

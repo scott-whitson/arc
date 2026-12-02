@@ -81,11 +81,14 @@
   ;; format, nil meaning that defcustom.  MODEL is the agent's model id
   ;; or nil, and USAGE the `usage_update' payloads merged, newest field
   ;; winning.  MODES is the agent's `modes' object (:currentModeId
-  ;; :availableModes), CONFIG-OPTIONS its list of `configOptions' and
-  ;; COMMANDS its slash commands, the `availableCommands' array.
+  ;; :availableModes), CONFIG-OPTIONS its list of `configOptions',
+  ;; MODELS its legacy `models' object (:currentModelId :availableModels)
+  ;; and COMMANDS its slash commands, the `availableCommands' array.
+  ;; STOP-REASON is the `stopReason' the last turn ended with, nil while
+  ;; a turn runs or when the turn ended without one.
   id backend backend-id project title status entries queue permissions state created
   stale appended
-  mcp-servers model usage modes config-options commands)
+  mcp-servers model usage modes config-options models commands stop-reason)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -266,6 +269,7 @@ The status did not, so nothing is saved."
   (if (memq (arc-session-status session) '(starting working needs-you))
       (setf (arc-session-queue session)
             (append (arc-session-queue session) (list text)))
+    (setf (arc-session-stop-reason session) nil)
     (arc-session-add-entry session (list :type 'user :text text))
     (arc-session-set-status session 'working)
     (arc-backend-prompt (arc-session-backend session) session text)))
@@ -288,12 +292,11 @@ ahead of the prompts already queued, which are kept."
 Does nothing once the session is `done' or `failed': a backend's late
 callback, such as a prompt reply arriving after `arc-session-end', must
 not bring a finished session back to `idle' or send its queue.
-Permission requests still pending are marked `cancelled' and dropped.
-Every queued prompt is sent, as one prompt joined by blank lines."
+STOP-REASON is kept as the session's `stop-reason'.  Permission
+requests still pending are marked `cancelled' and dropped.  Every
+queued prompt is sent, as one prompt joined by blank lines."
   (unless (memq (arc-session-status session) '(done failed))
-    (when (equal stop-reason "refusal")
-      (arc-session-add-entry
-       session (list :type 'notice :text "The agent refused this request.")))
+    (setf (arc-session-stop-reason session) stop-reason)
     ;; A request still pending when the turn is over cannot be answered
     ;; any more, so it must not outlive the turn.
     (dolist (request (arc-session-permissions session))

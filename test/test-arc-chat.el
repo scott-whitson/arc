@@ -771,4 +771,45 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
                           (expand-file-name "images" arc-session-directory)))))
       (delete-directory arc-session-directory t))))
 
+(ert-deftest achat-stop-reason-line ()
+  (ach--with-chat (s b buf)
+    (dolist (case '(("refusal" . "Refused") ("cancelled" . "Cancelled")
+                    ("max_tokens" . "Max token limit reached")))
+      (arc-session-send s "go")
+      (arc-session-turn-ended s (car case))
+      (should (= (ach--count (cdr case)) 1))
+      ;; Ending the session after the turn draws no second line.
+      (arc-session-set-status s 'done)
+      (should (= (ach--count (cdr case)) 1))
+      (setf (arc-session-status s) 'idle))
+    (arc-session-send s "go")
+    (arc-session-turn-ended s "end_turn")
+    (should (= (ach--count "Finished") 0))))
+
+(ert-deftest achat-resume-lists-options-before-history ()
+  ;; A `session/load' reply's modes are known at Ready, so they are listed
+  ;; above the replayed conversation, as agent-shell lists them.
+  (require 'arc-chat-parity)
+  (let* ((file (achat--replay-scenario "message"))
+         (scenario (with-temp-buffer (insert-file-contents file) (read (current-buffer)))))
+    (with-temp-file file
+      (prin1 (plist-put scenario :load-result
+                        '(:modes (:currentModeId "default"
+                                  :availableModes [(:id "default" :name "Default")])))
+             (current-buffer)))
+    (let ((text (plist-get (arc-chat-parity-arc "message" :file file :resume t) :text)))
+      (should (string-match-p "▶ Available modes\n\nDefault (id: default)\n\n  Available /commands\n\nFake> Show me"
+                              text)))))
+
+(ert-deftest achat-options-are-listed-once ()
+  ;; As agent-shell: modes that change after Ready show in the header,
+  ;; and the bootstrap block keeps what it listed.
+  (ach--with-chat (s b buf)
+    (setf (arc-session-modes s) '(:availableModes [(:id "plan" :name "Plan")]))
+    (arc-session-info-changed s)
+    (should-not (string-match-p "Available modes" (ach--text)))
+    (setf (arc-session-commands s) [(:name "init" :description "Write it")])
+    (arc-session-info-changed s)
+    (should (string-match-p "▶ Available /commands\n\n/init\nWrite it" (ach--text)))))
+
 (provide 'test-arc-chat)

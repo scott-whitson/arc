@@ -65,16 +65,19 @@
     (arc-session-set-status s 'idle)
     (should (equal (ases--names) '(created status-changed)))))
 
-(ert-deftest ases-a-refusal-adds-a-notice ()
+(ert-deftest ases-a-turn-keeps-its-stop-reason ()
+  ;; The chat draws agent-shell's line for it; no notice is added.
   (ases--with-session (b s)
     (arc-session-set-status s 'working)
     (arc-session-turn-ended s "refusal")
     (should (eq (arc-session-status s) 'idle))
-    (should (arc-session-last-entry s 'notice))
+    (should (equal (arc-session-stop-reason s) "refusal"))
+    (should-not (arc-session-last-entry s 'notice))
+    ;; A new turn has none until it ends.
+    (arc-session-send s "again")
+    (should-not (arc-session-stop-reason s))
     (arc-session-turn-ended s "end_turn")
-    (should (= 1 (length (cl-remove-if-not
-                          (lambda (e) (eq (plist-get e :type) 'notice))
-                          (arc-session-entries s)))))))
+    (should (equal (arc-session-stop-reason s) "end_turn"))))
 
 (ert-deftest ases-entry-events-and-ids ()
   (ases--with-session (b s)

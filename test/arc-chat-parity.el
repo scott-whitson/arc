@@ -31,7 +31,7 @@
 
 (defconst arc-chat-parity-scenarios
   '("message" "thought" "tools" "edit-diff" "plan" "permission" "error"
-    "usage" "image")
+    "usage" "image" "options" "models" "stop-reason")
   "Every scenario in test/fixtures/chat/, by name.")
 
 (defconst arc-chat-parity-goldens
