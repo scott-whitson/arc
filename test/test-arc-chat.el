@@ -1385,4 +1385,57 @@ Remove: M-x arc-chat-queue-remove")
     (insert " /re")
     (should-not (arc--command-completion-at-point))))
 
+(ert-deftest achat-cancel-asks-about-the-queue-continue ()
+  ;; R18: as agent-shell when a cancelled turn has prompts queued behind
+  ;; it, the person is asked; yes sends them as the next turn.
+  (ach--with-chat (s b buf)
+    (arc-session-send s "running")
+    (setf (arc-session-queue s) (list "just the filenames" "sorted by size"))
+    (let (asked)
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (q) (push q asked) t)))
+        (call-interactively (key-binding (kbd "C-c C-c"))))
+      (should (equal asked (list "Pending prompts: 2
+
+  1: \"just the filenames\"
+  2: \"sorted by size\"
+
+Continue?"))))
+    (should (arc-test-backend-methods b 'cancel))
+    (arc-session-turn-ended s "cancelled")
+    (should (equal (cadr (car (last (arc-test-backend-methods b 'prompt))))
+                   "just the filenames\n\nsorted by size"))
+    (should-not (arc-session-queue s))))
+
+(ert-deftest achat-cancel-asks-about-the-queue-decline ()
+  ;; No keeps the queue and shows only how to resume or remove it, as
+  ;; agent-shell's `:skip-summary' block.
+  (ach--with-chat (s b buf)
+    (arc-session-send s "running")
+    (setf (arc-session-queue s) (list "later"))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) nil)))
+      (arc-chat-cancel))
+    (should (arc-test-backend-methods b 'cancel))
+    (arc-session-turn-ended s "cancelled")
+    (should (= (length (arc-test-backend-methods b 'prompt)) 1))
+    (should (equal (arc-session-queue s) '("later")))
+    (should (string-match-p (regexp-quote "Cancelled
+
+Resume: M-x arc-chat-queue-resume
+Remove: M-x arc-chat-queue-remove")
+                            (ach--text)))
+    (should-not (string-match-p "Pending prompts" (ach--text)))
+    ;; The crew does not resume what the person declined.
+    (should-not (arc-session-queue-held-p s))
+    ;; The next finished turn sends it, as agent-shell's.
+    (arc-session-send s "another")
+    (arc-session-turn-ended s "end_turn")
+    (should (equal (cadr (car (last (arc-test-backend-methods b 'prompt)))) "later"))))
+
+(ert-deftest achat-cancel-without-a-queue-asks-nothing ()
+  (ach--with-chat (s b buf)
+    (arc-session-send s "running")
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (error "Asked"))))
+      (arc-chat-cancel))
+    (should (arc-test-backend-methods b 'cancel))))
+
 (provide 'test-arc-chat)

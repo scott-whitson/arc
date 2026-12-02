@@ -748,6 +748,23 @@ The first one is the end of startup, which sends the intro."
     (should (crew-steer-test--said b "stop"))
     (should-not (arc-crew--get b :pending))))
 
+(ert-deftest crew-backstop-resumes-a-held-queue ()
+  "R17: a member's queue held after a turn that stopped short does not
+stall the crew; the watch backstop sends it without a person."
+  (crew-steer-test--with b
+    (setf (arc-test-backend-can-steer (arc-session-backend b)) nil)
+    ;; Without the agent's steer the text is queued first and the turn cancelled.
+    (arc-crew--deliver b "stop" t)
+    (should (equal (arc-session-queue b) '("stop")))
+    ;; The agent ended the turn on its own before the cancel landed.
+    (arc-session-turn-ended b "max_tokens")
+    (should (arc-session-queue-held-p b))
+    (should-not (crew-steer-test--said b "stop"))
+    (arc-crew--deliver-stranded b)
+    (should (crew-steer-test--said b "stop"))
+    (should-not (arc-session-queue b))
+    (should (eq (arc-session-status b) 'working))))
+
 (ert-deftest crew-ordinary-text-still-waits-for-the-turn ()
   (crew-steer-test--with b
     (arc-crew--deliver b "new item")

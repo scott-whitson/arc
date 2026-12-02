@@ -2631,7 +2631,10 @@ kept, so only `arc-shell-finish-output-hook' runs."
        ;; A turn that stopped short leaves the queue unsent, and
        ;; agent-shell then lists it.
        (when (arc-session-queue-held-p arc-chat--session)
-         (arc-chat--queue-display))))))
+         ;; After a cancel the person has just seen the list, in the
+         ;; question that kept it.
+         (arc-chat--queue-display
+          :skip-summary (arc-session-hold-queue arc-chat--session)))))))
 
 (defun arc-chat--handle (event entry)
   "Update this buffer for session EVENT and ENTRY."
@@ -2770,10 +2773,31 @@ to steer the last queued prompt, and while idle it sends as RET does."
   (interactive)
   (arc-chat-send '(4)))
 
+(defun arc-chat--interrupt ()
+  "Cancel the session's turn, asking about its queue as agent-shell does.
+agent-shell asks when a cancelled turn ends with prompts queued: yes
+sends them as the next turn; no keeps them and shows how to resume or
+remove them.  ARC asks as it cancels, since the session decides what
+the turn end does with the queue.  With nothing running, the queue is
+left alone."
+  (let ((queue (arc-session-queue arc-chat--session)))
+    (arc-session-cancel
+     arc-chat--session
+     (cond ((not (memq (arc-session-status arc-chat--session) '(working needs-you)))
+            'continue)
+           ((not queue) nil)
+           ((y-or-n-p (format "%s
+
+Continue?" (arc-chat--queue-summary)))
+            'continue)
+           (t 'hold)))))
+
 (defun arc-chat-cancel ()
-  "Cancel the session's running turn."
+  "Cancel the session's running turn.
+Prompts queued behind it are sent next or kept, as the person answers:
+see `arc-chat--interrupt'."
   (interactive)
-  (arc-session-cancel arc-chat--session))
+  (arc-chat--interrupt))
 
 (defun arc-chat-toggle ()
   "Expand or collapse the block at point."
@@ -2793,7 +2817,7 @@ As agent-shell's Reject: the agent does not know why it was refused, so
 the turn stops for the person to say."
   (interactive)
   (arc-chat--answer 'deny)
-  (arc-session-cancel arc-chat--session))
+  (arc-chat--interrupt))
 
 (defun arc-chat--diffs-title (diffs)
   "Return a header-line title for DIFFS, as `agent-shell--diffs-title'.

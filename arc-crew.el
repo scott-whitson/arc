@@ -602,8 +602,14 @@ Without it, a member can take an interrupted commit or test run as done.")
   (message "%s" text))
 
 (defun arc-crew--deliver-stranded (session)
-  "Deliver SESSION's held nudges if it is idle.
-The backstop for a turn end the crew missed."
+  "Deliver what SESSION holds if it is idle.
+The backstop for a turn end the crew missed.  A queue the session holds
+after a turn that stopped short (`arc-session-queue-held-p') is sent
+first, as the crew once recovered with agent-shell's prompt-queue
+resume: no person is there to resume it.  Then held nudges go, once
+nothing is running."
+  (when (arc-session-queue-held-p session)
+    (arc-session-send-queue session))
   (when (and (arc-crew--get session :pending)
              (eq (arc-session-status session) 'idle))
     (arc-crew--flush session)))

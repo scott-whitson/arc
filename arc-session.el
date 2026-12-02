@@ -91,11 +91,13 @@
   ;; STOP-REASON is the `stopReason' the last turn ended with, nil while
   ;; a turn runs or when the turn ended without one.  STARTUP is what the
   ;; backend did to start the session, a list of steps in order, for a
-  ;; display to show: see `arc-session-startup-step'.
+  ;; display to show: see `arc-session-startup-step'.  HOLD-QUEUE is
+  ;; non-nil from a person's cancel that keeps the queue unsent until the
+  ;; turn is over (see `arc-session-cancel').
   id backend backend-id project title status entries queue permissions state created
   stale appended
   mcp-servers model usage modes config-options models commands stop-reason
-  startup)
+  startup hold-queue)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.
@@ -355,15 +357,20 @@ other stop reason keeps the queue for the person to resume or remove."
     (setf (arc-session-permissions session) nil)
     (arc-session-set-status session 'idle)
     (unless (arc-session-queue-held-p session)
-      (arc-session-send-queue session))))
+      (arc-session-send-queue session))
+    ;; Held once, for this turn end: the next turn that finishes sends it.
+    (setf (arc-session-hold-queue session) nil)))
 
 (defun arc-session-queue-held-p (session)
   "Return non-nil when SESSION's queue waits for the person to resume it.
 That is when it is `idle' with prompts queued and its last turn stopped
-short, as `arc-session-turn-ended' describes."
+short, as `arc-session-turn-ended' describes, or while the turn end a
+person's cancel asked to hold the queue for is being handled."
   (and (arc-session-queue session)
        (eq (arc-session-status session) 'idle)
-       (not (member (arc-session-stop-reason session) '(nil "end_turn" "cancelled")))))
+       (or (arc-session-hold-queue session)
+           (not (member (arc-session-stop-reason session)
+                        '(nil "end_turn" "cancelled"))))))
 
 (defun arc-session--cancel-turn (session)
   "Cancel SESSION's turn, denying every pending permission request.
@@ -377,11 +384,16 @@ The queue is kept: steering uses this, and its text is the queue's head."
     (arc-session-set-status session 'working))
   (arc-backend-cancel (arc-session-backend session) session))
 
-(defun arc-session-cancel (session)
-  "Cancel SESSION's turn on the person's say-so, and drop its queued prompts.
-Someone who cancels does not want what was waiting behind the turn sent
-next.  Steering keeps the queue: see `arc-session--cancel-turn'."
-  (setf (arc-session-queue session) nil)
+(defun arc-session-cancel (session &optional queue)
+  "Cancel SESSION's turn on the person's say-so; QUEUE says what of its queue.
+Nil drops the queued prompts: someone who cancels does not want what was
+waiting behind the turn sent next.  `continue' keeps them, sent as one
+prompt when the turn ends.  `hold' keeps them unsent at the turn end,
+for the next turn that finishes or a resume.  Steering keeps the queue:
+see `arc-session--cancel-turn'."
+  (pcase queue
+    ('nil (setf (arc-session-queue session) nil))
+    ('hold (setf (arc-session-hold-queue session) t)))
   (arc-session--cancel-turn session))
 
 (defun arc-session-end (session)
