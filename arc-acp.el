@@ -12,10 +12,10 @@
 ;; Everything the backend keeps for a session is in the session's `state'
 ;; plist: `:conn' and `:process' (the connection and the agent), `:held'
 ;; (ids of permission requests whose reply is still owed), `:ended' (we
-;; stopped the agent ourselves, so its exit is not a failure),
-;; `:capabilities' and `:commands'.  What a display shows, the modes, the
-;; config options, the model and the usage, is in the session's public
-;; slots instead.
+;; stopped the agent ourselves, so its exit is not a failure) and
+;; `:capabilities'.  What a display shows, the modes, the config options,
+;; the model, the usage and the slash commands, is in the session's
+;; public slots instead.
 ;;
 ;; A permission request, and a file write that would overwrite unsaved
 ;; edits (see `arc-acp-fs'), are the places an agent waits on the person,
@@ -447,8 +447,11 @@ on the person is marked `cancelled', and its reply goes nowhere."
                    (arc-session-turn-ended session (plist-get result :stopReason)))
      :error-fn (lambda (err)
                  (unless (eql (plist-get err :code) -1)
-                   (arc-acp--notice session (format "The prompt failed: %s"
-                                                    (plist-get err :message)))
+                   (arc-session-add-entry
+                    session (list :type 'notice
+                                  :text (format "The prompt failed: %s" (plist-get err :message))
+                                  :error (list :code (plist-get err :code)
+                                               :message (plist-get err :message))))
                    (arc-session-turn-ended session "error"))))))
 
 (defun arc-acp--reply (session id result)
@@ -697,7 +700,9 @@ keeps its place in the text."
                 do (setq usage (plist-put usage key value)))
        (setf (arc-session-usage session) usage))
      (arc-session-info-changed session))
-    ("available_commands_update" (arc-acp--put session :commands update))
+    ("available_commands_update"
+     (setf (arc-session-commands session) (plist-get update :availableCommands))
+     (arc-session-info-changed session))
     ("current_mode_update"
      (arc-acp--current-mode session (plist-get update :currentModeId)))
     ("config_option_update"

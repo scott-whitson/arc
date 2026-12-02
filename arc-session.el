@@ -41,6 +41,8 @@
 ;; Every entry has `:id' and `:type', both set here and never by a backend:
 ;;
 ;;   user, agent, thought, notice   :text
+;;                A notice for a failed prompt also has :error, the
+;;                JSON-RPC error (:code :message).
 ;;                A chunked entry (user, agent, thought) also has :messageId
 ;;                when the agent sends one, and :content once a block that
 ;;                is not text arrives: every block in arrival order, text
@@ -79,10 +81,11 @@
   ;; format, nil meaning that defcustom.  MODEL is the agent's model id
   ;; or nil, and USAGE the `usage_update' payloads merged, newest field
   ;; winning.  MODES is the agent's `modes' object (:currentModeId
-  ;; :availableModes), and CONFIG-OPTIONS its list of `configOptions'.
+  ;; :availableModes), CONFIG-OPTIONS its list of `configOptions' and
+  ;; COMMANDS its slash commands, the `availableCommands' array.
   id backend backend-id project title status entries queue permissions state created
   stale appended
-  mcp-servers model usage modes config-options)
+  mcp-servers model usage modes config-options commands)
 
 (defvar arc-session-events-functions nil
   "Abnormal hook run as (SESSION EVENT ENTRY) when a session changes.

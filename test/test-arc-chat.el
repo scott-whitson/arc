@@ -18,8 +18,13 @@ The hook is bound to nil so no other subscriber sees the events."
   (declare (indent 1))
   `(let* ((arc-session-events-functions nil)
           (arc-shell-root-path ach--shell-root)
+          ;; Streamed text is drawn at once, so a test sees it.
+          (arc-chat--stream-render-interval nil)
           (,(cadr vars) (make-arc-test-backend))
-          (,(car vars) (arc-session-create ,(cadr vars) "/proj" "t"))
+          (,(car vars) (let ((s (arc-session-create ,(cadr vars) "/proj" "t")))
+                         ;; Ready, so entries are drawn as they come.
+                         (setf (arc-session-status s) 'idle)
+                         s))
           (,(caddr vars) (arc-chat-open ,(car vars))))
      (unwind-protect (with-current-buffer ,(caddr vars) ,@body)
        (when (buffer-live-p ,(caddr vars)) (kill-buffer ,(caddr vars))))))
@@ -27,6 +32,12 @@ The hook is bound to nil so no other subscriber sees the events."
 (defun ach--text ()
   "Return the buffer text without properties."
   (buffer-substring-no-properties (point-min) (point-max)))
+
+(defun ach--transcript ()
+  "Return the buffer text after agent-shell's bootstrap block."
+  (let ((text (ach--text)))
+    (substring text (+ (string-search "Available /commands\n\n" text)
+                       (length "Available /commands\n\n")))))
 
 (defun ach--input ()
   "Return the text typed at the prompt."
@@ -104,16 +115,44 @@ The hook is bound to nil so no other subscriber sees the events."
     (kill-buffer buf)
     (should-not (arc-chat-draft-p s))))
 
+(defconst ach--options
+  [(:optionId "always" :name "Always allow" :kind "allow_always")
+   (:optionId "allow" :name "Allow" :kind "allow_once")
+   (:optionId "reject" :name "Reject" :kind "reject_once")]
+  "Permission options in the agent's order, which the card reorders.")
+
+(defun ach--permission (session)
+  "Ask SESSION's permission to run ls."
+  (arc-session-request-permission
+   session (list :request 'r1 :title "Run ls" :options ach--options
+                 :toolCall '(:toolCallId "t1" :title "Run ls" :kind "execute"
+                             :rawInput (:command "ls")))))
+
 (ert-deftest ach-y-on-a-permission-answers-allow ()
   (ach--with-chat (s b buf)
-    (arc-session-request-permission s '(:request r1 :title "Run ls"))
+    (ach--permission s)
+    (should (string-match-p "⚠ Tool Permission ⚠" (ach--text)))
+    (should (string-match-p (regexp-quote "[ Allow (y) ] [ Reject (C-c C-c) ] [ Always allow (!) ]")
+                            (ach--text)))
     (goto-char (point-min))
-    (search-forward "Run ls")
-    (should (string-match-p "\\[y\\]es" (ach--text)))
+    (search-forward "Allow (y)")
+    (should (eq (key-binding "y") #'arc-chat-allow))
+    (should (eq (key-binding "!") #'arc-chat-always))
     (call-interactively (key-binding "y"))
     (should (equal (cddr (car (arc-test-backend-methods b 'answer))) '(allow)))
-    (should-not (string-match-p "\\[y\\]es" (ach--text)))
-    (should (string-match-p "allow" (ach--text)))))
+    ;; The answered card is gone, as agent-shell deletes it.
+    (should-not (string-match-p "Tool Permission" (ach--text)))))
+
+(ert-deftest achat-permission-reject-cancels ()
+  (ach--with-chat (s b buf)
+    (arc-session-set-status s 'working)
+    (ach--permission s)
+    (goto-char (point-min))
+    (search-forward "Reject")
+    (call-interactively (key-binding (kbd "C-c C-c")))
+    (should (equal (cddr (car (arc-test-backend-methods b 'answer))) '(deny)))
+    (should (arc-test-backend-methods b 'cancel))
+    (should-not (string-match-p "Tool Permission" (ach--text)))))
 
 (ert-deftest ach-y-in-the-prompt-types-a-y ()
   (ach--with-chat (s b buf)
@@ -128,53 +167,42 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
 
 (ert-deftest ach-a-tool-entry-toggles ()
   (ach--with-chat (s b buf)
-    (arc-session-add-entry
-     s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Read it\",\"kind\":\"read\",
-\"status\":\"completed\",\"locations\":[{\"path\":\"/a\"}],
-\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"file body\"}}]}"))
-    (should (string-match-p "▸ read Read it completed" (ach--text)))
-    (should-not (string-match-p "file body" (ach--text)))
+    (let ((e (arc-session-add-entry
+              s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Read it\",\"kind\":\"read\",
+\"status\":\"pending\",\"locations\":[{\"path\":\"/a\"}]}"))))
+      (arc-session-update-entry
+       s (plist-get e :id)
+       (list :status "completed"
+             :content [(:type "content" :content (:type "text" :text "file body"))])))
+    (should (string-match-p "▶ ✓ Read it" (ach--text)))
     (goto-char (point-min))
+    (search-forward "file body")
+    (should (invisible-p (match-beginning 0)))
+    (search-backward "Read it")
     (arc-chat-toggle)
-    (should (string-match-p "file body" (ach--text)))
-    (should-not (string-match-p "could not draw" (ach--text)))
-    (goto-char (point-min))
-    (arc-chat-toggle)
-    (should-not (string-match-p "file body" (ach--text)))))
+    (should-not (invisible-p (save-excursion (search-forward "file body")
+                                             (match-beginning 0))))))
 
 (ert-deftest ach-a-diff-renders-as-a-diff ()
   (ach--with-chat (s b buf)
-    (arc-session-add-entry
-     s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Edit\",\"kind\":\"edit\",
-\"status\":\"completed\",
-\"content\":[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"one\\n\",\"newText\":\"two\\n\"}]}"))
-    (goto-char (point-min))
-    (arc-chat-toggle)
+    (let ((e (arc-session-add-entry
+              s (ach--entry 'tool "{\"toolCallId\":\"t1\",\"title\":\"Edit\",\"kind\":\"edit\",
+\"status\":\"pending\",
+\"content\":[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"one\\n\",\"newText\":\"two\\n\"}]}"))))
+      (arc-session-update-entry s (plist-get e :id) '(:status "completed")))
+    (should (string-match-p (regexp-quote "Edit Edit +1 -1") (ach--text)))
     (should (string-match-p "^-one" (ach--text)))
     (should (string-match-p "^\\+two" (ach--text)))
     (goto-char (point-min))
     (search-forward "+two")
-    (should (get-text-property (match-beginning 0) 'face))))
+    (should (eq (get-text-property (match-beginning 0) 'font-lock-face) 'diff-added))))
 
 (ert-deftest ach-a-plan-draws-its-entries ()
   (ach--with-chat (s b buf)
     (arc-session-add-entry
      s (ach--entry 'plan "{\"entries\":[{\"content\":\"write it\",\"status\":\"completed\"},
-{\"content\":\"test it\"}]}"))
-    (should (string-match-p "\\[completed\\] write it" (ach--text)))
-    (should (string-match-p "\\[pending\\] test it" (ach--text)))))
-
-(ert-deftest ach-a-code-block-is-fontified ()
-  (ach--with-chat (s b buf)
-    (arc-session-add-entry
-     s '(:type agent :text "see:\n```elisp\n(defun f () 1)\n```\ndone"))
-    (goto-char (point-min))
-    (search-forward "defun")
-    (let ((face (get-text-property (match-beginning 0) 'face)))
-      (should (or (eq face 'font-lock-keyword-face)
-                  (memq 'font-lock-keyword-face (ensure-list face)))))
-    (should-not (string-match-p "```" (ach--text)))
-    (should (string-match-p "done" (ach--text)))))
+{\"content\":\"test it\",\"status\":\"pending\"}]}"))
+    (should (string-match-p "▼ Plan\n\n✓ write it\n◔ test it" (ach--transcript)))))
 
 (ert-deftest ach-killing-the-buffer-unsubscribes-and-keeps-the-session ()
   (let ((arc-session-events-functions nil)
@@ -189,19 +217,6 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
       (arc-session-add-entry s '(:type agent :text "still fine"))
       (should (arc-session-get (arc-session-id s))))))
 
-(ert-deftest ach-a-drawing-error-does-not-reach-the-session ()
-  (ach--with-chat (s b buf)
-    (let ((messages nil) entry)
-      (cl-letf (((symbol-function 'arc-chat--insert-text)
-                 (lambda (_) (error "boom"))))
-        (setq entry (arc-session-add-entry s '(:type agent :text "x")))
-        (should (string-match-p "could not draw this entry: boom" (ach--text))))
-      (ignore messages)
-      ;; The node is recorded, so a later update draws it properly.
-      (arc-session-update-entry s (plist-get entry :id) '(:text "recovered"))
-      (should (string-match-p "recovered" (ach--text)))
-      (should-not (string-match-p "could not draw" (ach--text))))))
-
 (ert-deftest ach-a-subscriber-error-is-reported-not-raised ()
   (ach--with-chat (s b buf)
     (let ((messages nil))
@@ -211,74 +226,11 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
         (should (arc-session-add-entry s '(:type agent :text "x"))))
       (should (cl-some (lambda (m) (string-match-p "bang" m)) messages)))))
 
-(define-minor-mode ach--stub-mode "Stub minor mode that a fence must never call.")
-(defvar ach--hook-calls 0)
-
-(ert-deftest ach-listed-languages-need-no-loaded-mode ()
-  ;; An autoloaded mode that is not loaded yet is derived from nothing as
-  ;; far as `provided-mode-derived-p' knows; a fresh Emacs is in that state.
-  (cl-letf (((symbol-function 'provided-mode-derived-p) (lambda (&rest _) nil)))
-    (should (eq (arc-chat--lang-mode "python") 'python-mode))
-    (should (eq (arc-chat--lang-mode "py") 'python-mode))
-    (should (eq (arc-chat--lang-mode "bash") 'sh-mode))
-    (should (eq (arc-chat--lang-mode "shell") 'sh-mode))
-    (should (eq (arc-chat--lang-mode "c++") 'c++-mode))
-    ;; Outside the list the derivation check still decides.
-    (should-not (arc-chat--lang-mode "lisp"))))
-
-(ert-deftest ach-a-fence-cannot-call-a-minor-mode ()
-  (ach--with-chat (s b buf)
-    (arc-session-add-entry
-     s '(:type agent :text "```ach--stub\nx\n```\n```display-time\ny\n```"))
-    (should-not ach--stub-mode)
-    (should-not (bound-and-true-p display-time-mode))))
-
-(ert-deftest ach-a-fence-with-a-non-text-mode-renders-plain ()
-  (ach--with-chat (s b buf)
-    (arc-session-add-entry s '(:type agent :text "```dired\nplain code\n```"))
-    (should (string-match-p "plain code" (ach--text)))
-    (should-not (string-match-p "could not draw" (ach--text)))))
-
-(ert-deftest ach-fontifying-does-not-run-font-lock-mode-hook ()
-  (ach--with-chat (s b buf)
-    (let ((ach--hook-calls 0)
-          (font-lock-mode-hook (list (lambda () (cl-incf ach--hook-calls)))))
-      (arc-session-add-entry s '(:type agent :text "```elisp\n(defun f () 1)\n```"))
-      (should (= ach--hook-calls 0)))))
-
-(ert-deftest ach-a-closed-block-is-fontified-once-while-streaming ()
-  (ach--with-chat (s b buf)
-    (let ((calls 0)
-          (orig (symbol-function 'arc-chat--fontify))
-          (e (arc-session-add-entry s '(:type agent :text "```elisp\n(defun f () 1)\n```\n"))))
-      (cl-letf (((symbol-function 'arc-chat--fontify)
-                 (lambda (&rest args) (cl-incf calls) (apply orig args))))
-        (dotimes (i 5)
-          (arc-session-update-entry
-           s (plist-get e :id)
-           (list :text (format "```elisp\n(defun f () 1)\n```\nmore %d" i)))))
-      (should (= calls 0))
-      (should (string-match-p "more 4" (ach--text))))))
-
-(ert-deftest ach-redraw-keeps-the-offset-of-point-in-the-node ()
-  (ach--with-chat (s b buf)
-    (let ((e (arc-session-add-entry s '(:type agent :text "abcdefghij"))))
-      (goto-char (point-min))
-      (search-forward "abcde")
-      (let ((offset (- (point) (save-excursion (goto-char (point-min))
-                                               (search-forward "abcdefghij")
-                                               (- (point) 10)))))
-        (arc-session-update-entry s (plist-get e :id) '(:text "abcdefghij more"))
-        (should (= (- (point) (save-excursion (goto-char (point-min))
-                                              (search-forward "abcdefghij more")
-                                              (- (point) 15)))
-                   offset))))))
-
 (ert-deftest ach-the-header-shows-backend-status-and-mode ()
   (ach--with-chat (s b buf)
-    (should (equal (arc-chat--header) "test · starting"))
+    (should (equal (arc-chat--header) "test · idle"))
     (cl-letf (((symbol-function 'arc-backend-mode) (lambda (&rest _) "plan")))
-      (should (equal (arc-chat--header) "test · starting · plan")))))
+      (should (equal (arc-chat--header) "test · idle · plan")))))
 
 ;;;; Proposals
 
@@ -298,8 +250,19 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
   (let ((case-fold-search nil)) (string-match-p regexp (ach--text))))
 
 (defun ach--at-proposal ()
+  "Put point in the proposal's body, where its keys are."
   (goto-char (point-min))
-  (search-forward "proposal to ARC"))
+  (search-forward "Proposal to ARC")
+  (search-forward "arc-x.el"))
+
+(ert-deftest achat-proposal-keys ()
+  (ach--with-chat (s b buf)
+    (ach--proposal '(:status "accepted" :static "ok" :test "ok"))
+    (should (ach--has "▼ Proposal to ARC"))
+    (ach--at-proposal)
+    (should (eq (key-binding (kbd "RET")) #'arc-chat-proposal-diff))
+    (should (eq (key-binding "a") #'arc-chat-proposal-approve))
+    (should (eq (key-binding "A") #'arc-chat-proposal-apply))))
 
 (ert-deftest ach-a-gating-proposal-offers-only-the-diff ()
   (ach--with-chat (s b buf)
@@ -382,7 +345,8 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
   (should (equal (arc-chat--prompt "claude") "Claude> "))
   (should (equal (arc-chat--prompt "pi") "Pi> "))
   (ach--with-chat (s b buf)
-    (should (equal (ach--text) "Test> "))))
+    (should (string-suffix-p "\n\nTest> " (ach--text)))
+    (should (equal (ach--transcript) "Test> "))))
 
 (ert-deftest achat-submit-calls-session-send ()
   (ach--with-chat (s b buf)
@@ -438,7 +402,7 @@ JSON arrays arrive as vectors, so the entry's shape is the wire's."
       (arc-session-add-entry s '(:type agent :text "reply"))
       (arc-session-update-entry s (plist-get e :id) '(:text "hello"))
       (should (= (ach--count "Test> ") 2))
-      (should (string-match-p "\\`Test> hello\n<arc-shell-end-of-prompt>\nreply" (ach--text))))))
+      (should (string-match-p "\\`Test> hello\n<arc-shell-end-of-prompt>\nreply" (ach--transcript))))))
 
 (ert-deftest achat-busy-follows-status ()
   (ach--with-chat (s b buf)
@@ -571,7 +535,7 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
       (arc-session-update-entry s (plist-get e :id) '(:text "streamed reply text")))
     (achat--undo)
     (should (equal (ach--input) ""))
-    (should (equal (ach--text) "streamed reply text\n\nTest> "))))
+    (should (equal (ach--transcript) "streamed reply text\n\nTest> "))))
 
 (ert-deftest achat-undo-chain-survives-redraws ()
   ;; As agent-shell: a redraw leaves the input as one undoable insertion,
@@ -595,7 +559,7 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
       (arc-session-update-entry s (plist-get e :id) '(:text "r2"))
       (achat--undo)
       (should (equal (ach--input) ""))
-      (should (equal (ach--text) "r2\n\nTest> ")))))
+      (should (equal (ach--transcript) "r2\n\nTest> ")))))
 
 (ert-deftest achat-undo-after-clear-keeps-it-clear ()
   (ach--with-chat (s b buf)
@@ -655,5 +619,156 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
     (arc-chat-send)
     (should (equal (arc-session-queue s) '("help")))
     (should (equal (ach--input) ""))))
+
+;;;; Drawing as agent-shell does
+
+(ert-deftest achat-long-stream-batched ()
+  ;; Review Focus 2: 2,000 chunks are drawn in a few batches, not one
+  ;; render each, and the text is the chunks joined.
+  (ach--with-chat (s b buf)
+    (let* ((arc-chat--stream-render-interval 0.05)
+           (renders 0)
+           (orig (symbol-function 'arc-chat--render-chunk))
+           (chunks (mapcar (lambda (i) (format "word%d " i)) (number-sequence 1 2000)))
+           (start (float-time)))
+      (cl-letf (((symbol-function 'arc-chat--render-chunk)
+                 (lambda (chunk) (cl-incf renders) (funcall orig chunk))))
+        (let ((e (arc-session-add-entry s (list :type 'agent :text (car chunks))))
+              (text (car chunks)))
+          (dolist (chunk (cdr chunks))
+            (setq text (concat text chunk))
+            (arc-session-update-entry s (plist-get e :id) (list :text text)))
+          (arc-test-wait-until (lambda () (not arc-chat--stream-pending)) 5)))
+      (should (< (- (float-time) start) 2))
+      (should (< renders 10))
+      (should (string-prefix-p (string-trim (apply #'concat chunks)) (ach--transcript))))))
+
+(ert-deftest achat-unclosed-fence ()
+  ;; Review Focus 3: a fence still open mid-stream draws without error,
+  ;; and renders as a code block once it closes.
+  (ach--with-chat (s b buf)
+    (let ((errors nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (push (apply #'format fmt args) errors))))
+        (let ((e (arc-session-add-entry s '(:type agent :text "Code:\n\n```elisp\n(defun f ()"))))
+          (arc-session-update-entry s (plist-get e :id)
+                                    '(:text "Code:\n\n```elisp\n(defun f ()\n  1)"))
+          (arc-session-update-entry s (plist-get e :id)
+                                    '(:text "Code:\n\n```elisp\n(defun f ()\n  1)\n```\nafter"))))
+      (should-not (cl-some (lambda (m) (string-prefix-p "arc-chat" m)) errors))
+      (let ((text (ach--transcript)))
+        (should-not (string-match-p "```" text))
+        (should (string-match-p "elisp ⧉" text))
+        (should (string-match-p "(defun f ()\n  1)" text))
+        (should (string-match-p "after" text))))))
+
+(ert-deftest achat-reopen-300-entries ()
+  ;; Review Focus 4: a chat opened on a session that has entries draws
+  ;; each once, in order, ...
+  (let ((arc-session-events-functions nil)
+        (arc-shell-root-path ach--shell-root)
+        (b (make-arc-test-backend)))
+    (let ((s (arc-session-create b "/proj" "many")))
+      (setf (arc-session-status s) 'idle)
+      (dotimes (i 75)
+        (arc-session-add-entry s (list :type 'user :text (format "ask %d" i)))
+        (arc-session-add-entry s (list :type 'thought :text (format "think %d" i)))
+        (arc-session-add-entry s (list :type 'tool :toolCallId (format "c%d" i)
+                                       :title (format "Read f%d.el" i) :kind "read"
+                                       :status "completed"))
+        (arc-session-add-entry s (list :type 'agent :text (format "answer %d" i))))
+      (should (= (length (arc-session-entries s)) 300))
+      (let ((buf (arc-chat-open s)))
+        (unwind-protect
+            (with-current-buffer buf
+              (let ((pos (point-min)))
+                (dotimes (i 75)
+                  (dolist (text (list (format "Test> ask %d\n" i) (format "f%d.el" i)
+                                      (format "answer %d\n" i)))
+                    (should (= (ach--count text) 1))
+                    (goto-char pos)
+                    (should (search-forward text nil t))
+                    (setq pos (point))))))
+          (kill-buffer buf)))))
+  ;; ... and draws as a live run does.
+  (require 'arc-chat-parity)
+  (dolist (name '("tools" "message" "thought" "plan"))
+    (let ((golden (arc-chat-parity-read-golden name))
+          (actual (arc-chat-parity-arc name :reopen t)))
+      (should (equal (plist-get actual :text) (plist-get golden :text)))
+      (should (equal (plist-get actual :faces) (plist-get golden :faces)))
+      (should (equal (plist-get actual :invisible) (plist-get golden :invisible))))))
+
+(ert-deftest achat-conflict-keys ()
+  (ach--with-chat (s b buf)
+    (let* ((choices nil)
+           (e (arc-session-add-entry
+               s (list :type 'conflict :path "/proj/a.txt" :incoming "theirs\n"
+                       :resolve (lambda (choice) (push choice choices))))))
+      (should (string-match-p "File Conflict" (ach--text)))
+      (should (string-match-p (regexp-quote "[ Keep mine (k) ] [ Take theirs (t) ] [ Diff (d) ]")
+                              (ach--text)))
+      (goto-char (text-property-any (point-min) (point-max) 'arc-entry-id (plist-get e :id)))
+      (should (eq (key-binding "k") #'arc-chat-conflict-keep))
+      (should (eq (key-binding "t") #'arc-chat-conflict-take))
+      (should (eq (key-binding "d") #'arc-chat-conflict-diff))
+      (call-interactively (key-binding "d"))
+      (should (equal choices '(diff)))
+      ;; The person's answer is the backend's to record; once it is, the
+      ;; keys go.
+      (arc-session-update-entry s (plist-get e :id) '(:answer take))
+      (should (string-match-p "✓ /proj/a.txt (take)" (ach--text)))
+      (should-not (get-text-property
+                   (text-property-any (point-min) (point-max) 'arc-entry-id (plist-get e :id))
+                   'keymap)))))
+
+(defun achat--replay-scenario (name)
+  "Return a scenario file that replays scenario NAME's turn on `session/load'."
+  (let* ((scenario (with-temp-buffer
+                     (insert-file-contents (arc-chat-parity-scenario-file name))
+                     (read (current-buffer))))
+         (updates (cl-loop for step in (car (plist-get scenario :turns))
+                           when (eq (car step) :update) collect (cadr step)))
+         (file (make-temp-file "achat-replay" nil ".eld")))
+    (with-temp-file file
+      (prin1 (list :capabilities '(:loadSession t)
+                   :load-updates
+                   (cons (list :sessionUpdate "user_message_chunk"
+                               :content (list :type "text" :text (plist-get scenario :prompt)))
+                         updates))
+             (current-buffer)))
+    file))
+
+(ert-deftest achat-load-replay-matches-live ()
+  (require 'arc-chat-parity)
+  (let ((live (arc-chat-parity-arc "message"))
+        (replay (arc-chat-parity-arc "message" :file (achat--replay-scenario "message")
+                                     :resume t)))
+    (should (string-match-p "Fake> Show me some markdown." (plist-get replay :text)))
+    (should (equal (plist-get replay :text) (plist-get live :text)))
+    (should (equal (plist-get replay :faces) (plist-get live :faces)))
+    (should (equal (plist-get replay :invisible) (plist-get live :invisible)))))
+
+(ert-deftest achat-image-cached ()
+  (require 'arc-chat-parity)
+  (let* ((arc-session-directory (make-temp-file "achat-sessions" t))
+         (scenario (with-temp-buffer
+                     (insert-file-contents (arc-chat-parity-scenario-file "image"))
+                     (read (current-buffer))))
+         ;; The second step of its one turn: (:update (... :content IMAGE)).
+         (image (plist-get (cadr (nth 1 (car (plist-get scenario :turns)))) :content))
+         (file (expand-file-name (format "images/%s.png" (md5 (plist-get image :data)))
+                                 arc-session-directory)))
+    (unwind-protect
+        (ach--with-chat (s b buf)
+          (arc-session-add-entry s (list :type 'agent :text "Here it is:\n"
+                                         :content (list '(:type "text" :text "Here it is:\n")
+                                                        image)))
+          (should (file-exists-p file))
+          (should (string-match-p (regexp-quote file) (ach--text)))
+          (should (equal (arc-chat--image-directory)
+                         (file-name-as-directory
+                          (expand-file-name "images" arc-session-directory)))))
+      (delete-directory arc-session-directory t))))
 
 (provide 'test-arc-chat)

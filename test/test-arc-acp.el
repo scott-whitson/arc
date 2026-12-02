@@ -219,7 +219,7 @@ SECOND is that option's kind, or t for `reject_once'."
          (e (arc-session-last-entry s 'plan)))
     (should (equal (plist-get (aref (plist-get e :entries) 0) :content) "a"))))
 
-(ert-deftest aac-commands-and-mode-go-to-the-state ()
+(ert-deftest aac-commands-and-mode-are-kept ()
   (aac--with-session (s `(:turns ((,(aac--update "available_commands_update"
                                                  :availableCommands [(:name "x")])
                                    ,(aac--update "current_mode_update"
@@ -228,9 +228,7 @@ SECOND is that option's kind, or t for `reject_once'."
     (aac--prompt s)
     (aac--wait-status s 'working)
     (aac--wait-status s 'idle)
-    (should (equal (plist-get (arc-session-state s) :commands)
-                   '(:sessionUpdate "available_commands_update"
-                                    :availableCommands [(:name "x")])))
+    (should (equal (arc-session-commands s) [(:name "x")]))
     (should (equal (arc-backend-mode (arc-session-backend s) s) "plan"))))
 
 (ert-deftest aac-a-mode-update-runs-info-changed-and-does-not-save ()
