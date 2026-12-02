@@ -21,8 +21,8 @@
 
 (ert-deftest anb-the-answer-buffer-is-gone ()
   "arc-ui.el owned every part of the prose-answer surface."
-  (should-not (featurep 'arc-ui))
-  (should-not (file-exists-p (expand-file-name "arc-ui.el" anb-root)))
+  ;; arc-ui.el is back as a copy of agent-shell's fragment UI; the answer
+  ;; buffer's symbols below stay gone.
   (dolist (symbol '(arc-answer-mode arc-answer-mode-map arc-ui-buffer
                     arc-ui-begin-answer arc-ui-stream-answer
                     arc-ui-render-sources arc-ui-follow-citation
@@ -101,7 +101,7 @@ obsolete compatibility alias.  Everything else must describe retrieval, not
 the old answer buffer or its status header."
   (let ((stale '("arc-ask" "arc-chat-provider" "arc-chat-models"
                  "arc-answer-mode" "arc-rerank-llm"
-                 "arc-answer.el" "arc-ui.el" "answer buffer" "answer-buffer"
+                 "arc-answer.el" "answer buffer" "answer-buffer"
                  "header line" "header-line" "arc-ui-header-line"))
         (files (append (directory-files anb-root t "\\`arc.*\\.el\\'")
                        (list (expand-file-name "README.org" anb-root))))
@@ -126,9 +126,12 @@ the old answer buffer or its status header."
           (when (equal (file-name-nondirectory file) "arc-scope.el")
             (setq text (replace-regexp-in-string
                         "arc-ask-normalize-scope" "" text t t)))
-          ;; The session buffer's own header line has nothing to do with the
+          ;; The session buffer's own header line (and the copied display
+          ;; libraries') has nothing to do with the
           ;; deleted answer buffer's status header.
-          (when (equal (file-name-nondirectory file) "arc-chat.el")
+          (when (member (file-name-nondirectory file)
+                        '("arc-chat.el" "arc-ui.el" "arc-markdown.el"
+                          "arc-faces.el" "arc-styles.el" "arc-shell.el"))
             (setq text (replace-regexp-in-string
                         "header[- ]line" "" text t t)))
           (dolist (name stale)
