@@ -26,7 +26,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
    Verdict: pass / fail / note:
 
-4. Start an ARC Claude session in the same project. From the same `notes.txt` buffer run `M-x arc-session-new-claude`. With `C-u` it asks for a directory instead; this step uses no prefix.
+4. Start an ARC Claude session in the same project. From the same `notes.txt` buffer run `C-u M-x arc-session-new`, choose `claude · default` (or a cached `claude · <model>`), and accept the offered directory. `M-x arc-session-new` without `C-u` starts at once with the agent and model used last, so use it here only when that was Claude.
 
    Expected: a second chat buffer opens for `/tmp/arc-look-scratch/`. Put the two buffers side by side in two windows.
 
@@ -114,15 +114,15 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
     Verdict: pass / fail / note:
 
-18. Repeat with pi on rafik. Whistle has no `pi-bolt`, so steps 18, 20 and 21 run on rafik only, and step 19 runs on whistle. Start agent-shell's pi with `C-c p` and ARC's pi with `M-x arc-session-new-pi`, both from `notes.txt`. Then repeat steps 5 to 9 and 12 to 15 with the step 7 prompt.
+18. Repeat with pi on rafik. Whistle has no `pi-bolt`, so steps 18, 20 and 21 run on rafik only, and step 19 runs on whistle. Start agent-shell's pi with `C-c p` and ARC's pi with `C-u M-x arc-session-new`, choosing `pi · default`, both from `notes.txt`. Then repeat steps 5 to 9 and 12 to 15 with the step 7 prompt.
 
     Expected: both start and behave as the claude pair did. The busy prompt reads `Pi|> ` instead of `Claude|> `. Pi may skip permission prompts; record that and skip steps 10 and 11 for pi.
 
     Verdict: pass / fail / note:
 
-19. On whistle, run `M-x arc-session-new-pi`.
+19. On whistle, run `C-u M-x arc-session-new`, look at the choices, and quit with `C-g`. Then run `M-: (arc-session-new nil "pi")`.
 
-    Expected: it refuses at once with ``Cannot start pi: `pi-bolt' is not on PATH (see `arc-session-backends')`` and starts no session.
+    Expected: the picker offers no `pi` entry. The `M-:` call refuses at once with ``Cannot start pi: `pi-bolt' is not on PATH (see `arc-session-backends')`` and starts no session.
 
     Verdict: pass / fail / note:
 
@@ -146,7 +146,7 @@ If a step fails, record the step number, the text of any error in `*Messages*`, 
 
 ## Switching over
 
-When every verdict above is pass, follow `~/projects/arc/.private-history/chat-switch/APPLY.md` from the top. It moves `C-c C-'`, `C-c p` and `s-S-<return>` to `arc-session-new-claude` and `arc-session-new-pi`, and turns on `arc-chat-permission-mode`. If any verdict is fail, do not apply it; send the step numbers back.
+When every verdict above is pass, follow `~/projects/arc/.private-history/chat-switch/APPLY.md` from the top. It moves `C-c C-'`, `C-c p` and `s-S-<return>` to `arc-session-new`, so all three start a session with the agent and model used last and `C-u` opens the picker, and turns on `arc-chat-permission-mode`. If any verdict is fail, do not apply it; send the step numbers back.
 
 ## What this test does not cover
 

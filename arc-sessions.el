@@ -9,9 +9,10 @@
 ;;
 ;; A backend is chosen by name.  `arc-session-backends' maps a name to a
 ;; command, and this file is the one place that turns the pair into an
-;; `arc-acp-backend'.  A project can pin its backend in
-;; `arc-session-project-backends'; a prefix argument overrides both and
-;; asks.
+;; `arc-acp-backend'.  A plain `arc-session-new' asks nothing: it repeats
+;; the agent and model used last, and before any uses the project's backend
+;; (`arc-session-project-backends', else `arc-session-default-backend').
+;; A prefix argument picks an agent and model, then a directory.
 ;;
 ;; `arc-sessions' shows a side pane of every session, grouped by project.
 ;; The pane is a view: it reads sessions through `arc-session-all' and
@@ -46,7 +47,8 @@ else `arc-session-default-backend'."
         arc-session-default-backend)))
 
 (defun arc-session--choose-backend (project ask)
-  "Return a backend name for PROJECT, asking when ASK is non-nil."
+  "Return a backend name for PROJECT, asking when ASK is non-nil.
+`arc-self-new' uses it; `arc-session-new' picks an agent and model."
   (if ask
       (completing-read "Backend: " arc-session-backends nil t nil nil
                        (arc-session-backend-for project))
@@ -55,10 +57,11 @@ else `arc-session-default-backend'."
 ;; The pane buffer's `default-directory' is that of whichever buffer first
 ;; made the pane, so it says nothing about where the person is working.
 (defun arc-session--project-to-offer ()
-  "Return the project for a new session, or read one from the minibuffer.
+  "Return the project directory a new session starts in.
 In the sessions pane that is the project of the row at point (a heading's
 directory, or a session's project), else of the buffer in the selected
-non-side window.  Elsewhere it is the current buffer's project."
+non-side window.  Elsewhere it is the current buffer's.  The project is
+the directory's project root, else the directory itself."
   (let* ((in-pane (derived-mode-p 'arc-sessions-mode))
          (row (and in-pane (tabulated-list-get-id)))
          (row-project (cond ((arc-session-p row) (arc-session-project row))
@@ -66,74 +69,176 @@ non-side window.  Elsewhere it is the current buffer's project."
          (window (and in-pane
                       (cl-find-if-not (lambda (w) (window-parameter w 'window-side))
                                       (window-list nil 'no-minibuffer))))
-         (dir (cond (row-project)
-                    (window (buffer-local-value 'default-directory
-                                                (window-buffer window)))
-                    (t default-directory))))
-    (or (and (not row-project)
-             (let ((default-directory dir))
-               (when-let* ((current (project-current)))
-                 (project-root current))))
-        (read-directory-name "Project: " dir))))
+         (dir (if window
+                  (buffer-local-value 'default-directory (window-buffer window))
+                default-directory)))
+    (or row-project (arc-session--project-of dir))))
+
+(defun arc-session--project-of (dir)
+  "Return DIR's project root, else DIR, as an absolute directory name."
+  (arc-session--root (let ((default-directory (arc-session--root dir)))
+                       (if-let* ((current (project-current)))
+                           (project-root current)
+                         default-directory))))
+
+;;;; Agents and their models
+;;
+;; An agent names its models only once a session of it has started, so
+;; every session that reports them adds them to a cache, which the C-u
+;; picker offers.  The cache also holds the agent and model used last, which
+;; a plain `arc-session-new' repeats.  It is one plist in
+;; `arc-session--agents-file':
+;;
+;;   (:models ((AGENT MODEL ...) ...) :last (AGENT . MODEL-OR-NIL))
+
+(defvar arc-session--agents nil
+  "The agent cache, as `arc-session--agents-file' holds it.")
+
+(defvar arc-session--agents-loaded nil
+  "Non-nil once `arc-session--agents' has been read from its file.")
+
+(defvar arc-session--started (make-hash-table :test #'eq :weakness 'key)
+  "Sessions `arc-session-new' started, each to the model it last had.
+Only these set the last-used agent: crew and resumed sessions do not.")
+
+(defun arc-session--agents-file ()
+  "Return the agent cache's file.
+It is dotted, so the indexer of `arc-session-directory' skips it."
+  (expand-file-name ".agents.eld" arc-session-directory))
+
+(defun arc-session--agents ()
+  "Return the agent cache, reading its file the first time.
+A missing or unreadable file is an empty cache."
+  (unless arc-session--agents-loaded
+    (setq arc-session--agents
+          (ignore-errors
+            (with-temp-buffer
+              (insert-file-contents (arc-session--agents-file))
+              (read (current-buffer))))
+          arc-session--agents-loaded t))
+  arc-session--agents)
+
+(defun arc-session--agents-put (key value)
+  "Set KEY of the agent cache to VALUE, and write the file when it changed.
+The file is written to a temporary file and renamed over, so a crash
+never leaves half of one."
+  (let ((agents (arc-session--agents)))
+    (unless (equal (plist-get agents key) value)
+      (setq arc-session--agents (plist-put (copy-sequence agents) key value))
+      (make-directory arc-session-directory t)
+      (let ((tmp (make-temp-file (expand-file-name ".agents-" arc-session-directory)
+                                 nil ".tmp"))
+            (print-length nil) (print-level nil))
+        (condition-case err
+            (progn (with-temp-file tmp
+                     (prin1 arc-session--agents (current-buffer)))
+                   (rename-file tmp (arc-session--agents-file) t))
+          (error (ignore-errors (delete-file tmp)) (signal (car err) (cdr err))))))))
+
+(defun arc-session--model-values (session)
+  "Return the model ids SESSION's agent offers, from its model option.
+An agent without one may send the legacy `models' object instead."
+  (delq nil
+        (if-let* ((option (arc-acp--model-option (arc-session-config-options session))))
+            (seq-mapcat (lambda (entry)
+                          (if (plist-get entry :group)
+                              (mapcar (lambda (v) (plist-get v :value))
+                                      (plist-get entry :options))
+                            (list (plist-get entry :value))))
+                        (plist-get option :options))
+          (mapcar (lambda (m) (plist-get m :modelId))
+                  (plist-get (arc-session-models session) :availableModels)))))
+
+(defun arc-session--note-agent (session event _entry)
+  "Cache the models SESSION's agent offers, on its `info-changed' EVENT.
+When `arc-session-new' started SESSION and its model changed, that agent
+and model become the last used."
+  (when (eq event 'info-changed)
+    (with-demoted-errors "arc-session: agent cache: %S"
+      (let ((name (arc-backend-name (arc-session-backend session)))
+            (models (arc-session--model-values session))
+            (model (arc-session-model session)))
+        (when models
+          (let ((cache (plist-get (arc-session--agents) :models)))
+            (unless (equal (cdr (assoc name cache)) models)
+              (arc-session--agents-put
+               :models (cons (cons name models)
+                             (cl-remove name cache :key #'car :test #'equal))))))
+        (let ((seen (gethash session arc-session--started :absent)))
+          (unless (or (eq seen :absent) (equal seen model))
+            (puthash session model arc-session--started)
+            (arc-session--agents-put :last (cons name model))))))))
+
+(add-hook 'arc-session-events-functions #'arc-session--note-agent)
+
+(defun arc-session--installed-p (name)
+  "Return non-nil when agent NAME is configured and its program is on PATH."
+  (let ((program (cadr (assoc name arc-session-backends))))
+    (and program (executable-find program))))
+
+(defun arc-session--pick-agent ()
+  "Read an agent and model, and return (NAME . MODEL), MODEL nil for default.
+The choices are every installed agent's default and its cached models."
+  (let* ((cache (plist-get (arc-session--agents) :models))
+         (choices
+          (cl-loop for (name) in arc-session-backends
+                   when (arc-session--installed-p name)
+                   collect (cons (format "%s · default" name) (cons name nil))
+                   and append (mapcar (lambda (model)
+                                        (cons (format "%s · %s" name model)
+                                              (cons name model)))
+                                      (cdr (assoc name cache)))))
+         (last (plist-get (arc-session--agents) :last))
+         (default (car (rassoc last choices))))
+    (unless choices
+      (user-error "No agent in `arc-session-backends' is on PATH"))
+    (cdr (assoc (completing-read "Agent: " choices nil t nil nil default)
+                choices))))
 
 ;;;###autoload
-(defun arc-session-new (&optional ask-backend backend project)
-  "Start an agent session in a project and show its chat buffer.
-The project is PROJECT, else the current one, else a directory read from
-the minibuffer.  With prefix argument ASK-BACKEND, choose the backend
-instead of using the project's.  BACKEND, a name in
-`arc-session-backends', overrides both; given it, the session takes the
-project's directory name as its title without asking.  Return the chat
-buffer."
+(defun arc-session-new (&optional pick backend project model)
+  "Start an agent session and show its chat buffer.
+It starts at once, in the current project, with the agent and model
+used last; before any, with the project's backend (see
+`arc-session-backend-for') and that agent's default model.
+With prefix argument PICK, choose an agent and model, then a directory.
+BACKEND, a name in `arc-session-backends', with MODEL, a model id or nil
+for the agent's default, and PROJECT, a directory, override the choices.
+The title is the project's directory name until the agent names the
+session.  Return the chat buffer."
   (interactive "P")
-  (let* ((project (or project (arc-session--project-to-offer)))
+  (let* ((choice (cond (backend (cons backend model))
+                       (pick (arc-session--pick-agent))))
+         (project (cond (project)
+                        (pick (arc-session--project-of
+                               (read-directory-name
+                                (format "Start %s in: " (car choice))
+                                (arc-session--project-to-offer) nil t)))
+                        (t (arc-session--project-to-offer))))
          (_ (unless (file-directory-p project)
               (user-error "No such project directory: %s" project)))
-         (default-title (file-name-nondirectory
-                         (directory-file-name (expand-file-name project))))
-         (title (if backend default-title (read-string "Title: " default-title)))
-         (backend (arc-session-make-backend
-                   (or backend (arc-session--choose-backend project ask-backend))))
-         (session (arc-session-create backend project title)))
+         (last (plist-get (arc-session--agents) :last))
+         (choice (or choice
+                     (and (arc-session--installed-p (car last)) last)
+                     (list (arc-session-backend-for project))))
+         (name (car choice))
+         (backend (arc-session-make-backend name))
+         (_ (unless (arc-session--installed-p name)
+              (user-error "Cannot start %s: `%s' is not on PATH (see `arc-session-backends')"
+                          name (cadr (assoc name arc-session-backends)))))
+         (session (arc-session-create
+                   backend project
+                   (file-name-nondirectory
+                    (directory-file-name (expand-file-name project))))))
+    (setf (arc-session-model session) (cdr choice))
+    (puthash session (cdr choice) arc-session--started)
+    (arc-session--agents-put :last choice)
     (arc-backend-start backend session)
     (let ((buffer (arc-chat-open session)))
       (pop-to-buffer buffer)
       buffer)))
 
 (setq arc-session-backend-resolver #'arc-session-make-backend)
-
-;; The one-key commands work like agent-shell's: the session starts in the
-;; current project's root, else in `default-directory', with no questions;
-;; C-u asks for a directory first.
-(defun arc-session--new-with (name elsewhere)
-  "Start a session on backend NAME, asking for a directory when ELSEWHERE.
-Refuse before asking anything when NAME's program is not installed, so a
-host without it gets an error and no broken session."
-  (let ((program (cadr (assoc name arc-session-backends))))
-    (unless (and program (executable-find program))
-      (user-error "Cannot start %s: `%s' is not on PATH (see `arc-session-backends')"
-                  name program)))
-  (let ((default-directory
-         (file-name-as-directory
-          (expand-file-name
-           (if elsewhere
-               (read-directory-name (format "Start %s in: " name) nil nil t)
-             default-directory)))))
-    (arc-session-new nil name (if-let* ((current (project-current)))
-                                  (project-root current)
-                                default-directory))))
-
-;;;###autoload
-(defun arc-session-new-claude (&optional elsewhere)
-  "Start a Claude session here; with prefix argument ELSEWHERE, ask where."
-  (interactive "P")
-  (arc-session--new-with "claude" elsewhere))
-
-;;;###autoload
-(defun arc-session-new-pi (&optional elsewhere)
-  "Start a pi session here; with prefix argument ELSEWHERE, ask where."
-  (interactive "P")
-  (arc-session--new-with "pi" elsewhere))
 
 ;;;; The sessions pane
 

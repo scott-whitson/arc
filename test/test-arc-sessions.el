@@ -40,101 +40,154 @@
                                     (should-error (arc-session-make-backend "nope")
                                                   :type 'user-error))))))
 
-(ert-deftest asn-new-starts-the-session-and-opens-its-buffer ()
-  (let* ((scenario (make-temp-file "asn-scenario"))
-         (log (make-temp-file "asn-log"))
-         (dir (file-name-as-directory (make-temp-file "asn-proj" t)))
-         (arc-session-backends
-          (list (cons "fake" (arc-test-fake-agent scenario log))))
-         (arc-session-default-backend "fake")
-         (arc-session-project-backends nil)
-         (arc-session-events-functions nil)
-         (default-directory dir)
-         session buf)
-    (with-temp-file scenario (prin1 '(:turns nil) (current-buffer)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
-                  ((symbol-function 'read-directory-name) (lambda (&rest _) dir))
-                  ((symbol-function 'read-string)
-                   (lambda (_prompt default &rest _) default))
-                  ((symbol-function 'pop-to-buffer) #'set-buffer))
-          (setq buf (arc-session-new))
-          (setq session (car (arc-session-all)))
-          (should (eq buf (arc-chat-buffer session)))
-          (should (equal (arc-session-project session) dir))
-          (should (equal (arc-session-title session)
-                         (file-name-nondirectory (directory-file-name dir))))
-          (should (equal (arc-backend-name (arc-session-backend session)) "fake"))
-          (arc-test-wait-until (lambda () (eq (arc-session-status session) 'idle))))
-      (when session
-        (when-let* ((p (plist-get (arc-session-state session) :process)))
-          (set-process-sentinel p #'ignore)
-          (delete-process p)))
-      (when (buffer-live-p buf) (kill-buffer buf))
-      (delete-directory dir t))))
+(defconst asess-models
+  '(:sessionId "fake-1"
+    :configOptions [(:id "model" :category "model" :currentValue "opus"
+                     :options [(:value "opus" :name "Opus")
+                               (:group "more" :name "More"
+                                :options [(:value "sonnet" :name "Sonnet")])])])
+  "A session/new result that reports two models, one inside a group.")
 
-;; The one-key commands bind the backend, so they start without asking
-;; for a title; with C-u they ask where to start instead.
-(defun asess-run-new (command &optional prefix)
-  "Call COMMAND on the fake agent as `claude' and `pi' from a project-less dir.
-PREFIX is the prefix argument.  Return (SESSION ASKED-DIR), where
-ASKED-DIR is the prompt `read-directory-name' was called with, if any."
-  (let* ((scenario (make-temp-file "asess-scenario"))
-         (dir (file-name-as-directory (make-temp-file "asess-proj" t)))
-         (fake (arc-test-fake-agent scenario (make-temp-file "asess-log")))
-         (arc-session--registry (make-hash-table :test #'equal))
-         (arc-session-backends (list (cons "claude" fake) (cons "pi" fake)))
-         (arc-session-project-backends nil)
-         (arc-session-events-functions nil)
-         (default-directory temporary-file-directory)
-         asked session buf)
-    (with-temp-file scenario (prin1 '(:turns nil) (current-buffer)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
-                  ((symbol-function 'read-directory-name)
-                   (lambda (prompt &rest _) (setq asked prompt) dir))
-                  ((symbol-function 'read-string)
-                   (lambda (&rest _) (error "Asked for a title")))
-                  ((symbol-function 'pop-to-buffer) #'set-buffer))
-          (let ((current-prefix-arg prefix))
-            (setq buf (call-interactively command)))
-          (setq session (car (arc-session-all)))
-          (should (eq buf (arc-chat-buffer session)))
-          (list (list (arc-session-project session)
-                      (arc-session-title session)
-                      (arc-backend-name (arc-session-backend session)))
-                asked))
-      (when session
-        (when-let* ((p (plist-get (arc-session-state session) :process)))
-          (set-process-sentinel p #'ignore)
-          (delete-process p)))
-      (when (buffer-live-p buf) (kill-buffer buf))
-      (delete-directory dir t))))
+(defvar asess-sessions nil "Sessions started by the running test.")
 
-(ert-deftest asess-new-claude-no-title-prompt ()
-  (pcase-let ((`((,project ,title ,backend) ,asked)
-               (asess-run-new #'arc-session-new-claude)))
-    (should (equal project (file-name-as-directory temporary-file-directory)))
-    (should (equal title (file-name-nondirectory
-                          (directory-file-name temporary-file-directory))))
-    (should (equal backend "claude"))
-    (should-not asked)))
+(defmacro asess-with-agents (backends &rest body)
+  "Run BODY with fake agents BACKENDS, an alist of name to t or a program.
+A name mapped to t runs the fake agent; a string names a missing program.
+Sessions start in a fresh project-less directory, `asess-dir', and the
+agent cache lives in a fresh `arc-session-directory'.  Any title,
+completion or directory prompt fails the test unless BODY rebinds it."
+  (declare (indent 1))
+  `(let* ((scenario (make-temp-file "asess-scenario"))
+          (fake (arc-test-fake-agent scenario (make-temp-file "asess-log")))
+          (asess-dir (file-name-as-directory (make-temp-file "asess-proj" t)))
+          (arc-session-directory (make-temp-file "asess-sessions" t))
+          (arc-session--agents nil)
+          (arc-session--agents-loaded nil)
+          (arc-session--registry (make-hash-table :test #'equal))
+          (arc-session-backends
+           (mapcar (lambda (cell)
+                     (if (eq (cdr cell) t) (cons (car cell) fake)
+                       (list (car cell) (cdr cell))))
+                   ,backends))
+          (arc-session-default-backend "claude")
+          (arc-session-project-backends nil)
+          (arc-session-events-functions (list #'arc-session--note-agent))
+          (default-directory asess-dir)
+          (asess-sessions nil))
+     (with-temp-file scenario
+       (prin1 (list :turns nil :new-result asess-models) (current-buffer)))
+     (unwind-protect
+         (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                   ((symbol-function 'read-string)
+                    (lambda (&rest _) (error "Asked for a title")))
+                   ((symbol-function 'completing-read)
+                    (lambda (&rest _) (error "Asked to complete")))
+                   ((symbol-function 'read-directory-name)
+                    (lambda (&rest _) (error "Asked for a directory")))
+                   ((symbol-function 'pop-to-buffer) #'set-buffer))
+           ,@body)
+       (dolist (s asess-sessions)
+         (when-let* ((p (plist-get (arc-session-state s) :process)))
+           (set-process-sentinel p #'ignore)
+           (delete-process p))
+         (when-let* ((b (arc-chat-buffer s))) (kill-buffer b)))
+       (delete-directory asess-dir t)
+       (delete-directory arc-session-directory t))))
 
-(ert-deftest asess-new-c-u-asks-directory ()
-  (pcase-let ((`((,project ,_title ,backend) ,asked)
-               (asess-run-new #'arc-session-new-pi '(4))))
-    (should (string-prefix-p (file-name-as-directory temporary-file-directory)
-                             project))
-    (should (string-match-p "asess-proj" project))
-    (should (equal backend "pi"))
-    (should (equal asked "Start pi in: "))))
+(defun asess-start (&rest args)
+  "Call `arc-session-new' with ARGS interactively, wait until idle.
+ARGS is the prefix argument, or nothing.  Return the new session."
+  (let ((current-prefix-arg (car args)))
+    (call-interactively #'arc-session-new))
+  (let ((session (car (sort (seq-difference (arc-session-all) asess-sessions)
+                            (lambda (a b) (> (arc-session-created a)
+                                             (arc-session-created b)))))))
+    (push session asess-sessions)
+    (arc-test-wait-until (lambda () (eq (arc-session-status session) 'idle)))
+    session))
 
-(ert-deftest asess-new-pi-without-its-program-is-refused ()
-  (let ((arc-session--registry (make-hash-table :test #'equal))
-        (arc-session-backends '(("pi" "asess-no-such-program" "--acp"))))
-    (should (string-match-p "asess-no-such-program"
+(defun asess-agent-model (session)
+  (list (arc-backend-name (arc-session-backend session)) (arc-session-model session)))
+
+(defun asess-restart ()
+  "Forget the agent cache in memory, as a new Emacs would."
+  (setq arc-session--agents nil arc-session--agents-loaded nil))
+
+(ert-deftest asess-plain-call-asks-nothing ()
+  (asess-with-agents '(("claude" . t) ("pi" . t))
+    (let ((session (asess-start)))
+      (should (equal (asess-agent-model session) '("claude" "opus")))
+      (should (equal (arc-session-project session) asess-dir))
+      (should (equal (arc-session-title session)
+                     (file-name-nondirectory (directory-file-name asess-dir)))))))
+
+(ert-deftest asess-plain-call-respects-the-project-backend ()
+  (asess-with-agents '(("claude" . t) ("pi" . t))
+    (let ((arc-session-project-backends (list (cons asess-dir "pi"))))
+      (should (equal (car (asess-agent-model (asess-start))) "pi")))))
+
+(ert-deftest asess-models-are-cached-and-last-used-survives-restart ()
+  (asess-with-agents '(("claude" . t) ("pi" . t))
+    (let (picked)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq picked (all-completions "" collection))
+                   "pi · default"))
+                ((symbol-function 'read-directory-name)
+                 (lambda (_prompt dir &rest _) dir)))
+        ;; Nothing cached yet: one bare default per agent.
+        (should (equal (asess-agent-model (asess-start '(4))) '("pi" "opus")))
+        (should (equal picked '("claude · default" "pi · default"))))
+      (let ((file (expand-file-name ".agents.eld" arc-session-directory)))
+        (should (file-exists-p file))
+        (let ((data (with-temp-buffer (insert-file-contents file)
+                                      (read (current-buffer)))))
+          (should (equal (assoc "pi" (plist-get data :models))
+                         '("pi" "opus" "sonnet")))))
+      (asess-restart)
+      (should (equal (asess-agent-model (asess-start)) '("pi" "opus"))))))
+
+(ert-deftest asess-picking-a-pair-starts-that-agent-and-model ()
+  (asess-with-agents '(("claude" . t) ("pi" . t))
+    (asess-start)                       ; caches claude's models, not pi's
+    (let (picked)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq picked (all-completions "" collection))
+                   "claude · sonnet"))
+                ((symbol-function 'read-directory-name)
+                 (lambda (_prompt dir &rest _) dir)))
+        (let ((session (asess-start '(4))))
+          (should (equal (asess-agent-model session) '("claude" "sonnet")))
+          (should (equal (arc-session-project session) asess-dir))))
+      (should (equal picked '("claude · default" "claude · opus" "claude · sonnet"
+                              "pi · default"))))
+    (asess-restart)
+    (should (equal (asess-agent-model (asess-start)) '("claude" "sonnet")))))
+
+(ert-deftest asess-the-picker-hides-a-missing-agent ()
+  (asess-with-agents '(("claude" . t) ("pi" . "asess-no-such-program"))
+    (let (picked)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq picked (all-completions "" collection))
+                   (user-error "stop"))))
+        (should-error (asess-start '(4)) :type 'user-error))
+      (should (equal picked '("claude · default"))))))
+
+(ert-deftest asess-a-model-change-updates-last-used ()
+  (asess-with-agents '(("claude" . t))
+    (let ((session (asess-start)))
+      (arc-session-set-model session "sonnet")
+      (arc-test-wait-until (lambda () (equal (arc-session-model session) "sonnet")))
+      (asess-restart)
+      (should (equal (asess-agent-model (asess-start)) '("claude" "sonnet"))))))
+
+(ert-deftest asess-naming-a-missing-agent-is-refused ()
+  (asess-with-agents '(("pi" . "asess-no-such-program"))
+    (should (string-match-p "Cannot start pi: .asess-no-such-program. is not on PATH"
                             (error-message-string
-                             (should-error (call-interactively #'arc-session-new-pi)
+                             (should-error (arc-session-new nil "pi")
                                            :type 'user-error))))
     (should-not (arc-session-all))))
 
@@ -244,17 +297,12 @@ ASKED-DIR is the prompt `read-directory-name' was called with, if any."
 (ert-deftest asn-a-missing-project-directory-is-refused ()
   (let ((arc-session--registry (make-hash-table :test #'equal))
         (arc-session-backends '(("pi" "p")))
-        (arc-session-default-backend "pi")
         (gone (expand-file-name "asn-no-such-dir/" temporary-file-directory)))
-    (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
-              ((symbol-function 'read-directory-name) (lambda (&rest _) gone))
-              ((symbol-function 'read-string)
-               (lambda (_prompt default &rest _) default)))
-      (should (string-match-p "asn-no-such-dir"
-                              (error-message-string
-                               (should-error (arc-session-new)
-                                             :type 'user-error))))
-      (should-not (arc-session-all)))))
+    (should (string-match-p "asn-no-such-dir"
+                            (error-message-string
+                             (should-error (arc-session-new nil "pi" gone)
+                                           :type 'user-error))))
+    (should-not (arc-session-all))))
 
 ;;; Lifetimes
 
@@ -340,27 +388,23 @@ ASKED-DIR is the prompt `read-directory-name' was called with, if any."
                                2))
       (delete-directory dir t))))
 
-(ert-deftest asp-c-in-the-pane-offers-the-project-at-point ()
+(ert-deftest asp-c-in-the-pane-uses-the-project-at-point ()
+  (should (eq 'arc-session-new (lookup-key arc-sessions-mode-map "c")))
   (asp-with-sessions ((a "/p/" idle 1.0) (b "/q/" idle 2.0))
-    (let (offered)
-      (unwind-protect
-          (save-window-excursion
-            (delete-other-windows)
-            (arc-sessions)
-            (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
-                      ((symbol-function 'read-directory-name)
-                       (lambda (_prompt dir &rest _)
-                         (setq offered dir)
-                         (user-error "stop"))))
-              (with-current-buffer arc-sessions--buffer-name
-                (setq default-directory "/elsewhere/")
-                (goto-char (point-min))
-                (while (not (eq (tabulated-list-get-id) a)) (forward-line 1))
-                (should-error (call-interactively #'arc-session-new)
-                              :type 'user-error)))
-            (should (equal offered "/p/")))
-        (when (get-buffer arc-sessions--buffer-name)
-          (kill-buffer arc-sessions--buffer-name))))))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (arc-sessions)
+          (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                    ((symbol-function 'read-directory-name)
+                     (lambda (&rest _) (error "Asked for a directory"))))
+            (with-current-buffer arc-sessions--buffer-name
+              (setq default-directory "/elsewhere/")
+              (goto-char (point-min))
+              (while (not (eq (tabulated-list-get-id) a)) (forward-line 1))
+              (should (equal (arc-session--project-to-offer) "/p/")))))
+      (when (get-buffer arc-sessions--buffer-name)
+        (kill-buffer arc-sessions--buffer-name)))))
 
 (ert-deftest asp-the-columns-fit-the-pane ()
   (should (<= (+ 1 (apply #'+ (mapcar (lambda (c) (1+ (nth 1 c)))

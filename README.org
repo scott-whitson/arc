@@ -120,10 +120,23 @@ the agent as a subprocess that speaks the Agent Client Protocol (ACP), shows the
 conversation in a buffer of its own, and keeps a transcript of it. Two agents
 are configured: ~pi-bolt --acp~ and ~claude-agent-acp~. Both must be on ~PATH~.
 
-~M-x arc-session-new~ starts a session in the current project, or in a
-directory you type when the buffer has none. It asks for a title and opens the
-chat buffer. A prefix argument (~C-u M-x arc-session-new~) asks which backend to
-use instead of taking the project's.
+~M-x arc-session-new~ starts a session at once and asks nothing. It starts in
+the current buffer's project root, or in its directory when the buffer has no
+project, with the agent and model you started last. Before your first session
+it uses the project's backend from ~arc-session-project-backends~, else
+~arc-session-default-backend~, with that agent's default model. A model you
+change inside a session with ~C-c C-v~ also counts as the last one used.
+
+~C-u M-x arc-session-new~ asks for an agent and model, such as ~claude · opus~
+or ~pi · default~, and then for a directory. An agent reports its models only
+after a session of it starts, so ARC remembers each agent's models from its
+sessions. Until an agent has run, the picker offers only ~<agent> · default~.
+The picker hides an agent whose program is not on ~PATH~. ARC keeps the model
+lists and the last choice in ~.agents.eld~ under ~arc-session-directory~, so
+they survive a restart.
+
+The session's title is the project's directory name until the agent sends a
+title of its own.
 
 ~M-x arc-sessions~ shows a side pane on the left that lists every session,
 grouped by project. Run it again to hide the pane. A project with a session that
