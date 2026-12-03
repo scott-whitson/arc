@@ -32,7 +32,7 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
    Verdict: pass / fail / note:
 
-5. Compare the idle header lines. The ARC header is text style: name, model, thought level, mode, project, session id, context and cost, joined by `➤`. Agent-shell shows the same text-style header. While a turn is running, ARC adds a busy indicator.
+5. Compare the idle header lines. The ARC header is text style: name, model, thought level, mode, project, context and cost, joined by `➤`. Agent-shell shows the same text-style header. While a turn is running, ARC adds a busy indicator.
 
    Expected: the same segments in the same order, the same faces, and the same separators. Context and cost may be empty before the first turn.
 
@@ -60,9 +60,9 @@ The scratch project is a small git repo under `/tmp`, so no real project is touc
 
    Verdict: pass / fail / note:
 
-9. Compare folding. In each buffer put point on a block and press `TAB`, `n`, `p`, `<backtab>` and `C-M-u` in turn.
+9. Compare folding. In each buffer put point on a block and press `RET`, `TAB`, `n`, `p`, `<backtab>` and `C-M-u` in turn.
 
-   Expected: `TAB` folds or unfolds the block at point. `n` and `p` move to the next and previous item. `<backtab>` also moves to the previous item. `C-M-u` moves to the enclosing item. The ARC buffer behaves as the agent-shell one does.
+   Expected: `RET` folds or unfolds the block at point, as `mouse-1` does. `TAB` and `n` move to the next item, and `p` moves to the previous item. `<backtab>` also moves to the previous item. `C-M-u` moves to the enclosing item. The ARC buffer behaves as the agent-shell one does.
 
    Verdict: pass / fail / note:
 

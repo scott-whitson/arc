@@ -527,6 +527,15 @@ Binds `s', `b' and `buf' as `ach--with-chat' does."
         (should (lookup-key (get-text-property pos 'keymap) (kbd "RET"))))
       (should-not (arc-test-backend-methods b 'prompt)))))
 
+(ert-deftest achat-send-region-needs-a-region ()
+  ;; With no active region, "r" would read a stale mark: point and mark
+  ;; on the empty last line gave "a.el:3-2".
+  (achat--in-file '("one" "two")
+    (goto-char (point-max))
+    (push-mark (point-max) t)
+    (should-error (call-interactively #'arc-chat-send-region) :type 'user-error)
+    (with-current-buffer buf (should (equal (ach--input) "")))))
+
 (ert-deftest achat-send-region-one-line-keeps-its-faces ()
   (achat--in-file '("one" "two")
     (put-text-property 1 4 'face 'bold)

@@ -3051,7 +3051,9 @@ directory, else the most recently used one."
 As `agent-shell-send-region': nothing is sent, and the chat buffer is
 shown with point after the text.  The session is the one
 `arc-chat--region-target' picks."
-  (interactive "r")
+  (interactive (if (use-region-p)
+                   (list (region-beginning) (region-end))
+                 (user-error "No region selected")))
   (let* ((buffer (arc-chat--region-target))
          (text (arc-chat--region-text
                 start end
