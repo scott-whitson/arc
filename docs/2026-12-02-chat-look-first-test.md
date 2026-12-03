@@ -146,7 +146,7 @@ If a step fails, record the step number, the text of any error in `*Messages*`, 
 
 ## Switching over
 
-When every verdict above is pass, follow `~/projects/arc/.private-history/chat-switch/APPLY.md` from the top. It moves `C-c C-'`, `C-c p` and `s-S-<return>` to `arc-session-new`, so all three start a session with the agent and model used last and `C-u` opens the picker, and turns on `arc-chat-permission-mode`. If any verdict is fail, do not apply it; send the step numbers back.
+When every verdict above is pass, follow `~/projects/arc/.private-history/chat-switch/APPLY.md` from the top. `C-c C-'` and `C-c p` run `arc-session-new` (emanix commit after 0b9bf3e). APPLY.md also turns on `arc-chat-permission-mode`. If any verdict is fail, do not apply it; send the step numbers back.
 
 ## What this test does not cover
 

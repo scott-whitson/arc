@@ -81,95 +81,11 @@ the directory's project root, else the directory itself."
                            (project-root current)
                          default-directory))))
 
-;;;; Agents and their models
+;;;;; Agents and their models
 ;;
-;; An agent names its models only once a session of it has started, so
-;; every session that reports them adds them to a cache, which the C-u
-;; picker offers.  The cache also holds the agent and model used last, which
-;; a plain `arc-session-new' repeats.  It is one plist in
-;; `arc-session--agents-file':
-;;
-;;   (:models ((AGENT MODEL ...) ...) :last (AGENT . MODEL-OR-NIL))
-
-(defvar arc-session--agents nil
-  "The agent cache, as `arc-session--agents-file' holds it.")
-
-(defvar arc-session--agents-loaded nil
-  "Non-nil once `arc-session--agents' has been read from its file.")
-
-(defvar arc-session--started (make-hash-table :test #'eq :weakness 'key)
-  "Sessions `arc-session-new' started, each to the model it last had.
-Only these set the last-used agent: crew and resumed sessions do not.")
-
-(defun arc-session--agents-file ()
-  "Return the agent cache's file.
-It is dotted, so the indexer of `arc-session-directory' skips it."
-  (expand-file-name ".agents.eld" arc-session-directory))
-
-(defun arc-session--agents ()
-  "Return the agent cache, reading its file the first time.
-A missing or unreadable file is an empty cache."
-  (unless arc-session--agents-loaded
-    (setq arc-session--agents
-          (ignore-errors
-            (with-temp-buffer
-              (insert-file-contents (arc-session--agents-file))
-              (read (current-buffer))))
-          arc-session--agents-loaded t))
-  arc-session--agents)
-
-(defun arc-session--agents-put (key value)
-  "Set KEY of the agent cache to VALUE, and write the file when it changed.
-The file is written to a temporary file and renamed over, so a crash
-never leaves half of one."
-  (let ((agents (arc-session--agents)))
-    (unless (equal (plist-get agents key) value)
-      (setq arc-session--agents (plist-put (copy-sequence agents) key value))
-      (make-directory arc-session-directory t)
-      (let ((tmp (make-temp-file (expand-file-name ".agents-" arc-session-directory)
-                                 nil ".tmp"))
-            (print-length nil) (print-level nil))
-        (condition-case err
-            (progn (with-temp-file tmp
-                     (prin1 arc-session--agents (current-buffer)))
-                   (rename-file tmp (arc-session--agents-file) t))
-          (error (ignore-errors (delete-file tmp)) (signal (car err) (cdr err))))))))
-
-(defun arc-session--model-values (session)
-  "Return the model ids SESSION's agent offers, from its model option.
-An agent without one may send the legacy `models' object instead."
-  (delq nil
-        (if-let* ((option (arc-acp--model-option (arc-session-config-options session))))
-            (seq-mapcat (lambda (entry)
-                          (if (plist-get entry :group)
-                              (mapcar (lambda (v) (plist-get v :value))
-                                      (plist-get entry :options))
-                            (list (plist-get entry :value))))
-                        (plist-get option :options))
-          (mapcar (lambda (m) (plist-get m :modelId))
-                  (plist-get (arc-session-models session) :availableModels)))))
-
-(defun arc-session--note-agent (session event _entry)
-  "Cache the models SESSION's agent offers, on its `info-changed' EVENT.
-When `arc-session-new' started SESSION and its model changed, that agent
-and model become the last used."
-  (when (eq event 'info-changed)
-    (with-demoted-errors "arc-session: agent cache: %S"
-      (let ((name (arc-backend-name (arc-session-backend session)))
-            (models (arc-session--model-values session))
-            (model (arc-session-model session)))
-        (when models
-          (let ((cache (plist-get (arc-session--agents) :models)))
-            (unless (equal (cdr (assoc name cache)) models)
-              (arc-session--agents-put
-               :models (cons (cons name models)
-                             (cl-remove name cache :key #'car :test #'equal))))))
-        (let ((seen (gethash session arc-session--started :absent)))
-          (unless (or (eq seen :absent) (equal seen model))
-            (puthash session model arc-session--started)
-            (arc-session--agents-put :last (cons name model))))))))
-
-(add-hook 'arc-session-events-functions #'arc-session--note-agent)
+;; The agent cache (`arc-session--agents', in arc-session.el) holds each
+;; agent's models and the agent and model used last.  The C-u picker offers
+;; the cached pairs; a plain `arc-session-new' repeats the last one.
 
 (defun arc-session--installed-p (name)
   "Return non-nil when agent NAME is configured and its program is on PATH."
@@ -232,8 +148,10 @@ session.  Return the chat buffer."
                     (directory-file-name (expand-file-name project))))))
     (setf (arc-session-model session) (cdr choice))
     (puthash session (cdr choice) arc-session--started)
-    (arc-session--agents-put :last choice)
     (arc-backend-start backend session)
+    ;; After the start, which a failed write must not prevent.  An agent
+    ;; that never reports a model would otherwise leave no last-used.
+    (arc-session--agents-put :last choice)
     (let ((buffer (arc-chat-open session)))
       (pop-to-buffer buffer)
       buffer)))

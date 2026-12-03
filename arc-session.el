@@ -605,6 +605,131 @@ session itself."
 
 (add-hook 'arc-session-events-functions #'arc-session--persist)
 
+;;;; The agent cache
+;;
+;; An agent names its models only once a session of it has started, so
+;; every session that reports them, crew and self ones too, adds them to a
+;; cache that `arc-session-new''s C-u picker offers.  The cache also holds
+;; the agent and model used last, which a plain `arc-session-new' repeats.
+;; It lives here, not in arc-sessions.el, so that an Emacs running only
+;; the crew still feeds it.  It is one plist in `arc-session--agents-file':
+;;
+;;   (:models ((AGENT MODEL ...) ...) :last (AGENT . MODEL-OR-NIL))
+;;
+;; Two Emacs processes (a desktop and the ARC daemon) share the file, so
+;; nothing is kept in memory: each read goes to the file, and each write
+;; re-reads it and changes one key.  The cache is a convenience, so a bad
+;; file reads as empty and a failed write is only a message.
+
+(defvar arc-session--started (make-hash-table :test #'eq :weakness 'key)
+  "Sessions `arc-session-new' started, each to the model it last had.
+Only these set the last-used agent: crew and resumed sessions do not.")
+
+(defvar arc-session--agents-warned nil
+  "Non-nil once a malformed agent cache has been reported.")
+
+(defun arc-session--agents-file ()
+  "Return the agent cache's file.
+It is dotted, so the indexer of `arc-session-directory' skips it."
+  (expand-file-name ".agents.eld" arc-session-directory))
+
+(defun arc-session--strings-p (x)
+  "Return non-nil when X is a proper list of strings."
+  (and (proper-list-p x) (cl-every #'stringp x)))
+
+(defun arc-session--agents-valid-p (agents)
+  "Return non-nil when AGENTS has the agent cache's shape."
+  (and (proper-list-p agents)
+       (cl-evenp (length agents))
+       (cl-loop for (key value) on agents by #'cddr
+                always (pcase key
+                         (:last (and (consp value) (stringp (car value))
+                                     (or (null (cdr value)) (stringp (cdr value)))))
+                         (:models (and (proper-list-p value)
+                                       (cl-every (lambda (cell)
+                                                   (and (consp cell) (stringp (car cell))
+                                                        (arc-session--strings-p (cdr cell))))
+                                                 value)))
+                         (_ t)))))
+
+(defun arc-session--agents ()
+  "Return the agent cache, read from its file.
+A missing, unreadable or malformed file is an empty cache; a malformed
+one is reported once."
+  (let ((agents (ignore-errors
+                  (with-temp-buffer
+                    (insert-file-contents (arc-session--agents-file))
+                    (read (current-buffer))))))
+    (if (arc-session--agents-valid-p agents)
+        agents
+      (unless arc-session--agents-warned
+        (setq arc-session--agents-warned t)
+        (message "arc-session: ignoring malformed %s" (arc-session--agents-file)))
+      nil)))
+
+(defun arc-session--agents-put (key value)
+  "Set KEY of the agent cache's file to VALUE, keeping its other keys.
+The file is read afresh, so another Emacs's keys survive, and written to
+a temporary file renamed over it, so a crash never leaves half of one.
+A failed write is reported and swallowed."
+  (with-demoted-errors "arc-session: could not write the agent cache: %S"
+    (let ((agents (arc-session--agents)))
+      (unless (equal (plist-get agents key) value)
+        (make-directory arc-session-directory t)
+        (let ((tmp (make-temp-file (expand-file-name ".agents-" arc-session-directory)
+                                   nil ".tmp"))
+              (print-length nil) (print-level nil))
+          (condition-case err
+              (progn (with-temp-file tmp
+                       (prin1 (plist-put (copy-sequence agents) key value) (current-buffer)))
+                     (rename-file tmp (arc-session--agents-file) t))
+            (error (ignore-errors (delete-file tmp)) (signal (car err) (cdr err)))))))))
+
+(defun arc-session--model-values (session)
+  "Return the model ids SESSION's agent offers.
+They come from the config option whose category is \"model\", else whose
+id is \"model\", with groups flattened; an agent without one may send the
+legacy `models' object instead."
+  (let* ((options (arc-session-config-options session))
+         (option (or (cl-find "model" options :key (lambda (o) (plist-get o :category))
+                              :test #'equal)
+                     (cl-find "model" options :key (lambda (o) (plist-get o :id))
+                              :test #'equal))))
+    (delq nil
+          (if option
+              (apply #'append
+                     (mapcar (lambda (entry)
+                               (if (plist-get entry :group)
+                                   (mapcar (lambda (v) (plist-get v :value))
+                                           (plist-get entry :options))
+                                 (list (plist-get entry :value))))
+                             (plist-get option :options)))
+            (mapcar (lambda (m) (plist-get m :modelId))
+                    (plist-get (arc-session-models session) :availableModels))))))
+
+(defun arc-session--note-agent (session event _entry)
+  "Cache the models SESSION's agent offers, on its `info-changed' EVENT.
+When `arc-session-new' started SESSION and its model changed, that agent
+and model become the last used."
+  (when (eq event 'info-changed)
+    (with-demoted-errors "arc-session: agent cache: %S"
+      (let ((name (arc-backend-name (arc-session-backend session)))
+            (models (arc-session--model-values session))
+            (model (arc-session-model session)))
+        (when (and models (cl-every #'stringp models))
+          (let ((cache (plist-get (arc-session--agents) :models)))
+            (unless (equal (cdr (assoc name cache)) models)
+              (arc-session--agents-put
+               :models (cons (cons name models)
+                             (cl-remove name cache :key #'car :test #'equal))))))
+        (let ((seen (gethash session arc-session--started :absent)))
+          (unless (or (eq seen :absent) (equal seen model))
+            (puthash session model arc-session--started)
+            (when (or (null model) (stringp model))
+              (arc-session--agents-put :last (cons name model)))))))))
+
+(add-hook 'arc-session-events-functions #'arc-session--note-agent)
+
 (defun arc-session-load-stored ()
   "Register every stored session that is not registered yet.
 Each is `done' and has no process: it is a record until it is resumed

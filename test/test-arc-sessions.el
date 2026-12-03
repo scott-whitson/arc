@@ -61,8 +61,7 @@ completion or directory prompt fails the test unless BODY rebinds it."
           (fake (arc-test-fake-agent scenario (make-temp-file "asess-log")))
           (asess-dir (file-name-as-directory (make-temp-file "asess-proj" t)))
           (arc-session-directory (make-temp-file "asess-sessions" t))
-          (arc-session--agents nil)
-          (arc-session--agents-loaded nil)
+          (arc-session--agents-warned nil)
           (arc-session--registry (make-hash-table :test #'equal))
           (arc-session-backends
            (mapcar (lambda (cell)
@@ -109,10 +108,6 @@ ARGS is the prefix argument, or nothing.  Return the new session."
 (defun asess-agent-model (session)
   (list (arc-backend-name (arc-session-backend session)) (arc-session-model session)))
 
-(defun asess-restart ()
-  "Forget the agent cache in memory, as a new Emacs would."
-  (setq arc-session--agents nil arc-session--agents-loaded nil))
-
 (ert-deftest asess-plain-call-asks-nothing ()
   (asess-with-agents '(("claude" . t) ("pi" . t))
     (let ((session (asess-start)))
@@ -144,7 +139,6 @@ ARGS is the prefix argument, or nothing.  Return the new session."
                                       (read (current-buffer)))))
           (should (equal (assoc "pi" (plist-get data :models))
                          '("pi" "opus" "sonnet")))))
-      (asess-restart)
       (should (equal (asess-agent-model (asess-start)) '("pi" "opus"))))))
 
 (ert-deftest asess-picking-a-pair-starts-that-agent-and-model ()
@@ -162,7 +156,6 @@ ARGS is the prefix argument, or nothing.  Return the new session."
           (should (equal (arc-session-project session) asess-dir))))
       (should (equal picked '("claude · default" "claude · opus" "claude · sonnet"
                               "pi · default"))))
-    (asess-restart)
     (should (equal (asess-agent-model (asess-start)) '("claude" "sonnet")))))
 
 (ert-deftest asess-the-picker-hides-a-missing-agent ()
@@ -180,7 +173,6 @@ ARGS is the prefix argument, or nothing.  Return the new session."
     (let ((session (asess-start)))
       (arc-session-set-model session "sonnet")
       (arc-test-wait-until (lambda () (equal (arc-session-model session) "sonnet")))
-      (asess-restart)
       (should (equal (asess-agent-model (asess-start)) '("claude" "sonnet"))))))
 
 (ert-deftest asess-naming-a-missing-agent-is-refused ()
@@ -190,6 +182,49 @@ ARGS is the prefix argument, or nothing.  Return the new session."
                              (should-error (arc-session-new nil "pi")
                                            :type 'user-error))))
     (should-not (arc-session-all))))
+
+;; The cache is a convenience: a bad file or a failed write never stops a
+;; session from starting.
+
+(ert-deftest asess-a-malformed-cache-reads-as-empty ()
+  (dolist (text '("42" "\"str\"" "[1 2]" "(a b c)" "(:last)"
+                  "(:last (\"claude\" . 5))" "(:last 5)" "(:models 7)"))
+    (asess-with-agents '(("claude" . t) ("pi" . t))
+      (make-directory arc-session-directory t)
+      (with-temp-file (arc-session--agents-file) (insert text))
+      (should-not (arc-session--agents))
+      (should (equal (asess-agent-model (asess-start)) '("claude" "opus")))
+      (with-temp-file (arc-session--agents-file) (insert text))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) "pi · default"))
+                ((symbol-function 'read-directory-name)
+                 (lambda (_prompt dir &rest _) dir)))
+        (should (equal (asess-agent-model (asess-start '(4))) '("pi" "opus")))))))
+
+(ert-deftest asess-an-unwritable-cache-directory-still-starts ()
+  (asess-with-agents '(("claude" . t))
+    (set-file-modes arc-session-directory #o555)
+    (unwind-protect
+        (let ((session (asess-start)))
+          (should (equal (asess-agent-model session) '("claude" "opus")))
+          (should-not (file-exists-p (arc-session--agents-file))))
+      (set-file-modes arc-session-directory #o755))))
+
+(ert-deftest asess-two-writers-keep-each-others-keys ()
+  (asess-with-agents '(("claude" . t))
+    (arc-session--agents-put :models '(("claude" "opus")))
+    ;; Another Emacs writes :last between this one's reads.
+    (with-temp-file (arc-session--agents-file)
+      (prin1 '(:models (("claude" "opus")) :last ("pi" . "x")) (current-buffer)))
+    (arc-session--agents-put :models '(("claude" "opus" "sonnet")))
+    (should (equal (arc-session--agents)
+                   '(:models (("claude" "opus" "sonnet")) :last ("pi" . "x"))))))
+
+(ert-deftest asess-the-cache-hook-needs-only-arc-session ()
+  (should (memq #'arc-session--note-agent
+                (default-value 'arc-session-events-functions)))
+  (should (equal (symbol-file 'arc-session--note-agent 'defun)
+                 (symbol-file 'arc-session-create 'defun))))
 
 ;;; The sessions pane
 
