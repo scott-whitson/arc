@@ -1,4 +1,4 @@
-;;; arc-chat-parity.el --- golden capture of agent-shell's chat buffer -*- lexical-binding: t; -*-
+;;; arc-chat-parity.el --- golden capture of ARC's chat buffer -*- lexical-binding: t; -*-
 ;; Copyright (C) 2026 Scott Whitson
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Commentary:
@@ -15,10 +15,12 @@
 ;; answers each permission request with its `allow_once' option; its
 ;; golden `permission-pending' is the buffer just before that answer.
 ;;
-;; `arc-chat-parity-agent-shell' plays a scenario through the real
-;; agent-shell and returns the buffer as `arc-chat-parity-normalize'
-;; describes; test/golden/chat/NAME.eld holds that value for each
-;; scenario.  To regenerate every golden after a deliberate change:
+;; `arc-chat-parity-arc' plays a scenario through ARC's chat buffer and
+;; returns the buffer as `arc-chat-parity-normalize' describes;
+;; test/golden/chat/NAME.eld holds that value for each scenario.  The
+;; goldens were first captured from agent-shell, so face names are still
+;; spelled as agent-shell's (see `arc-chat-parity--upstream-face').  To
+;; regenerate every golden after a deliberate change:
 ;;
 ;;   emacs -Q -batch -L . -L test -l test/arc-chat-parity.el \
 ;;     -f arc-chat-parity-write-goldens
@@ -190,27 +192,6 @@ the non-nil VALUE."
                        (arc-chat-parity--normalize-string
                         (replace-regexp-in-string (regexp-quote name) "BUF" header t t))))))
 
-;;;; agent-shell
-
-(defvar agent-shell-header-style)
-(defvar agent-shell-thought-process-expand-by-default)
-(defvar agent-shell-tool-use-expand-by-default)
-(defvar agent-shell-activity-group-expand-by-default)
-(defvar agent-shell-session-strategy)
-(defvar agent-shell-transcript-file-path-function)
-(defvar agent-shell-show-welcome-message)
-(defvar agent-shell-session-restore-verbosity)
-(defvar agent-shell--state)
-(declare-function agent-shell-make-agent-config "agent-shell")
-(declare-function agent-shell--make-acp-client "agent-shell")
-(declare-function agent-shell--start "agent-shell")
-(declare-function agent-shell-subscribe-to "agent-shell")
-(declare-function agent-shell-insert "agent-shell")
-(declare-function shell-maker-busy "shell-maker")
-(declare-function agent-shell--state "agent-shell")
-(declare-function agent-shell--send-permission-response "agent-shell")
-(declare-function agent-shell-submit "agent-shell")
-
 (defun arc-chat-parity--wait (pred what &optional timeout)
   "Run process output until PRED is non-nil; signal naming WHAT after TIMEOUT."
   (let ((deadline (+ (float-time) (or timeout 20))))
@@ -218,117 +199,6 @@ the non-nil VALUE."
       (when (> (float-time) deadline)
         (error "Timed out waiting for %s" what))
       (accept-process-output nil 0.05))))
-
-(defun arc-chat-parity--allow-once (event)
-  "Answer the permission request of EVENT with its `allow_once' option.
-This is what pressing the Allow button does."
-  (let* ((state (agent-shell--state))
-         (data (map-elt event :data))
-         (action (seq-find (lambda (a) (equal (map-elt a :kind) "allow_once"))
-                           (map-nested-elt data '(:tool-call :permission-actions)))))
-    (agent-shell--send-permission-response
-     :client (map-elt state :client)
-     :request-id (map-elt data :request-id)
-     :option-id (map-elt action :option-id)
-     :state state
-     :tool-call-id (map-elt data :tool-call-id))))
-
-(defun arc-chat-parity-agent-shell (scenario)
-  "Play SCENARIO, a scenario name, through agent-shell; return it normalized.
-SCENARIO may also be `permission-pending', which plays `permission' and
-returns the buffer as it is when the permission request arrives.  The
-display settings are fixed here, since the tests load no init file."
-  (require 'agent-shell)
-  (let* ((pending-p (equal scenario "permission-pending"))
-         (scenario (if pending-p "permission" scenario))
-         (pending nil)
-         (file (arc-chat-parity-scenario-file scenario))
-         (plist (with-temp-buffer (insert-file-contents file)
-                                  (read (current-buffer))))
-         (prompt (plist-get plist :prompt))
-         (queue (plist-get plist :queue))
-         (turns (length (plist-get plist :turns)))
-         (mode (plist-get plist :default-mode))
-         (fails (plist-get plist :new-error))
-         (tmp (make-temp-file "arc-parity" t))
-         ;; The header shows the directory's name, so it must not vary.
-         (cwd (file-name-as-directory (expand-file-name "project" tmp)))
-         (log (expand-file-name "fake.log" tmp))
-         (command (arc-test-fake-agent file log))
-         ;; agent-shell writes images under $XDG_CACHE_HOME/agent-shell/.
-         (process-environment (cons (concat "XDG_CACHE_HOME=" tmp "/cache")
-                                    process-environment))
-         (agent-shell-header-style 'text)
-         (agent-shell-thought-process-expand-by-default nil)
-         (agent-shell-tool-use-expand-by-default nil)
-         (agent-shell-activity-group-expand-by-default 'latest)
-         (agent-shell-session-strategy 'new)
-         (agent-shell-transcript-file-path-function nil)
-         (agent-shell-show-welcome-message nil)
-         ;; agent-shell's default unless the scenario says otherwise.
-         (agent-shell-session-restore-verbosity
-          (or (plist-get plist :restore-verbosity) 'minimal))
-         (config (agent-shell-make-agent-config
-                  :identifier 'fake
-                  :mode-line-name "Fake"
-                  :buffer-name "Fake"
-                  :shell-prompt "Fake> "
-                  :shell-prompt-regexp "Fake> "
-                  :default-session-mode-id (and mode (lambda () mode))
-                  :client-maker (lambda (buffer)
-                                  (agent-shell--make-acp-client
-                                   :command (car command)
-                                   :command-params (cdr command)
-                                   :context-buffer buffer))))
-         (buffers (buffer-list))
-         (buffer nil)
-         (ready nil)
-         (done 0))
-    (unwind-protect
-        (progn
-          (make-directory cwd)
-          (setq buffer (agent-shell--start :config config :no-focus t
-                                           :new-session t :cwd cwd
-                                           :session-id (and (plist-get plist :resume)
-                                                            "fake-1")))
-          (agent-shell-subscribe-to :shell-buffer buffer
-                                    :event (if fails 'error 'init-finished)
-                                    :on-event (lambda (_) (setq ready t)))
-          (agent-shell-subscribe-to :shell-buffer buffer :event 'turn-complete
-                                    :on-event (lambda (_) (cl-incf done)))
-          (when (equal scenario "permission")
-            (agent-shell-subscribe-to :shell-buffer buffer :event 'permission-request
-                                      :on-event (lambda (event)
-                                                  (setq pending (arc-chat-parity-normalize buffer))
-                                                  (arc-chat-parity--allow-once event))))
-          (arc-chat-parity--wait (lambda () ready) "agent-shell to start")
-          (when prompt
-            (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer buffer)
-            (when queue
-              (arc-chat-parity--wait (lambda () (with-current-buffer buffer (shell-maker-busy)))
-                                     "the turn to start")
-              (with-current-buffer buffer
-                (goto-char (point-max))
-                (insert queue)
-                (agent-shell-submit)))
-            (arc-chat-parity--wait
-             (lambda () (if queue
-                            (>= done turns)
-                          (or (> done 0)
-                              (not (with-current-buffer buffer (shell-maker-busy))))))
-             "the turn to end"))
-          ;; Late notifications and streamed text land on timers.
-          (accept-process-output nil 0.2)
-          (if pending-p
-              (or pending (error "No permission request arrived"))
-            (arc-chat-parity-normalize buffer)))
-      ;; Kill the shell and every buffer it made.  acp.el leaves its
-      ;; stderr buffer behind, whose `default-directory' is TMP; a later
-      ;; capture that reused it would then fail to run diff.
-      (let ((kill-buffer-query-functions nil))
-        (dolist (b (buffer-list))
-          (unless (memq b buffers) (kill-buffer b))))
-      (delete-directory tmp t))))
 
 ;;;; ARC
 
@@ -354,8 +224,8 @@ display settings are fixed here, since the tests load no init file."
 
 (cl-defun arc-chat-parity-arc (scenario &key file resume reopen)
   "Play SCENARIO through ARC's chat buffer; return it normalized.
-As `arc-chat-parity-agent-shell', including `permission-pending'.  FILE,
-when given, is the scenario file to play instead of SCENARIO's own.
+Scenario `permission-pending' returns the buffer just before the
+permission answer.  FILE, when given, is the scenario file to play instead of SCENARIO's own.
 RESUME resumes the session through `session/load' and sends no prompt.
 REOPEN kills the chat buffer once the turn is over and returns a new
 one, drawn from the session's entries.
@@ -467,9 +337,9 @@ them.  The value also has :visible-markers, from
     (append value (list :visible-markers (arc-chat-parity-visible-markers chat)))))
 
 (defun arc-chat-parity-write-goldens ()
-  "Write test/golden/chat/NAME.eld from agent-shell for every scenario."
+  "Write test/golden/chat/NAME.eld from ARC for every scenario."
   (dolist (name arc-chat-parity-goldens)
-    (let ((value (arc-chat-parity-agent-shell name)))
+    (let ((value (map-delete (arc-chat-parity-arc name) :visible-markers)))
       (with-temp-file (arc-chat-parity--golden-file name)
         (let ((print-length nil) (print-level nil) (print-escape-newlines nil))
           (insert ";; Generated by `arc-chat-parity-write-goldens'.  Do not edit.\n")

@@ -17,7 +17,7 @@ and whistle meet. The evidence behind it is in
 | 6: per-host index, serving | Serving settled (llama.cpp on rafik); per-host plan not started | `046bc00`, `2a64959` |
 | 7: one registry in dotfiles | Not started | |
 | 8: deletions and structure | Not started | |
-| Sessions, steps 1 to 3 (agent sessions in ARC: ACP backend, chat buffer, sessions pane, file conflicts) | Done on branch `feat/sessions`, not yet merged. Step 4 (self-improvement) done on `feat/self-improvement`; first manual test in `docs/2026-11-30-self-improvement-first-test.md`. Step 5 (the crew) done on `feat/crew`; step 6 (removals) not started | `feat/sessions`, `feat/self-improvement` |
+| Sessions, steps 1 to 3 (agent sessions in ARC: ACP backend, chat buffer, sessions pane, file conflicts) | Done on branch `feat/sessions`, not yet merged. Step 4 (self-improvement) done on `feat/self-improvement`; first manual test in `docs/2026-11-30-self-improvement-first-test.md`. Step 5 (the crew) done on `feat/crew`; step 6 (removals) done 2026-12-05: agent-shell, acp.el, shell-maker, pi-acp and their glue removed from emanix and dotfiles | `feat/sessions`, `feat/self-improvement` |
 
 The phase sections below are the plan as written. Where a decision changed, the
 decision table and phase 6 say so; the rest of the text was not rewritten.
