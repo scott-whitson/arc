@@ -259,12 +259,12 @@ ARGS is the prefix argument, or nothing.  Return the new session."
   (asp-with-sessions ((a "/p/" idle 1.0) (b "/p/" needs-you 0.5)
                       (c "/p/" working 2.0) (d "/q/" idle 9.0)
                       (e "/r/" needs-you 0.1))
-    (should (equal (asp-ids) '("/p/" "b" "c" "a" "/r/" "e" "/q/" "d")))))
+    (should (equal (asp-ids) '(new new-home "/p/" "b" "c" "a" "/r/" "e" "/q/" "d")))))
 
 (ert-deftest asp-rows-group-by-project ()
   (asp-with-sessions ((a "/p/" idle 1.0) (b "/q/" idle 2.0) (c "/p" done 3.0))
-    (should (equal (asp-ids) '("/p/" "c" "a" "/q/" "b")))
-    (let ((row (car (cdr (arc-sessions--rows)))))
+    (should (equal (asp-ids) '(new new-home "/p/" "c" "a" "/q/" "b")))
+    (let ((row (nth 3 (arc-sessions--rows))))
       (should (equal (aref (cadr row) 0) "✓"))
       (should (equal (aref (cadr row) 2) "test")))))
 
@@ -308,6 +308,7 @@ ARGS is the prefix argument, or nothing.  Return the new session."
             (arc-sessions)
             (with-current-buffer arc-sessions--buffer-name
               (goto-char (point-min))
+              (forward-line 2)
               (arc-sessions-open)   ; on the heading: nothing happens
               (forward-line 1)
               (should (eq (tabulated-list-get-id) a))
@@ -319,6 +320,79 @@ ARGS is the prefix argument, or nothing.  Return the new session."
         (when (get-buffer arc-sessions--buffer-name)
           (kill-buffer arc-sessions--buffer-name))
         (when (buffer-live-p chat) (kill-buffer chat))))))
+
+(ert-deftest asp-showing-the-pane-selects-its-first-row ()
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (let ((main (selected-window)))
+            (arc-sessions)
+            (should (eq (window-buffer (selected-window))
+                        (get-buffer arc-sessions--buffer-name)))
+            (should (eq (tabulated-list-get-id) 'new))
+            ;; Shown but not selected: the key selects it, it does not hide.
+            (select-window main)
+            (arc-sessions)
+            (should (eq (window-buffer (selected-window))
+                        (get-buffer arc-sessions--buffer-name)))))
+      (when (get-buffer arc-sessions--buffer-name)
+        (kill-buffer arc-sessions--buffer-name)))))
+
+(ert-deftest asp-the-start-rows-start-sessions ()
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (let (calls)
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (arc-sessions)
+            (cl-letf (((symbol-function 'arc-session-new)
+                       (lambda (&rest args) (push args calls) nil)))
+              (with-current-buffer arc-sessions--buffer-name
+                (goto-char (point-min))
+                (arc-sessions-open))
+              (with-current-buffer arc-sessions--buffer-name
+                (goto-char (point-min))
+                (forward-line 1)
+                (should (eq (tabulated-list-get-id) 'new-home))
+                (arc-sessions-open '(4))))
+            (should (equal (nreverse calls) '((nil nil nil) ((4) nil "~/")))))
+        (when (get-buffer arc-sessions--buffer-name)
+          (kill-buffer arc-sessions--buffer-name))))))
+
+(ert-deftest asp-a-start-row-uses-the-window-you-came-from ()
+  ;; Two main windows: the session starts in the right one's project and
+  ;; its chat buffer replaces the right one's buffer, though the left one
+  ;; comes first in `window-list'.
+  (asp-with-sessions ((a "/p/" idle 1.0))
+    (let ((left-buf (generate-new-buffer "asp-left"))
+          (right-buf (generate-new-buffer "asp-right"))
+          (chat (generate-new-buffer "asp-chat"))
+          offered)
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (with-current-buffer left-buf (setq default-directory "/left/"))
+            (with-current-buffer right-buf (setq default-directory "/right/"))
+            (switch-to-buffer left-buf)
+            (let ((right (split-window-right)))
+              (set-window-buffer right right-buf)
+              (select-window right)
+              (arc-sessions)
+              (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                        ((symbol-function 'arc-session-new)
+                         (lambda (&rest _)
+                           (setq offered (arc-session--project-to-offer))
+                           (pop-to-buffer chat))))
+                (with-current-buffer arc-sessions--buffer-name
+                  (goto-char (point-min))
+                  (arc-sessions-open)))
+              (should (equal offered "/right/"))
+              (should (eq (window-buffer right) chat))
+              (should (eq (selected-window) right))))
+        (when (get-buffer arc-sessions--buffer-name)
+          (kill-buffer arc-sessions--buffer-name))
+        (mapc #'kill-buffer (list left-buf right-buf chat))))))
 
 (ert-deftest asp-running-it-again-hides-the-pane ()
   (asp-with-sessions ((a "/p/" idle 1.0))
@@ -374,7 +448,7 @@ ARGS is the prefix argument, or nothing.  Return the new session."
           (arc-sessions)
           (with-current-buffer arc-sessions--buffer-name
             (goto-char (point-min))
-            (forward-line 1)
+            (forward-line 3)
             (should (eq (tabulated-list-get-id) session))
             (arc-sessions-open))
           (setq chat (arc-chat-buffer session))

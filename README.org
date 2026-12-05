@@ -138,8 +138,10 @@ they survive a restart.
 The session's title is the project's directory name until the agent sends a
 title of its own.
 
-~M-x arc-sessions~ shows a side pane on the left that lists every session,
-grouped by project. Run it again to hide the pane. A project with a session that
+~M-x arc-sessions~ shows a side pane on the left and selects it. Its first two
+rows start a session: "New session" in the current project and "New home
+session" in =~/=. Below them it lists every session, grouped by project. Run it
+again while the pane is selected to hide it. A project with a session that
 needs your answer comes first, and inside a project so does that session, so the
 pane works as an inbox. The first mark on each row is the status:
 
@@ -156,7 +158,8 @@ Keys in the pane (the usual ~tabulated-list-mode~ keys apply as well):
 
 - ~c~ starts a new session, in the project of the row at point.
 - ~RET~ opens the session at point in the main window. On a ~done~ session it
-  resumes the agent first.
+  resumes the agent first. On a start row it starts a session; with ~C-u~ it asks
+  for the agent and model first.
 - ~k~ ends the session at point, after you confirm.
 - ~g~ redraws the pane.
 

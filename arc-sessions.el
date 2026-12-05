@@ -66,9 +66,7 @@ the directory's project root, else the directory itself."
          (row (and in-pane (tabulated-list-get-id)))
          (row-project (cond ((arc-session-p row) (arc-session-project row))
                             ((stringp row) row)))
-         (window (and in-pane
-                      (cl-find-if-not (lambda (w) (window-parameter w 'window-side))
-                                      (window-list nil 'no-minibuffer))))
+         (window (and in-pane (arc-sessions--main-window)))
          (dir (if window
                   (buffer-local-value 'default-directory (window-buffer window))
                 default-directory)))
@@ -218,12 +216,22 @@ session.  Return the chat buffer."
                 (arc-session-title session)
                 (arc-backend-name (arc-session-backend session)))))
 
+;; The pane is the one door to sessions, so its first two rows start them:
+;; one in the project `arc-session-new' offers, one in the home directory.
+(defconst arc-sessions--actions
+  (list (list 'new (vector "+" (propertize "New session" 'face 'link) ""))
+        (list 'new-home (vector "+" (propertize "New home session" 'face 'link) "")))
+  "The pane's start rows, as `tabulated-list-entries' entries.")
+
 (defun arc-sessions--rows ()
-  "Return the pane's entries: a heading row per project, then its sessions.
-A heading's id is the project directory, a session row's id the session.
+  "Return the pane's entries: the two start rows, then a heading row per
+project followed by its sessions.  A start row's id is `new' or
+`new-home', a heading's id is the project directory, a session row's id
+the session.
 Projects with a `needs-you' session come first, then the others by their
 newest session; inside a project `needs-you' comes first, then newest."
-  (let ((groups (make-hash-table :test #'equal)) projects rows)
+  (let ((groups (make-hash-table :test #'equal)) projects
+        (rows (reverse arc-sessions--actions)))
     (dolist (session (arc-session-all))
       (push session (gethash (arc-session--root (arc-session-project session))
                              groups)))
@@ -288,22 +296,40 @@ newest session; inside a project `needs-you' comes first, then newest."
             session (list :type 'notice :text (error-message-string err)))
            (arc-session-set-status session 'failed))))
 
-(defun arc-sessions-open ()
-  "Show the chat buffer of the session at point in the main window."
-  (interactive)
-  (when-let* ((session (arc-sessions--session-at-point)))
-    ;; A `done' session has no agent.  Resuming rebuilds its entries, so a
-    ;; chat buffer drawn from the old ones is closed first.
-    (when (eq (arc-session-status session) 'done)
-      (when-let* ((old (arc-chat-buffer session)))
-        (kill-buffer old))
-      (arc-session--resume session))
-    (let ((buffer (arc-chat-open session))
-          (window (cl-find-if-not (lambda (w) (window-parameter w 'window-side))
-                                  (window-list nil 'no-minibuffer))))
-      (if window
-          (progn (set-window-buffer window buffer) (select-window window))
-        (pop-to-buffer buffer)))))
+;; `window-use-time' rather than `window-list' order: with two main windows,
+;; the first in the list is not the one the person left for the pane.
+(defun arc-sessions--main-window ()
+  "Return the most recently used window that is not a side window, or nil."
+  (car (sort (cl-remove-if (lambda (w) (window-parameter w 'window-side))
+                           (window-list nil 'no-minibuffer))
+             (lambda (a b) (> (window-use-time a) (window-use-time b))))))
+
+(defun arc-sessions-open (&optional pick)
+  "Show the chat buffer of the session at point in the main window.
+On a start row, start a session instead: \"New session\" in the project
+`arc-session-new' offers, \"New home session\" in `~/'.  With prefix
+argument PICK, choose the agent and model first, as `arc-session-new' does."
+  (interactive "P")
+  (let ((id (tabulated-list-get-id))
+        (window (arc-sessions--main-window)))
+    (pcase id
+      ((or 'new 'new-home)
+       ;; From the main window, so the session starts in its project and
+       ;; the chat buffer replaces what it shows.
+       (when window (select-window window))
+       (let ((display-buffer-overriding-action '(display-buffer-same-window)))
+         (arc-session-new pick nil (and (eq id 'new-home) "~/"))))
+      ((pred arc-session-p)
+       ;; A `done' session has no agent.  Resuming rebuilds its entries, so
+       ;; a chat buffer drawn from the old ones is closed first.
+       (when (eq (arc-session-status id) 'done)
+         (when-let* ((old (arc-chat-buffer id)))
+           (kill-buffer old))
+         (arc-session--resume id))
+       (let ((buffer (arc-chat-open id)))
+         (if window
+             (progn (set-window-buffer window buffer) (select-window window))
+           (pop-to-buffer buffer)))))))
 
 (defun arc-sessions-end ()
   "End the session at point, after confirming."
@@ -314,10 +340,14 @@ newest session; inside a project `needs-you' comes first, then newest."
 
 ;;;###autoload
 (defun arc-sessions ()
-  "Show the sessions pane on the left, or hide it if it is already shown."
+  "Show the sessions pane on the left and select it, on its first row.
+If the pane is shown but not selected, select it.  If it is selected,
+hide it."
   (interactive)
   (if-let* ((window (get-buffer-window arc-sessions--buffer-name)))
-      (delete-window window)
+      (if (eq window (selected-window))
+          (delete-window window)
+        (select-window window))
     (let ((buffer (get-buffer-create arc-sessions--buffer-name)))
       (require 'arc-self)              ; see `arc-session--resume'
       ;; A failure is reported and the pane drawn anyway; `--loaded' stays
@@ -330,12 +360,14 @@ newest session; inside a project `needs-you' comes first, then newest."
                           (error-message-string err)))))
       (with-current-buffer buffer
         (unless (derived-mode-p 'arc-sessions-mode) (arc-sessions-mode))
-        (tabulated-list-print t))
+        (tabulated-list-print t)
+        (goto-char (point-min)))
       (add-hook 'arc-session-events-functions #'arc-sessions--on-event)
-      (display-buffer-in-side-window
-       buffer '((side . left) (window-width . 30)
-                (preserve-size . (t . nil))
-                (window-parameters . ((no-delete-other-windows . t))))))))
+      (when-let* ((window (display-buffer-in-side-window
+                           buffer '((side . left) (window-width . 30)
+                                    (preserve-size . (t . nil))
+                                    (window-parameters . ((no-delete-other-windows . t)))))))
+        (select-window window)))))
 
 (provide 'arc-sessions)
 ;;; arc-sessions.el ends here
